@@ -1,0 +1,329 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace SystemAudioRecording.Audio.Linux;
+
+public sealed record PulseSinkInput(int Index, int Sink, string AppKey, string Name, string? ProcessName, int? ProcessId, bool Corked);
+public sealed record PulseSink(int Index, string Name, string Description, bool IsMonitor = false);
+
+/// <summary>Thin wrapper over pactl. PulseAudio and PipeWire's pipewire-pulse both provide it.</summary>
+public sealed class PulseClient
+{
+    public PulseClient(string pactlPath = "pactl")
+    {
+        PactlPath = pactlPath;
+    }
+
+    public string PactlPath { get; }
+
+    public async Task<(int ExitCode, string StdOut, string StdErr)> RunPactlAsync(IReadOnlyList<string> arguments, int timeoutMilliseconds = 5_000, CancellationToken cancellationToken = default)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = PactlPath,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = false,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        foreach (string argument in arguments)
+            startInfo.ArgumentList.Add(argument);
+
+        using var process = new Process { StartInfo = startInfo };
+        try
+        {
+            if (!process.Start())
+                return (-1, "", "pactl could not be started.");
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            return (-1, "", ex.Message);
+        }
+
+        Task<string> stdout = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        Task<string> stderr = process.StandardError.ReadToEndAsync(cancellationToken);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(timeoutMilliseconds);
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(entireProcessTree: true); } catch { }
+            if (cancellationToken.IsCancellationRequested)
+                throw;
+            return (-2, "", "pactl timed out.");
+        }
+
+        string output = await SafeAwait(stdout).ConfigureAwait(false);
+        string error = await SafeAwait(stderr).ConfigureAwait(false);
+        return (process.ExitCode, output, error);
+    }
+
+    private static async Task<string> SafeAwait(Task<string> task)
+    {
+        try { return await task.ConfigureAwait(false); }
+        catch { return ""; }
+    }
+
+    public async Task<string?> GetDefaultSinkAsync(CancellationToken cancellationToken = default)
+    {
+        var result = await RunPactlAsync(["info"], cancellationToken: cancellationToken).ConfigureAwait(false);
+        return ParseInfoValue(result.StdOut, "Default Sink");
+    }
+
+    public async Task<string?> GetDefaultSourceAsync(CancellationToken cancellationToken = default)
+    {
+        var result = await RunPactlAsync(["info"], cancellationToken: cancellationToken).ConfigureAwait(false);
+        return ParseInfoValue(result.StdOut, "Default Source");
+    }
+
+    public static string? ParseInfoValue(string info, string key)
+    {
+        foreach (string line in info.Split('\n'))
+        {
+            int colon = line.IndexOf(':');
+            if (colon > 0 && line[..colon].Trim().Equals(key, StringComparison.OrdinalIgnoreCase))
+                return line[(colon + 1)..].Trim();
+        }
+
+        return null;
+    }
+
+    public async Task<IReadOnlyList<PulseSinkInput>> ListSinkInputsAsync(CancellationToken cancellationToken = default)
+    {
+        var json = await RunPactlAsync(["-f", "json", "list", "sink-inputs"], cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (json.ExitCode == 0 && !string.IsNullOrWhiteSpace(json.StdOut))
+        {
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(json.StdOut);
+                if (document.RootElement.ValueKind == JsonValueKind.Array)
+                {
+                    var inputs = new List<PulseSinkInput>();
+                    foreach (JsonElement item in document.RootElement.EnumerateArray())
+                    {
+                        int index = GetInt(item, "index");
+                        int sink = GetInt(item, "sink");
+                        bool corked = item.TryGetProperty("corked", out JsonElement corkedElement) && corkedElement.ValueKind == JsonValueKind.True;
+                        string? appName = null, mediaName = null, processName = null;
+                        int? pid = null;
+                        if (item.TryGetProperty("properties", out JsonElement properties) && properties.ValueKind == JsonValueKind.Object)
+                        {
+                            appName = GetString(properties, "application.name");
+                            mediaName = GetString(properties, "media.name");
+                            processName = GetString(properties, "application.process.binary");
+                            string? pidText = GetString(properties, "application.process.id");
+                            if (int.TryParse(pidText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedPid))
+                                pid = parsedPid;
+                        }
+
+                        string key = !string.IsNullOrWhiteSpace(appName) ? appName! : !string.IsNullOrWhiteSpace(mediaName) ? mediaName! : processName ?? "unknown";
+                        string name = !string.IsNullOrWhiteSpace(appName) ? appName! : !string.IsNullOrWhiteSpace(mediaName) ? mediaName! : processName ?? "Unknown application";
+                        inputs.Add(new PulseSinkInput(index, sink, key, name, processName, pid, corked));
+                    }
+
+                    return inputs;
+                }
+            }
+            catch (JsonException)
+            {
+                // Older pactl builds may not support -f json; fall through to text parsing.
+            }
+        }
+
+        var text = await RunPactlAsync(["list", "sink-inputs"], cancellationToken: cancellationToken).ConfigureAwait(false);
+        return text.ExitCode == 0 ? ParseSinkInputsText(text.StdOut) : [];
+    }
+
+    /// <summary>Fallback parser for pactl's human-readable output.</summary>
+    public static IReadOnlyList<PulseSinkInput> ParseSinkInputsText(string text)
+    {
+        var inputs = new List<PulseSinkInput>();
+        int index = -1, sink = -1;
+        string? appName = null, mediaName = null, processName = null;
+        int? pid = null;
+        bool corked = false;
+
+        void Flush()
+        {
+            if (index < 0)
+                return;
+            string key = !string.IsNullOrWhiteSpace(appName) ? appName! : !string.IsNullOrWhiteSpace(mediaName) ? mediaName! : processName ?? "unknown";
+            string name = !string.IsNullOrWhiteSpace(appName) ? appName! : !string.IsNullOrWhiteSpace(mediaName) ? mediaName! : processName ?? "Unknown application";
+            inputs.Add(new PulseSinkInput(index, sink, key, name, processName, pid, corked));
+            index = -1; sink = -1; appName = null; mediaName = null; processName = null; pid = null; corked = false;
+        }
+
+        foreach (string rawLine in text.Split('\n'))
+        {
+            string line = rawLine.Trim();
+            Match header = Regex.Match(line, @"^Sink Input #(\d+)$");
+            if (header.Success)
+            {
+                Flush();
+                index = int.Parse(header.Groups[1].Value, CultureInfo.InvariantCulture);
+                continue;
+            }
+
+            if (index < 0)
+                continue;
+            if (line.StartsWith("Sink:", StringComparison.Ordinal))
+                int.TryParse(line[5..].Trim(), out sink);
+            else if (line.StartsWith("Corked:", StringComparison.Ordinal))
+                corked = line.Contains("yes", StringComparison.OrdinalIgnoreCase);
+            else if (line.StartsWith("application.name = ", StringComparison.Ordinal))
+                appName = Unquote(line["application.name = ".Length..]);
+            else if (line.StartsWith("media.name = ", StringComparison.Ordinal))
+                mediaName = Unquote(line["media.name = ".Length..]);
+            else if (line.StartsWith("application.process.binary = ", StringComparison.Ordinal))
+                processName = Unquote(line["application.process.binary = ".Length..]);
+            else if (line.StartsWith("application.process.id = ", StringComparison.Ordinal))
+            {
+                if (int.TryParse(Unquote(line["application.process.id = ".Length..]), out int parsed))
+                    pid = parsed;
+            }
+        }
+
+        Flush();
+        return inputs;
+    }
+
+    public async Task<IReadOnlyList<PulseSink>> ListSinksAsync(CancellationToken cancellationToken = default)
+    {
+        var json = await RunPactlAsync(["-f", "json", "list", "sinks"], cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (json.ExitCode == 0 && !string.IsNullOrWhiteSpace(json.StdOut))
+        {
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(json.StdOut);
+                if (document.RootElement.ValueKind == JsonValueKind.Array)
+                {
+                    var sinks = new List<PulseSink>();
+                    foreach (JsonElement item in document.RootElement.EnumerateArray())
+                    {
+                        int index = GetInt(item, "index");
+                        string name = GetString(item, "name") ?? "";
+                        string description = GetString(item, "description") ?? name;
+                        if (name.Length > 0)
+                            sinks.Add(new PulseSink(index, name, description));
+                    }
+
+                    return sinks;
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        var shortList = await RunPactlAsync(["list", "short", "sinks"], cancellationToken: cancellationToken).ConfigureAwait(false);
+        var fallback = new List<PulseSink>();
+        if (shortList.ExitCode == 0)
+        {
+            foreach (string line in shortList.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string[] parts = line.Split('\t');
+                if (parts.Length >= 2 && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx))
+                    fallback.Add(new PulseSink(idx, parts[1], parts[1]));
+            }
+        }
+
+        return fallback;
+    }
+
+    public async Task<IReadOnlyList<PulseSink>> ListMicrophoneSourcesAsync(CancellationToken cancellationToken = default)
+    {
+        var json = await RunPactlAsync(["-f", "json", "list", "sources"], cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (json.ExitCode == 0 && !string.IsNullOrWhiteSpace(json.StdOut))
+        {
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(json.StdOut);
+                if (document.RootElement.ValueKind == JsonValueKind.Array)
+                {
+                    var sources = new List<PulseSink>();
+                    foreach (JsonElement item in document.RootElement.EnumerateArray())
+                    {
+                        string name = GetString(item, "name") ?? "";
+                        string description = GetString(item, "description") ?? name;
+                        bool monitor = name.EndsWith(".monitor", StringComparison.Ordinal) ||
+                                       (item.TryGetProperty("monitor_of_sink", out JsonElement monitorOf) && monitorOf.ValueKind == JsonValueKind.Number && monitorOf.GetInt32() >= 0);
+                        if (!monitor && name.Length > 0)
+                            sources.Add(new PulseSink(GetInt(item, "index"), name, description, false));
+                    }
+
+                    return sources;
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        var shortList = await RunPactlAsync(["list", "short", "sources"], cancellationToken: cancellationToken).ConfigureAwait(false);
+        var fallback = new List<PulseSink>();
+        if (shortList.ExitCode == 0)
+        {
+            foreach (string line in shortList.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string[] parts = line.Split('\t');
+                if (parts.Length >= 2 && !parts[1].EndsWith(".monitor", StringComparison.Ordinal) && int.TryParse(parts[0], out int idx))
+                    fallback.Add(new PulseSink(idx, parts[1], parts[1]));
+            }
+        }
+
+        return fallback;
+    }
+
+    public async Task<int> LoadModuleAsync(string module, string arguments, CancellationToken cancellationToken = default)
+    {
+        var result = await RunPactlAsync(["load-module", module, arguments], cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (result.ExitCode != 0 || !int.TryParse(result.StdOut.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int moduleIndex))
+            throw new InvalidOperationException($"pactl load-module {module} failed: {result.StdErr.Trim()}");
+        return moduleIndex;
+    }
+
+    public async Task UnloadModuleAsync(int moduleIndex, CancellationToken cancellationToken = default)
+    {
+        if (moduleIndex < 0)
+            return;
+        await RunPactlAsync(["unload-module", moduleIndex.ToString(CultureInfo.InvariantCulture)], cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<bool> MoveSinkInputAsync(int sinkInput, string sinkName, CancellationToken cancellationToken = default)
+    {
+        var result = await RunPactlAsync(["move-sink-input", sinkInput.ToString(CultureInfo.InvariantCulture), sinkName], cancellationToken: cancellationToken).ConfigureAwait(false);
+        return result.ExitCode == 0;
+    }
+
+    public async Task MoveSinkInputsToDefaultAsync(string fromSinkName, string targetSinkName, CancellationToken cancellationToken = default)
+    {
+        var sinks = await ListSinksAsync(cancellationToken).ConfigureAwait(false);
+        int fromIndex = sinks.FirstOrDefault(s => s.Name == fromSinkName)?.Index ?? -1;
+        if (fromIndex < 0)
+            return;
+        var inputs = await ListSinkInputsAsync(cancellationToken).ConfigureAwait(false);
+        foreach (PulseSinkInput input in inputs.Where(i => i.Sink == fromIndex))
+            await MoveSinkInputAsync(input.Index, targetSinkName, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static int GetInt(JsonElement item, string name) =>
+        item.TryGetProperty(name, out JsonElement value) && value.TryGetInt32(out int result) ? result : -1;
+
+    private static string? GetString(JsonElement item, string name) =>
+        item.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private static string Unquote(string text)
+    {
+        text = text.Trim();
+        if (text.Length >= 2 && text[0] == '"' && text[^1] == '"')
+            text = text[1..^1].Replace("\\\"", "\"").Replace("\\\\", "\\");
+        return text;
+    }
+}

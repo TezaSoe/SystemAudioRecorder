@@ -1,0 +1,320 @@
+using SystemAudioRecording.Core.Audio;
+using SystemAudioRecording.Core.Conversion;
+using SystemAudioRecording.Core.Models;
+using SystemAudioRecording.Core.Recording;
+using Xunit;
+
+namespace SystemAudioRecording.Core.Tests;
+
+public class RecordingEngineTests
+{
+    private static RecordingRequest Request(string folder, OutputMode mode, RecordingFormat format, params RecordingSourceRequest[] sources) =>
+        new(folder, mode, format, AppConstants.DefaultMp3BitrateKbps, AppConstants.DefaultOpusBitrateKbps, sources);
+
+    private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMilliseconds = 5_000)
+    {
+        long deadline = Environment.TickCount64 + timeoutMilliseconds;
+        while (!condition())
+        {
+            if (Environment.TickCount64 > deadline)
+                throw new TimeoutException("Condition was not met in time.");
+            await Task.Delay(20);
+        }
+    }
+
+    [Fact]
+    public async Task SeparateRecording_WritesAlignedTracksWithIndependentTones_AndPauseExcludesTime()
+    {
+        using var folder = new TempFolder();
+        var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(SystemToneHz: 440, MicrophoneToneHz: 220, Amplitude: 0.4));
+        var engine = new RecordingEngine(backend, new AudioConversionService());
+        try
+        {
+            await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
+                new RecordingSourceRequest(RecordingSourceKind.System),
+                new RecordingSourceRequest(RecordingSourceKind.Microphone)));
+            await Task.Delay(1300);
+            await engine.PauseAsync();
+            Assert.Equal(RecordingState.Paused, engine.State);
+            await Task.Delay(400);
+            await engine.ResumeAsync();
+            Assert.Equal(RecordingState.Recording, engine.State);
+            await Task.Delay(500);
+            RecordingResult result = await engine.StopAsync();
+
+            Assert.True(result.Succeeded, result.Message);
+            Assert.Equal(RecordingState.Completed, engine.State);
+            Assert.Equal(2, result.OutputPaths.Count);
+            string systemPath = Assert.Single(result.OutputPaths, p => p.Contains("_system"));
+            string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
+            using var systemReader = new WavReader(systemPath);
+            using var micReader = new WavReader(micPath);
+
+            // About 1.8 s of active recording; the 0.4 s pause must not appear in either track.
+            Assert.InRange(systemReader.Duration.TotalSeconds, 1.45, 2.15);
+            Assert.InRange(micReader.Duration.TotalSeconds, 1.45, 2.15);
+            Assert.True(Math.Abs(systemReader.FrameCount - micReader.FrameCount) < 48_000 * 0.05,
+                $"Track lengths differ by {Math.Abs(systemReader.FrameCount - micReader.FrameCount) / 48.0:0.0} ms.");
+
+            float[] system = systemReader.ReadAllForTests();
+            float[] mic = micReader.ReadAllForTests();
+            // A resumed stream may start at any phase, so measure each active segment around the pause seam.
+            ReadOnlySpan<float> systemBefore = system.AsSpan(0, 48_000 * 2);
+            ReadOnlySpan<float> systemAfter = system.AsSpan(system.Length - 12_000 * 2);
+            ReadOnlySpan<float> micBefore = mic.AsSpan(0, 48_000 * 2);
+            ReadOnlySpan<float> micAfter = mic.AsSpan(mic.Length - 12_000 * 2);
+            Assert.InRange(TestAudio.AmplitudeAt(systemBefore, 440), 0.35, 0.45);
+            Assert.InRange(TestAudio.AmplitudeAt(systemAfter, 440), 0.35, 0.45);
+            Assert.True(TestAudio.AmplitudeAt(systemBefore, 220) < 0.03);
+            Assert.True(TestAudio.AmplitudeAt(systemAfter, 220) < 0.03);
+            Assert.InRange(TestAudio.AmplitudeAt(micBefore, 220), 0.35, 0.45);
+            Assert.InRange(TestAudio.AmplitudeAt(micAfter, 220), 0.35, 0.45);
+            Assert.True(TestAudio.AmplitudeAt(micBefore, 440) < 0.03);
+            Assert.True(TestAudio.AmplitudeAt(micAfter, 440) < 0.03);
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task MixedAndBothModes_ProduceMixedFileAndKeepTrackFilesWhenRequested()
+    {
+        using var mixedFolder = new TempFolder();
+        var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(Amplitude: 0.3));
+        var engine = new RecordingEngine(backend, new AudioConversionService());
+        try
+        {
+            await engine.StartAsync(Request(mixedFolder.Path, OutputMode.Mixed, RecordingFormat.Wav,
+                new RecordingSourceRequest(RecordingSourceKind.System),
+                new RecordingSourceRequest(RecordingSourceKind.Microphone)));
+            await Task.Delay(900);
+            RecordingResult mixed = await engine.StopAsync();
+            Assert.True(mixed.Succeeded, mixed.Message);
+            string mixedPath = Assert.Single(mixed.OutputPaths);
+            Assert.DoesNotContain("_system", mixedPath);
+            float[] samples = TestAudio.ReadAll(mixedPath);
+            Assert.True(TestAudio.AmplitudeAt(samples, 440) > 0.25);
+            Assert.True(TestAudio.AmplitudeAt(samples, 220) > 0.25);
+            Assert.DoesNotContain(Directory.GetFiles(mixedFolder.Path), f => f.EndsWith(".part") || f.EndsWith(".mixpart"));
+
+            using var bothFolder = new TempFolder();
+            await engine.StartAsync(Request(bothFolder.Path, OutputMode.Both, RecordingFormat.Wav,
+                new RecordingSourceRequest(RecordingSourceKind.System),
+                new RecordingSourceRequest(RecordingSourceKind.Microphone)));
+            await Task.Delay(800);
+            RecordingResult both = await engine.StopAsync();
+            Assert.True(both.Succeeded, both.Message);
+            Assert.Equal(3, both.OutputPaths.Count);
+            string mixedOfBoth = Assert.Single(both.OutputPaths, p => !p.Contains("_system") && !p.Contains("_microphone"));
+            float[] bothSamples = TestAudio.ReadAll(mixedOfBoth);
+            Assert.True(TestAudio.AmplitudeAt(bothSamples, 440) > 0.25);
+            Assert.True(TestAudio.AmplitudeAt(bothSamples, 220) > 0.25);
+            Assert.Equal(3, Directory.GetFiles(bothFolder.Path, "*.wav").Length);
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ApplicationOnly_RecordsSelectedAppTone_AndMicrophoneOnlyAlsoWorks()
+    {
+        using var folder = new TempFolder();
+        var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(ApplicationAToneHz: 440, ApplicationBToneHz: 1000, Amplitude: 0.4));
+        var engine = new RecordingEngine(backend, new AudioConversionService());
+        try
+        {
+            await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
+                new RecordingSourceRequest(RecordingSourceKind.Application, ApplicationId: "fake-b", ApplicationName: "Fake Player B")));
+            await Task.Delay(800);
+            RecordingResult appResult = await engine.StopAsync();
+            Assert.True(appResult.Succeeded, appResult.Message);
+            string appPath = Assert.Single(appResult.OutputPaths);
+            Assert.Contains("fake-player-b", appPath);
+            float[] appSamples = TestAudio.ReadAll(appPath);
+            Assert.InRange(TestAudio.AmplitudeAt(appSamples, 1000), 0.35, 0.45);
+            Assert.True(TestAudio.AmplitudeAt(appSamples, 440) < 0.03);
+
+            await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
+                new RecordingSourceRequest(RecordingSourceKind.Microphone, MicrophoneDeviceId: "fake-mic")));
+            await Task.Delay(800);
+            RecordingResult micResult = await engine.StopAsync();
+            Assert.True(micResult.Succeeded, micResult.Message);
+            string micPath = Assert.Single(micResult.OutputPaths);
+            Assert.Contains("_microphone.wav", micPath);
+            float[] micSamples = TestAudio.ReadAll(micPath);
+            Assert.InRange(TestAudio.AmplitudeAt(micSamples, 220), 0.35, 0.45);
+            Assert.True(TestAudio.AmplitudeAt(micSamples, 440) < 0.03);
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Mp3Recording_ConvertsOnStopVerifiesAndRemovesWav()
+    {
+        using var folder = new TempFolder();
+        var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(Amplitude: 0.4));
+        var engine = new RecordingEngine(backend, new AudioConversionService());
+        try
+        {
+            await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Mp3,
+                new RecordingSourceRequest(RecordingSourceKind.System)));
+            await Task.Delay(1000);
+            RecordingResult result = await engine.StopAsync();
+
+            Assert.True(result.Succeeded, result.Message);
+            Assert.Empty(result.ConversionErrors);
+            string mp3 = Assert.Single(result.OutputPaths);
+            Assert.EndsWith(".mp3", mp3);
+            Assert.True(File.Exists(mp3));
+            Assert.Empty(Directory.GetFiles(folder.Path, "*.wav"));
+            Assert.Empty(Directory.GetFiles(folder.Path, "*.part"));
+            Assert.InRange(TestAudio.DurationSeconds(mp3), 0.65, 1.5);
+            Assert.True(TestAudio.AmplitudeAt(TestAudio.ReadAll(mp3), 440) > 0.3);
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task OpusRecording_ConvertsOnStopVerifiesAndRemovesWav()
+    {
+        using var folder = new TempFolder();
+        var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(Amplitude: 0.4));
+        var engine = new RecordingEngine(backend, new AudioConversionService());
+        try
+        {
+            await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Opus,
+                new RecordingSourceRequest(RecordingSourceKind.System)));
+            await Task.Delay(1000);
+            RecordingResult result = await engine.StopAsync();
+
+            Assert.True(result.Succeeded, result.Message);
+            Assert.Empty(result.ConversionErrors);
+            string opus = Assert.Single(result.OutputPaths);
+            Assert.EndsWith(".opus", opus);
+            Assert.True(File.Exists(opus));
+            Assert.Empty(Directory.GetFiles(folder.Path, "*.wav"));
+            Assert.Empty(Directory.GetFiles(folder.Path, "*.part"));
+            Assert.InRange(TestAudio.DurationSeconds(opus), 0.65, 1.5);
+            Assert.True(TestAudio.AmplitudeAt(TestAudio.ReadAll(opus), 440) > 0.25);
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task SilentSource_RaisesExplainedWarningAndStillKeepsFile()
+    {
+        using var folder = new TempFolder();
+        var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(Silent: true));
+        var engine = new RecordingEngine(backend, new AudioConversionService(), silenceSeconds: 0.35);
+        var messages = new List<RecordingMessage>();
+        engine.Message += m => messages.Add(m);
+        try
+        {
+            await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
+                new RecordingSourceRequest(RecordingSourceKind.System)));
+            await WaitUntilAsync(() => messages.Any(m => m.Text.Contains("No audio has been detected")), 3_000);
+            await Task.Delay(150);
+            RecordingResult result = await engine.StopAsync();
+
+            Assert.True(result.Succeeded, result.Message);
+            string message = Assert.Single(messages, m => m.Text.Contains("No audio has been detected")).Text;
+            Assert.Contains("Nothing may be playing", message);
+            Assert.Contains("permission", message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("protected", message, StringComparison.OrdinalIgnoreCase);
+            string path = Assert.Single(result.OutputPaths);
+            Assert.True(new WavReader(path).FrameCount > 0);
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task TerminalSourceFault_StopsCleanlyKeepsFileAndReportsReason()
+    {
+        using var folder = new TempFolder();
+        var backend = new FakeAudioCaptureBackend();
+        var engine = new RecordingEngine(backend, new AudioConversionService());
+        var completed = new TaskCompletionSource<RecordingResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.Completed += r => completed.TrySetResult(r);
+        try
+        {
+            await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
+                new RecordingSourceRequest(RecordingSourceKind.Application, ApplicationId: "fake-a", ApplicationName: "Fake Player A")));
+            await Task.Delay(500);
+            backend.CreatedSources[0].SimulateFault(FaultKind.AppExited, "Fake Player A exited. The recording was saved.", true);
+            RecordingResult result = await completed.Task.WaitAsync(TimeSpan.FromSeconds(8));
+
+            Assert.True(result.Succeeded, result.Message);
+            Assert.Contains("exited", result.Message, StringComparison.OrdinalIgnoreCase);
+            string output = Assert.Single(result.OutputPaths);
+            Assert.True(new WavReader(output).FrameCount > 0);
+            Assert.Equal(RecordingState.Completed, engine.State);
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task MissingOrReadOnlyFolder_FailsBeforeCreatingSources_AndUnavailableAppNeverFallsBackToSystem()
+    {
+        using var folder = new TempFolder();
+        var backend = new FakeAudioCaptureBackend();
+        var engine = new RecordingEngine(backend, new AudioConversionService());
+        try
+        {
+            string missing = folder.File("does-not-exist");
+            await Assert.ThrowsAsync<RecordingFolderUnavailableException>(() => engine.StartAsync(Request(missing, OutputMode.Separate, RecordingFormat.Wav,
+                new RecordingSourceRequest(RecordingSourceKind.System))));
+            Assert.Equal(RecordingState.Idle, engine.State);
+            Assert.Empty(backend.CreatedSources);
+
+            if (!OperatingSystem.IsWindows())
+            {
+                string readOnly = folder.File("readonly");
+                Directory.CreateDirectory(readOnly);
+                File.SetUnixFileMode(readOnly, UnixFileMode.UserRead | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                try
+                {
+                    await Assert.ThrowsAsync<RecordingFolderUnavailableException>(() => engine.StartAsync(Request(readOnly, OutputMode.Separate, RecordingFormat.Wav,
+                        new RecordingSourceRequest(RecordingSourceKind.System))));
+                    Assert.Equal(RecordingState.Idle, engine.State);
+                    Assert.Empty(backend.CreatedSources);
+                }
+                finally
+                {
+                    File.SetUnixFileMode(readOnly, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                }
+            }
+
+            backend.ApplicationAvailable = false;
+            backend.ApplicationUnavailableReason = "Process loopback needs Windows 11.";
+            CaptureUnavailableException unavailable = await Assert.ThrowsAsync<CaptureUnavailableException>(() => engine.StartAsync(
+                Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
+                    new RecordingSourceRequest(RecordingSourceKind.Application, ApplicationId: "fake-a", ApplicationName: "Fake Player A"))));
+            Assert.Contains("Windows 11", unavailable.Message);
+            Assert.Equal(RecordingState.Idle, engine.State);
+            Assert.DoesNotContain(Directory.GetFiles(folder.Path), f => f.EndsWith(".wav") || f.EndsWith(".part"));
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+    }
+}
