@@ -7,25 +7,33 @@ namespace SystemAudioRecording.Audio.Linux;
 
 /// <summary>
 /// Linux capture through PulseAudio or PipeWire's pipewire-pulse. Whole-system capture reads the default
-/// sink's .monitor source; single-app capture moves the app's sink-inputs to a private null sink, loops that
-/// sink back to the user's output (so the app stays audible), and records the null sink's monitor.
+/// sink's .monitor source. Single-app capture monitors the app's sink-inputs directly with
+/// "parec --monitor-stream" on PulseAudio. Where monitor streams are not supported (pipewire-pulse), it falls
+/// back to moving the app's sink-inputs to a private null sink with a loopback to the original output, and
+/// records that sink's monitor; those modules are recorded in a state file and cleaned up at the next launch
+/// if the app crashed before removing them.
 /// </summary>
 public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend
 {
     private readonly PulseClient _pulse;
     private readonly string _parecPath;
+    private readonly bool _supportsMonitorStream;
+    private readonly CaptureModuleState _moduleState;
 
-    public LinuxAudioCaptureBackend(string? pactlPath = null, string? parecPath = null)
+    public LinuxAudioCaptureBackend(string? pactlPath = null, string? parecPath = null, string? captureStatePath = null)
     {
         pactlPath ??= Environment.GetEnvironmentVariable("SAR_PACTL_PATH");
         parecPath ??= Environment.GetEnvironmentVariable("SAR_PAREC_PATH");
         pactlPath = string.IsNullOrWhiteSpace(pactlPath) ? "pactl" : pactlPath;
         _parecPath = string.IsNullOrWhiteSpace(parecPath) ? "parec" : parecPath;
         _pulse = new PulseClient(pactlPath);
+        _moduleState = new CaptureModuleState(captureStatePath);
         var probe = _pulse.RunPactlAsync(["info"], 4_000).GetAwaiter().GetResult();
         if (probe.ExitCode == 0)
         {
             Availability = new BackendAvailability(true, null);
+            _supportsMonitorStream = PulseClient.SupportsMonitorStream(PulseClient.ParseInfoValue(probe.StdOut, "Server Name"));
+            CleanupLeftoverCaptureModules();
         }
         else
         {
@@ -102,7 +110,36 @@ public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend
             .ToList();
         if (matches.Count == 0)
             throw new CaptureUnavailableException($"'{appKey}' is not playing audio right now. Start playback in the app, refresh the list, and try again.");
-        return new LinuxApplicationSource(_pulse, _parecPath, appKey, matches[0].Name);
+        if (_supportsMonitorStream)
+            return new PulseMonitorStreamSource(_pulse, _parecPath, appKey, matches[0].Name);
+        return new LinuxApplicationSource(_pulse, _parecPath, appKey, matches[0].Name, _moduleState);
+    }
+
+    private void CleanupLeftoverCaptureModules()
+    {
+        CaptureModuleState? leftover = CaptureModuleState.TryRead(_moduleState.Path);
+        if (leftover is null)
+            return;
+        var (nullSink, _, nullModule, loopModule) = leftover.TakePending();
+        try
+        {
+            if (nullSink is not null)
+            {
+                string? defaultSink = _pulse.GetDefaultSinkAsync().GetAwaiter().GetResult();
+                if (!string.IsNullOrWhiteSpace(defaultSink))
+                    _pulse.MoveSinkInputsToDefaultAsync(nullSink, defaultSink).GetAwaiter().GetResult();
+            }
+
+            if (loopModule >= 0)
+                _pulse.UnloadModuleAsync(loopModule).GetAwaiter().GetResult();
+            if (nullModule >= 0)
+                _pulse.UnloadModuleAsync(nullModule).GetAwaiter().GetResult();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or OperationCanceledException)
+        {
+        }
+
+        leftover.Clear();
     }
 
     public async Task<IAudioSource> CreateMicrophoneSourceAsync(string? deviceId, AudioCaptureRequest request, CancellationToken cancellationToken = default)
@@ -177,6 +214,8 @@ public sealed class LinuxApplicationSource : IAudioSource
     private readonly string _parecPath;
     private readonly string _appKey;
     private readonly string _displayName;
+    private readonly CaptureModuleState _moduleState;
+    private readonly HashSet<int> _knownPids = [];
     private readonly object _gate = new();
     private ParecAudioSource? _parec;
     private string? _nullSinkName;
@@ -185,12 +224,13 @@ public sealed class LinuxApplicationSource : IAudioSource
     private int _loopbackModule = -1;
     private bool _running;
 
-    public LinuxApplicationSource(PulseClient pulse, string parecPath, string appKey, string displayName)
+    public LinuxApplicationSource(PulseClient pulse, string parecPath, string appKey, string displayName, CaptureModuleState? moduleState = null)
     {
         _pulse = pulse;
         _parecPath = parecPath;
         _appKey = appKey;
         _displayName = displayName;
+        _moduleState = moduleState ?? new CaptureModuleState();
     }
 
     public string Id => "pulse:" + Uri.EscapeDataString(_appKey);
@@ -235,15 +275,25 @@ public sealed class LinuxApplicationSource : IAudioSource
         if (matches.Count == 0)
             throw new CaptureUnavailableException($"'{_appKey}' is not playing audio right now.");
         string originalSink = sinks.FirstOrDefault(s => s.Index == matches[0].Sink)?.Name ?? fallbackSink;
+        lock (_gate)
+        {
+            foreach (PulseSinkInput match in matches)
+            {
+                if (match.ProcessId is int pid)
+                    _knownPids.Add(pid);
+            }
+        }
 
         string nullSink = "sar_capture_" + Guid.NewGuid().ToString("N")[..12];
         int nullModule = await _pulse.LoadModuleAsync("module-null-sink",
             $"sink_name={nullSink} rate=48000 channels=2 sink_properties=device.description=SAR-Capture").ConfigureAwait(false);
+        _moduleState.Update(nullSink, originalSink, nullModule, -1);
         int loopbackModule = -1;
         try
         {
             loopbackModule = await _pulse.LoadModuleAsync("module-loopback",
                 $"source={nullSink}.monitor sink={originalSink} latency_msec=20 source_name={nullSink}_loop").ConfigureAwait(false);
+            _moduleState.Update(nullSink, originalSink, nullModule, loopbackModule);
 
             int moved = 0;
             foreach (PulseSinkInput input in matches)
@@ -267,8 +317,22 @@ public sealed class LinuxApplicationSource : IAudioSource
             var parec = new ParecAudioSource(_parecPath, nullSink + ".monitor", RecordingSourceKind.Application, Id, DisplayName, async ct =>
             {
                 IReadOnlyList<PulseSinkInput> current = await _pulse.ListSinkInputsAsync(ct).ConfigureAwait(false);
-                bool stillPlaying = current.Any(i => i.AppKey == _appKey);
-                return stillPlaying ? null : $"'{_appKey}' exited or stopped playing. The recording was stopped cleanly and the file was kept.";
+                List<PulseSinkInput> matches = current.Where(i => i.AppKey == _appKey).ToList();
+                bool pidAlive;
+                lock (_gate)
+                {
+                    foreach (PulseSinkInput match in matches)
+                    {
+                        if (match.ProcessId is int pid)
+                            _knownPids.Add(pid);
+                    }
+
+                    pidAlive = ProcessLiveness.AnyAlive(_knownPids);
+                }
+
+                if (matches.Count > 0 || pidAlive)
+                    return null;
+                return $"'{_appKey}' exited. The recording was stopped cleanly and the file was kept.";
             });
             parec.Faulted += fault => Faulted?.Invoke(fault);
             lock (_gate)
@@ -284,6 +348,7 @@ public sealed class LinuxApplicationSource : IAudioSource
             }
 
             await _pulse.UnloadModuleAsync(nullModule).ConfigureAwait(false);
+            _moduleState.Clear();
             lock (_gate)
             {
                 _nullSinkName = null;
@@ -346,6 +411,8 @@ public sealed class LinuxApplicationSource : IAudioSource
             await _pulse.UnloadModuleAsync(loopModule, CancellationToken.None).ConfigureAwait(false);
         if (nullModule >= 0)
             await _pulse.UnloadModuleAsync(nullModule, CancellationToken.None).ConfigureAwait(false);
+        if (nullModule >= 0 || loopModule >= 0 || nullSink is not null)
+            _moduleState.Clear();
     }
 
     public void Dispose()

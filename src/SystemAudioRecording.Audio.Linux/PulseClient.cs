@@ -83,6 +83,25 @@ public sealed class PulseClient
         return ParseInfoValue(result.StdOut, "Default Source");
     }
 
+    public async Task<string?> GetServerNameAsync(CancellationToken cancellationToken = default)
+    {
+        var result = await RunPactlAsync(["info"], cancellationToken: cancellationToken).ConfigureAwait(false);
+        return result.ExitCode == 0 ? ParseInfoValue(result.StdOut, "Server Name") : null;
+    }
+
+    /// <summary>
+    /// PulseAudio's parec supports recording one sink-input directly with --monitor-stream.
+    /// pipewire-pulse reports itself as "PulseAudio (on PipeWire ...)" and does not implement monitor streams,
+    /// so only a plain PulseAudio server is treated as supporting it.
+    /// </summary>
+    public static bool SupportsMonitorStream(string? serverName)
+    {
+        if (string.IsNullOrWhiteSpace(serverName))
+            return false;
+        string name = serverName.Trim();
+        return name.StartsWith("pulseaudio", StringComparison.OrdinalIgnoreCase) && !name.Contains("pipewire", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static string? ParseInfoValue(string info, string key)
     {
         foreach (string line in info.Split('\n'))
