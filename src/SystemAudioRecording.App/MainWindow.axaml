@@ -1,0 +1,13 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="SystemAudioRecording.App.MainWindow"
+        Title="System Audio Recording"
+        Width="720" Height="480" MinWidth="480" MinHeight="320"
+        WindowStartupLocation="CenterScreen">
+  <StackPanel Margin="24" Spacing="8">
+    <TextBlock Text="System Audio Recording" FontSize="24" FontWeight="SemiBold" />
+    <TextBlock x:Name="VersionText" />
+    <TextBlock TextWrapping="Wrap" Opacity="0.75"
+               Text="The capture core is available. The recording window is not built in this milestone." />
+  </StackPanel>
+</Window>

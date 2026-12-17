@@ -1,0 +1,208 @@
+using System.Diagnostics;
+using SystemAudioRecording.Core.Models;
+
+namespace SystemAudioRecording.Core.Audio;
+
+public sealed record FakeBackendOptions(
+    int SampleRate = 48_000,
+    int Channels = 2,
+    int BlockFrames = 480,
+    int IntervalMilliseconds = 10,
+    double SystemToneHz = 440,
+    double ApplicationAToneHz = 440,
+    double ApplicationBToneHz = 1000,
+    double MicrophoneToneHz = 220,
+    double Amplitude = 0.3,
+    bool Silent = false,
+    bool Paced = true,
+    double ClockSkew = 1.0);
+
+/// <summary>Deterministic tone generator used by automated tests; it is never selected by the desktop app.</summary>
+public sealed class FakeAudioCaptureBackend : IAudioCaptureBackend
+{
+    private readonly FakeBackendOptions _options;
+
+    public FakeAudioCaptureBackend(FakeBackendOptions? options = null) => _options = options ?? new FakeBackendOptions();
+
+    public string Name => "Fake audio backend";
+    public BackendAvailability Availability => new(true, null);
+    public bool SystemAvailable { get; set; } = true;
+    public bool ApplicationAvailable { get; set; } = true;
+    public string? ApplicationUnavailableReason { get; set; }
+    public Exception? NextCreateFailure { get; set; }
+    public List<FakeAudioSource> CreatedSources { get; } = [];
+
+    public Task<IReadOnlyList<AudioAppInfo>> GetActiveAppsAsync(CancellationToken cancellationToken = default)
+    {
+        IReadOnlyList<AudioAppInfo> apps = ApplicationAvailable
+            ? [new AudioAppInfo("fake-a", "Fake Player A", "fake-player-a", 101, true), new AudioAppInfo("fake-b", "Fake Player B", "fake-player-b", 102, true)]
+            : [];
+        return Task.FromResult(apps);
+    }
+
+    public Task<IReadOnlyList<AudioDeviceInfo>> GetMicrophonesAsync(CancellationToken cancellationToken = default)
+    {
+        IReadOnlyList<AudioDeviceInfo> devices = [new AudioDeviceInfo("fake-mic", "Fake Microphone", true)];
+        return Task.FromResult(devices);
+    }
+
+    public Task<IAudioSource> CreateSystemSourceAsync(AudioCaptureRequest request, CancellationToken cancellationToken = default)
+    {
+        if (!SystemAvailable)
+            throw new CaptureUnavailableException("System audio capture is unavailable in this fake backend.");
+        ThrowIfConfigured();
+        return Task.FromResult<IAudioSource>(CreateSource(RecordingSourceKind.System, "system", _options.SystemToneHz));
+    }
+
+    public Task<IAudioSource> CreateApplicationSourceAsync(string appId, AudioCaptureRequest request, CancellationToken cancellationToken = default)
+    {
+        if (!ApplicationAvailable)
+            throw new CaptureUnavailableException(ApplicationUnavailableReason ?? "Single-app capture is unavailable in this fake backend.");
+        ThrowIfConfigured();
+        double tone = appId.Equals("fake-b", StringComparison.OrdinalIgnoreCase) ? _options.ApplicationBToneHz : _options.ApplicationAToneHz;
+        return Task.FromResult<IAudioSource>(CreateSource(RecordingSourceKind.Application, appId, tone));
+    }
+
+    public Task<IAudioSource> CreateMicrophoneSourceAsync(string? deviceId, AudioCaptureRequest request, CancellationToken cancellationToken = default)
+    {
+        ThrowIfConfigured();
+        return Task.FromResult<IAudioSource>(CreateSource(RecordingSourceKind.Microphone, "microphone", _options.MicrophoneToneHz));
+    }
+
+    private FakeAudioSource CreateSource(RecordingSourceKind kind, string id, double tone)
+    {
+        var source = new FakeAudioSource(kind, id, tone, _options);
+        CreatedSources.Add(source);
+        return source;
+    }
+
+    private void ThrowIfConfigured()
+    {
+        if (NextCreateFailure is not null)
+        {
+            Exception failure = NextCreateFailure;
+            NextCreateFailure = null;
+            throw failure;
+        }
+    }
+}
+
+public sealed class FakeAudioSource : IAudioSource
+{
+    private readonly double _toneHz;
+    private readonly FakeBackendOptions _options;
+    private readonly object _gate = new();
+    private CancellationTokenSource? _cancellation;
+    private Task? _loop;
+    private double _phase;
+
+    public FakeAudioSource(RecordingSourceKind kind, string id, double toneHz, FakeBackendOptions options)
+    {
+        Kind = kind;
+        Id = id;
+        _toneHz = options.Silent ? 0 : toneHz;
+        _options = options;
+        DisplayName = kind switch
+        {
+            RecordingSourceKind.System => "System output (fake)",
+            RecordingSourceKind.Application => id + " (fake)",
+            _ => "Microphone (fake)",
+        };
+    }
+
+    public string Id { get; }
+    public string DisplayName { get; }
+    public RecordingSourceKind Kind { get; }
+    public AudioStreamFormat Format => new(_options.SampleRate, _options.Channels);
+    public bool IsRunning { get; private set; }
+    public event Action<SourceFault>? Faulted;
+
+    public void Start(IAudioSink sink)
+    {
+        lock (_gate)
+        {
+            if (IsRunning)
+                return;
+            var cancellation = new CancellationTokenSource();
+            _cancellation = cancellation;
+            IsRunning = true;
+            _loop = Task.Factory.StartNew(() => Produce(sink, cancellation.Token), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
+    }
+
+    public void Stop()
+    {
+        Task? loop;
+        lock (_gate)
+        {
+            if (!IsRunning)
+                return;
+            IsRunning = false;
+            _cancellation?.Cancel();
+            loop = _loop;
+            _cancellation = null;
+            _loop = null;
+        }
+
+        try
+        {
+            loop?.Wait(TimeSpan.FromSeconds(2));
+        }
+        catch (AggregateException)
+        {
+        }
+
+        _cancellation?.Dispose();
+    }
+
+    public void SimulateFault(FaultKind kind, string message, bool terminal) =>
+        Faulted?.Invoke(new SourceFault(kind, message, terminal));
+
+    private void Produce(IAudioSink sink, CancellationToken cancellationToken)
+    {
+        int frames = _options.BlockFrames;
+        var buffer = new float[frames * _options.Channels];
+        long firstFrame = 0;
+        double frequency = _toneHz;
+        long startTicks = Stopwatch.GetTimestamp();
+        long intervalTicks = (long)(Stopwatch.Frequency * _options.IntervalMilliseconds / 1000.0);
+        long nextTick = startTicks;
+
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                for (int i = 0; i < frames; i++)
+                {
+                    float sample = frequency <= 0 ? 0 : (float)(Math.Sin(_phase) * _options.Amplitude);
+                    _phase += 2 * Math.PI * frequency / _options.SampleRate;
+                    if (_phase > 2 * Math.PI)
+                        _phase -= 2 * Math.PI;
+                    for (int c = 0; c < _options.Channels; c++)
+                        buffer[i * _options.Channels + c] = sample;
+                }
+
+                long timestamp = startTicks + (long)(firstFrame / (_options.SampleRate * _options.ClockSkew) * Stopwatch.Frequency);
+                sink.Write(buffer, firstFrame, timestamp, _options.SampleRate, _options.Channels);
+                firstFrame += frames;
+
+                if (_options.Paced)
+                {
+                    nextTick += intervalTicks;
+                    long delayTicks = nextTick - Stopwatch.GetTimestamp();
+                    if (delayTicks > 0)
+                    {
+                        int milliseconds = (int)Math.Max(1, delayTicks * 1000 / Stopwatch.Frequency);
+                        cancellationToken.WaitHandle.WaitOne(milliseconds);
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Faulted?.Invoke(new SourceFault(FaultKind.Other, ex.Message, true, ex));
+        }
+    }
+
+    public void Dispose() => Stop();
+}
