@@ -1,0 +1,816 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using SystemAudioRecording.Core.Audio;
+using SystemAudioRecording.Core.Conversion;
+using SystemAudioRecording.Core.Models;
+using SystemAudioRecording.Core.Recovery;
+using SystemAudioRecording.Core.Utilities;
+
+namespace SystemAudioRecording.Core.Recording;
+
+/// <summary>
+/// Owns the recording state machine and worker. Capture callbacks only fill ring buffers; this worker
+/// resamples, aligns, meters and writes to disk, then finalizes/mixes/converts once the recording ends.
+/// </summary>
+public sealed class RecordingEngine : IAsyncDisposable
+{
+    private readonly IAudioCaptureBackend _backend;
+    private readonly IAudioConversionService _converter;
+    private readonly Func<DateTimeOffset> _now;
+    private readonly double _silenceSeconds;
+    private readonly SemaphoreSlim _lifecycle = new(1, 1);
+    private readonly RecordingStateMachine _machine = new();
+    private Session? _session;
+    private bool _disposed;
+
+    public RecordingEngine(IAudioCaptureBackend backend, IAudioConversionService converter, Func<DateTimeOffset>? localNow = null, double silenceSeconds = AppConstants.SilentSourceWarningSeconds)
+    {
+        _backend = backend;
+        _converter = converter;
+        _now = localNow ?? (() => DateTimeOffset.Now);
+        _silenceSeconds = silenceSeconds;
+        _machine.StateChanged += (_, next) => StateChanged?.Invoke(next);
+    }
+
+    public RecordingState State => _machine.State;
+    public bool IsActive => State is RecordingState.Starting or RecordingState.Recording or RecordingState.Paused or RecordingState.Stopping or RecordingState.Converting;
+    public RecordingResult? LastResult { get; private set; }
+    public IProgress<double>? ConversionProgress { get; set; }
+    public IProgress<ConversionProgressInfo>? ConversionFileProgress { get; set; }
+
+    public event Action<RecordingState>? StateChanged;
+    public event Action<RecordingStatus>? StatusUpdated;
+    public event Action<RecordingMessage>? Message;
+    public event Action<RecordingResult>? Completed;
+
+    public async Task StartAsync(RecordingRequest request, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        Session? session = null;
+        var createdSources = new List<IAudioSource>();
+        var createdWriters = new List<WavWriter>();
+        try
+        {
+            if (State != RecordingState.Idle)
+            {
+                if (State is RecordingState.Completed or RecordingState.Faulted)
+                    _machine.Transition(RecordingState.Idle);
+                else
+                    throw new InvalidOperationException($"A recording is already active ({State}).");
+            }
+
+            ValidateRequest(request);
+            EnsureWritableFolder(request.SaveFolder);
+            _machine.Transition(RecordingState.Starting);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            session = new Session(request, _now());
+            string sessionId = session.Manifest.Id;
+            var captureRequest = new AudioCaptureRequest(sessionId, request.RequestedByName ?? AppConstants.Name);
+            foreach (RecordingSourceRequest sourceRequest in request.Sources)
+            {
+                IAudioSource source = sourceRequest.Kind switch
+                {
+                    RecordingSourceKind.System => await _backend.CreateSystemSourceAsync(captureRequest, cancellationToken).ConfigureAwait(false),
+                    RecordingSourceKind.Application => await _backend.CreateApplicationSourceAsync(sourceRequest.ApplicationId!, captureRequest, cancellationToken).ConfigureAwait(false),
+                    RecordingSourceKind.Microphone => await _backend.CreateMicrophoneSourceAsync(sourceRequest.MicrophoneDeviceId, captureRequest, cancellationToken).ConfigureAwait(false),
+                    _ => throw new ArgumentOutOfRangeException(nameof(sourceRequest.Kind)),
+                };
+                createdSources.Add(source);
+            }
+
+            string label = DetermineBaseLabel(request.Sources);
+            string desiredBase = FileNames.BuildBaseName(session.StartedLocal, label);
+            string baseName = MakeUniqueBase(request.SaveFolder, desiredBase, request.Format);
+            session.Manifest.BaseName = baseName;
+            session.Manifest.SaveFolder = Path.GetFullPath(request.SaveFolder);
+            session.Manifest.OutputMode = request.OutputMode;
+            session.Manifest.Format = request.Format;
+            session.Manifest.BitrateKbps = request.Format == RecordingFormat.Mp3 ? request.Mp3BitrateKbps : request.OpusBitrateKbps;
+
+            for (int i = 0; i < createdSources.Count; i++)
+            {
+                IAudioSource source = createdSources[i];
+                RecordingSourceRequest requested = request.Sources[i];
+                string key = SourceKeys.ForSource(source.Kind, requested.ApplicationId ?? requested.MicrophoneDeviceId);
+                if (session.Manifest.Tracks.Any(t => t.SourceKey == key))
+                    key += "-" + (i + 1);
+                string displayName = source.DisplayName;
+                string tempFile = $".{baseName}.{key}.track.wav.part";
+                string tempPath = Path.Combine(session.Manifest.SaveFolder, tempFile);
+                var writer = new WavWriter(tempPath);
+                createdWriters.Add(writer);
+                session.Manifest.Tracks.Add(new TrackManifest
+                {
+                    SourceKey = key,
+                    Kind = source.Kind,
+                    DisplayName = displayName,
+                    TempFileName = tempFile,
+                });
+                session.Tracks.Add(CreateTrackSession(key, displayName, source, writer, request));
+            }
+
+            session.Store = new PendingRecordingStore(session.Manifest.SaveFolder);
+            session.ManifestPath = session.Store.Save(session.Manifest);
+
+            foreach (IAudioSource source in createdSources)
+            {
+                IAudioSource captured = source;
+                captured.Faulted += fault => session.Faults.Enqueue(fault);
+            }
+
+            _session = session;
+            session.WorkerTask = Task.Run(() => RunWorkerAsync(session));
+            session.CompletionTask = MonitorSessionAsync(session);
+            _machine.Transition(RecordingState.Recording);
+        }
+        catch (Exception ex)
+        {
+            foreach (WavWriter writer in createdWriters)
+            {
+                try { await writer.DisposeAsync().ConfigureAwait(false); } catch { }
+                TryDelete(writer.TempPath);
+            }
+
+            foreach (IAudioSource source in createdSources)
+            {
+                try { source.Dispose(); } catch { }
+            }
+
+            if (session is not null)
+            {
+                try { session.Cancellation.Cancel(); } catch { }
+                session.Cancellation.Dispose();
+                _session = null;
+            }
+
+            if (State == RecordingState.Starting)
+            {
+                _machine.Transition(RecordingState.Faulted);
+                _machine.Transition(RecordingState.Idle);
+            }
+
+            throw;
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
+    }
+
+    public async Task PauseAsync(CancellationToken cancellationToken = default)
+    {
+        Session? session;
+        await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (State != RecordingState.Recording || _session is null)
+                throw new InvalidOperationException("Only an active recording can be paused.");
+            session = _session;
+            session.ResumeAck = null;
+            session.PauseAck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            session.PauseRequested = true;
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
+
+        await WaitForAckAsync(session, session.PauseAck.Task, cancellationToken).ConfigureAwait(false);
+        await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (State == RecordingState.Recording)
+                _machine.Transition(RecordingState.Paused);
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
+    }
+
+    public async Task ResumeAsync(CancellationToken cancellationToken = default)
+    {
+        Session? session;
+        await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (State != RecordingState.Paused || _session is null)
+                throw new InvalidOperationException("Only a paused recording can be resumed.");
+            session = _session;
+            session.PauseAck = null;
+            session.ResumeAck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            session.ResumeRequested = true;
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
+
+        await WaitForAckAsync(session, session.ResumeAck.Task, cancellationToken).ConfigureAwait(false);
+        await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (State == RecordingState.Paused)
+                _machine.Transition(RecordingState.Recording);
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
+    }
+
+    public async Task<RecordingResult> StopAsync(CancellationToken cancellationToken = default)
+    {
+        Session? session;
+        await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            session = _session;
+            if (session is null)
+            {
+                if (LastResult is not null && State is RecordingState.Completed or RecordingState.Faulted)
+                    return LastResult;
+                throw new InvalidOperationException("No recording is active.");
+            }
+
+            if (State is RecordingState.Recording or RecordingState.Paused)
+                _machine.Transition(RecordingState.Stopping);
+            session.StopRequested = true;
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
+
+        return await session.CompletionTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task WaitForAckAsync(Session session, Task ack, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await ack.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // If the worker ended because of a fault, the completion handler reports the real outcome.
+        }
+    }
+
+    private async Task<RecordingResult> MonitorSessionAsync(Session session)
+    {
+        WorkerOutcome outcome = await session.WorkerTask.ConfigureAwait(false);
+        foreach (TrackSession track in session.Tracks)
+        {
+            try { track.Source.Dispose(); } catch { }
+        }
+
+        FinalizationOutcome? finalization = null;
+        Exception? failure = outcome.Error;
+        RecordingResult result;
+
+        try
+        {
+            await _lifecycle.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (State is RecordingState.Recording or RecordingState.Paused)
+                    _machine.Transition(RecordingState.Stopping);
+                else if (State == RecordingState.Starting)
+                    _machine.Transition(RecordingState.Stopping);
+            }
+            finally
+            {
+                _lifecycle.Release();
+            }
+
+            if (outcome.Error is null || outcome.HadWritableAudio)
+            {
+                if (session.Manifest.Format != RecordingFormat.Wav)
+                {
+                    await _lifecycle.WaitAsync().ConfigureAwait(false);
+                    try
+                    {
+                        if (State == RecordingState.Stopping)
+                            _machine.Transition(RecordingState.Converting);
+                    }
+                    finally
+                    {
+                        _lifecycle.Release();
+                    }
+                }
+
+                IProgress<ConversionProgressInfo> fileProgress = new Progress<ConversionProgressInfo>(info => ConversionFileProgress?.Report(info));
+                IProgress<double> progress = new Progress<double>(fraction =>
+                {
+                    ConversionProgress?.Report(fraction);
+                    fileProgress.Report(new ConversionProgressInfo(session.Manifest.BaseName, fraction));
+                });
+                finalization = await RecordingFinalizer.FinalizeAsync(session.Manifest, _converter, convertToTargetFormat: true, progress).ConfigureAwait(false);
+                session.Store.Delete(session.ManifestPath);
+            }
+            else
+            {
+                throw outcome.Error ?? new InvalidOperationException("Recording failed before any audio was captured.");
+            }
+
+            bool succeeded = outcome.Error is null;
+            string? message = outcome.Error is not null
+                ? CombineMessages(outcome.Error.Message, finalization.Message)
+                : finalization.Message;
+            result = new RecordingResult(
+                finalization is not null,
+                session.Manifest.Id,
+                session.Manifest.BaseName,
+                finalization?.FinalOutputPaths ?? [],
+                finalization?.WavOutputPaths ?? [],
+                finalization?.ConversionErrors ?? [],
+                message,
+                failure);
+        }
+        catch (Exception ex)
+        {
+            failure ??= ex;
+            result = new RecordingResult(
+                false,
+                session.Manifest.Id,
+                session.Manifest.BaseName,
+                [],
+                [],
+                [],
+                outcome.Error is not null ? CombineMessages(outcome.Error.Message, ex.Message) : ex.Message,
+                ex);
+            // No usable audio: remove empty track stubs and the manifest so the next launch does not report a false recovery.
+            if (!outcome.HadWritableAudio && finalization is null)
+            {
+                foreach (TrackManifest track in session.Manifest.Tracks)
+                    TryDelete(Path.Combine(session.Manifest.SaveFolder, Path.GetFileName(track.TempFileName)));
+                TryDelete(session.ManifestPath);
+            }
+        }
+
+        await _lifecycle.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (State is RecordingState.Recording or RecordingState.Paused)
+                _machine.Transition(RecordingState.Stopping);
+            if (State == RecordingState.Starting)
+                _machine.Transition(RecordingState.Faulted);
+            if (State is RecordingState.Stopping or RecordingState.Converting)
+            {
+                if (result.Succeeded)
+                {
+                    if (State == RecordingState.Stopping)
+                        _machine.Transition(RecordingState.Converting);
+                    _machine.Transition(RecordingState.Completed);
+                }
+                else
+                {
+                    _machine.Transition(RecordingState.Faulted);
+                }
+            }
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
+
+        LastResult = result;
+        session.Completion.TrySetResult(result);
+        _session = null;
+        session.Cancellation.Dispose();
+        Completed?.Invoke(result);
+        return result;
+    }
+
+    private async Task<WorkerOutcome> RunWorkerAsync(Session session)
+    {
+        bool anyStarted = false;
+        try
+        {
+            StartSources(session);
+            anyStarted = true;
+            session.Clock.Start();
+
+            while (true)
+            {
+                bool terminalFault = false;
+                while (session.Faults.TryDequeue(out SourceFault? fault))
+                {
+                    if (fault.IsTerminal)
+                    {
+                        session.FaultMessage = fault.Message;
+                        terminalFault = true;
+                    }
+                    else
+                    {
+                        Message?.Invoke(new RecordingMessage(fault.Message, true));
+                    }
+                }
+
+                if (session.PauseRequested && !session.IsPaused)
+                {
+                    StopSources(session);
+                    foreach (TrackSession track in session.Tracks)
+                    {
+                        track.Ring.Discard();
+                        track.NeedRebase = true;
+                        track.Silence.Reset();
+                        track.SilenceWarningIssued = false;
+                        track.Resampler.Reset();
+                        track.Drift.Reset();
+                    }
+
+                    session.Clock.Stop();
+                    session.IsPaused = true;
+                    session.PauseRequested = false;
+                    session.PauseAck?.TrySetResult();
+                }
+
+                if (session.ResumeRequested && session.IsPaused)
+                {
+                    session.IsPaused = false;
+                    session.ResumeRequested = false;
+                    StartSources(session);
+                    session.Clock.Start();
+                    session.ResumeAck?.TrySetResult();
+                }
+
+                if (session.StopRequested || terminalFault)
+                    break;
+
+                if (!session.IsPaused)
+                {
+                    foreach (TrackSession track in session.Tracks)
+                        ProcessAvailable(track, session);
+                }
+
+                PublishStatusIfDue(session, force: false);
+                try
+                {
+                    await Task.Delay(5).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+
+            StopSources(session);
+            session.Clock.Stop();
+            foreach (TrackSession track in session.Tracks)
+            {
+                ProcessAvailable(track, session);
+                await track.Writer.FinishAsync().ConfigureAwait(false);
+            }
+
+            PublishStatusIfDue(session, force: true);
+            return new WorkerOutcome(session.FaultMessage is null ? null : new InvalidOperationException(session.FaultMessage), null, anyStarted && session.Tracks.Any(t => t.Writer.FrameCount > 0));
+        }
+        catch (Exception ex)
+        {
+            TryStopSources(session);
+            session.Clock.Stop();
+            foreach (TrackSession track in session.Tracks)
+            {
+                try { await track.Writer.FinishAsync().ConfigureAwait(false); } catch { }
+            }
+
+            return new WorkerOutcome(ex, ex, session.Tracks.Any(t => t.Writer.FrameCount > 0));
+        }
+    }
+
+    private void StartSources(Session session)
+    {
+        var started = new List<TrackSession>();
+        try
+        {
+            foreach (TrackSession track in session.Tracks)
+            {
+                track.Source.Start(track.Ring);
+                started.Add(track);
+            }
+        }
+        catch
+        {
+            foreach (TrackSession track in started)
+            {
+                try { track.Source.Stop(); } catch { }
+            }
+
+            throw;
+        }
+    }
+
+    private static void StopSources(Session session)
+    {
+        foreach (TrackSession track in session.Tracks)
+        {
+            try { track.Source.Stop(); } catch { }
+        }
+    }
+
+    private static void TryStopSources(Session session)
+    {
+        foreach (TrackSession track in session.Tracks)
+        {
+            try { track.Source.Stop(); } catch { }
+            try { track.Source.Dispose(); } catch { }
+        }
+    }
+
+    private void ProcessAvailable(TrackSession track, Session session)
+    {
+        while (track.Ring.TryRead(track.RawScratch, out CaptureBlockInfo block))
+        {
+            if (block.FrameCount <= 0)
+                continue;
+            if (session.IsPaused)
+                continue;
+
+            if (track.NeedRebase || block.TimestampTicks < track.LastTimestampTicks)
+            {
+                track.Aligner.Rebase(track.Writer.FrameCount, block.TimestampTicks);
+                track.Drift.Reset();
+                track.Resampler.Reset();
+                track.NeedRebase = false;
+            }
+
+            track.LastTimestampTicks = block.TimestampTicks;
+            int stereoFrames = ChannelConverter.ToStereo(track.RawScratch, block.Channels, block.FrameCount, track.StereoScratch);
+            double correction = track.Drift.Update(block.FirstFrame, block.TimestampTicks, Stopwatch.Frequency);
+            double rateRatio = AppConstants.SampleRate / (double)block.SampleRate * correction;
+            int resampledFrames = track.Resampler.Process(track.StereoScratch, stereoFrames, rateRatio, track.ResampleScratch);
+            if (resampledFrames <= 0)
+                continue;
+
+            (int silenceFrames, int trimFrames) = track.Aligner.Plan(block.FirstFrame, block.TimestampTicks, block.SampleRate, resampledFrames);
+            if (silenceFrames > 0)
+            {
+                track.Writer.WriteSilence(silenceFrames);
+                track.Aligner.Commit(silenceFrames);
+            }
+
+            if (trimFrames < resampledFrames)
+            {
+                int writeFrames = resampledFrames - trimFrames;
+                track.Writer.WriteFrames(track.ResampleScratch.AsSpan(trimFrames * 2, writeFrames * 2), writeFrames);
+                track.Aligner.Commit(writeFrames);
+            }
+
+            LevelReading level = LevelMeter.Measure(track.ResampleScratch.AsSpan(trimFrames * 2, Math.Max(0, resampledFrames - trimFrames) * 2));
+            track.LastLevel = level;
+            if (level.Rms > 0.0005f)
+                track.SilenceWarningIssued = false;
+            if (!track.SilenceWarningIssued && track.Silence.Update(level, Stopwatch.GetTimestamp()))
+            {
+                track.SilenceWarningIssued = true;
+                Message?.Invoke(new RecordingMessage(
+                    $"No audio has been detected from {track.DisplayName} for about {_silenceSeconds:0} seconds. " +
+                    "Nothing may be playing, recording permission may have been denied, or the content may be protected (DRM).", true));
+            }
+        }
+    }
+
+    private void PublishStatusIfDue(Session session, bool force)
+    {
+        long now = Stopwatch.GetTimestamp();
+        if (!force && now - session.LastStatusTicks < Stopwatch.Frequency / 10)
+            return;
+        session.LastStatusTicks = now;
+        var tracks = new List<TrackStatus>(session.Tracks.Count);
+        foreach (TrackSession track in session.Tracks)
+        {
+            long dropped = track.Ring.DroppedFrames;
+            tracks.Add(new TrackStatus(track.Key, track.DisplayName, track.LastLevel, track.LastLevel.Rms <= 0.0005f, dropped));
+        }
+
+        StatusUpdated?.Invoke(new RecordingStatus(session.Clock.Elapsed, tracks, tracks.Sum(t => t.DroppedFrames), State));
+    }
+
+    private static void ValidateRequest(RecordingRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.SaveFolder))
+            throw new RecordingFolderUnavailableException("No save folder is configured.");
+        if (request.Sources is null || request.Sources.Count == 0)
+            throw new ArgumentException("Select at least one audio source (system/app and/or microphone).");
+        int scopeCount = request.Sources.Count(s => s.Kind is RecordingSourceKind.System or RecordingSourceKind.Application);
+        if (scopeCount > 1)
+            throw new ArgumentException("Choose either whole-system audio or one application, not both.");
+        if (request.Sources.Count(s => s.Kind == RecordingSourceKind.Microphone) > 1)
+            throw new ArgumentException("Only one microphone source can be recorded.");
+        foreach (RecordingSourceRequest source in request.Sources)
+        {
+            if (!Enum.IsDefined(source.Kind))
+                throw new ArgumentException("Unknown audio source kind.");
+            if (source.Kind == RecordingSourceKind.Application && string.IsNullOrWhiteSpace(source.ApplicationId))
+                throw new ArgumentException("Choose an application for single-app capture.");
+        }
+
+        if (!Enum.IsDefined(request.Format))
+            throw new ArgumentOutOfRangeException(nameof(request), "Unknown recording format.");
+        if (!Enum.IsDefined(request.OutputMode))
+            throw new ArgumentOutOfRangeException(nameof(request), "Unknown output mode.");
+    }
+
+    private static void EnsureWritableFolder(string folder)
+    {
+        if (!Directory.Exists(folder))
+            throw new RecordingFolderUnavailableException($"The save folder does not exist: {folder}. Choose another folder in Settings.");
+        string probe = Path.Combine(folder, ".sar-write-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
+            {
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new RecordingFolderUnavailableException($"The save folder is not writable: {folder}. Choose another folder in Settings.", ex);
+        }
+    }
+
+    private static string DetermineBaseLabel(IReadOnlyList<RecordingSourceRequest> sources)
+    {
+        RecordingSourceRequest? scope = sources.FirstOrDefault(s => s.Kind is RecordingSourceKind.System or RecordingSourceKind.Application);
+        if (scope is null)
+            return "microphone";
+        if (scope.Kind == RecordingSourceKind.System)
+            return "system";
+        return FileNames.Slugify(string.IsNullOrWhiteSpace(scope.ApplicationName) ? scope.ApplicationId ?? "app" : scope.ApplicationName!);
+    }
+
+    private static string MakeUniqueBase(string folder, string desiredBase, RecordingFormat format)
+    {
+        string current = desiredBase;
+        int suffix = 2;
+        while (ExistsAnyVariant(folder, current, format))
+        {
+            current = $"{desiredBase}_{suffix}";
+            suffix++;
+        }
+
+        return current;
+    }
+
+    private static bool ExistsAnyVariant(string folder, string baseName, RecordingFormat format)
+    {
+        string[] extensions = [FormatInfo.Extension(format), ".wav", ".mp3", ".opus"];
+        foreach (string extension in extensions)
+        {
+            if (File.Exists(Path.Combine(folder, baseName + extension)) ||
+                File.Exists(Path.Combine(folder, baseName + extension + ".part")) ||
+                File.Exists(Path.Combine(folder, baseName + extension + ".mixpart")))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static TrackSession CreateTrackSession(string key, string displayName, IAudioSource source, WavWriter writer, RecordingRequest request)
+    {
+        AudioStreamFormat format = source.Format;
+        if (format.SampleRate < 8_000 || format.SampleRate > 192_000 || format.Channels is < 1 or > 2)
+            throw new CaptureUnavailableException($"The backend reported an unsupported capture format for {displayName}: {format.SampleRate} Hz, {format.Channels} channels.");
+        int minimumFrames = Math.Max(format.SampleRate, (int)((long)format.SampleRate * Math.Max(500, request.MinimumBufferMillisecondsOrDefault()) / 1000));
+        int capacity = NextPowerOfTwo(minimumFrames * format.Channels);
+        var ring = new CaptureRingBuffer(capacity, 1024);
+        int rawCapacity = capacity;
+        int stereoScratchFloats = rawCapacity;
+        double maxRatio = Math.Max(1.0, AppConstants.SampleRate / 8_000.0) * 1.01;
+        int resampledFrames = (int)Math.Ceiling(rawCapacity / 2.0 * maxRatio) + 128;
+        return new TrackSession(key, displayName, source, writer, ring)
+        {
+            RawScratch = new float[rawCapacity],
+            StereoScratch = new float[stereoScratchFloats],
+            ResampleScratch = new float[resampledFrames * 2],
+        };
+    }
+
+    private static int NextPowerOfTwo(int value)
+    {
+        int result = 1;
+        while (result < value)
+            result <<= 1;
+        return result;
+    }
+
+    private static string CombineMessages(string first, string? second) =>
+        string.IsNullOrWhiteSpace(second) ? first.TrimEnd('.') + "." : first.TrimEnd('.') + ". " + second;
+
+    private static void TryDelete(string? path)
+    {
+        if (path is null)
+            return;
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        Session? session = _session;
+        if (session is not null)
+        {
+            session.StopRequested = true;
+            try
+            {
+                await session.CompletionTask.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or OperationCanceledException)
+            {
+            }
+        }
+
+        _lifecycle.Dispose();
+    }
+
+    private sealed class WorkerOutcome(Exception? error, Exception? reported, bool hadWritableAudio)
+    {
+        public Exception? Error { get; } = error;
+        public Exception? Reported { get; } = reported;
+        public bool HadWritableAudio { get; } = hadWritableAudio;
+    }
+
+    private sealed class Session
+    {
+        public Session(RecordingRequest request, DateTimeOffset startedLocal)
+        {
+            Request = request;
+            StartedLocal = startedLocal;
+            Manifest = new RecordingManifest
+            {
+                StartedAt = startedLocal,
+                SaveFolder = Path.GetFullPath(request.SaveFolder),
+                Format = request.Format,
+                OutputMode = request.OutputMode,
+                BitrateKbps = request.Format == RecordingFormat.Mp3 ? request.Mp3BitrateKbps : request.OpusBitrateKbps,
+            };
+        }
+
+        public RecordingRequest Request { get; }
+        public DateTimeOffset StartedLocal { get; }
+        public RecordingManifest Manifest { get; }
+        public PendingRecordingStore Store { get; set; } = null!;
+        public string ManifestPath { get; set; } = "";
+        public List<TrackSession> Tracks { get; } = [];
+        public CancellationTokenSource Cancellation { get; } = new();
+        public Stopwatch Clock { get; } = new();
+        public Task<WorkerOutcome> WorkerTask { get; set; } = null!;
+        public Task<RecordingResult> CompletionTask { get; set; } = null!;
+        public TaskCompletionSource<RecordingResult> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ConcurrentQueue<SourceFault> Faults { get; } = new();
+        public TaskCompletionSource? PauseAck { get; set; }
+        public TaskCompletionSource? ResumeAck { get; set; }
+        public volatile bool PauseRequested;
+        public volatile bool ResumeRequested;
+        public volatile bool StopRequested;
+        public volatile bool IsPaused;
+        public string? FaultMessage { get; set; }
+        public long LastStatusTicks;
+    }
+
+    private sealed class TrackSession
+    {
+        public TrackSession(string key, string displayName, IAudioSource source, WavWriter writer, CaptureRingBuffer ring)
+        {
+            Key = key;
+            DisplayName = displayName;
+            Source = source;
+            Writer = writer;
+            Ring = ring;
+        }
+
+        public string Key { get; }
+        public string DisplayName { get; }
+        public IAudioSource Source { get; }
+        public WavWriter Writer { get; }
+        public CaptureRingBuffer Ring { get; }
+        public StreamingResampler Resampler { get; } = new();
+        public DriftCorrector Drift { get; } = new(48_000);
+        public TimelineAligner Aligner { get; } = new(Stopwatch.Frequency);
+        public SilenceDetector Silence { get; } = new();
+        public float[] RawScratch { get; init; } = [];
+        public float[] StereoScratch { get; init; } = [];
+        public float[] ResampleScratch { get; init; } = [];
+        public bool NeedRebase { get; set; } = true;
+        public bool SilenceWarningIssued { get; set; }
+        public long LastTimestampTicks { get; set; } = long.MinValue;
+        public LevelReading LastLevel { get; set; }
+    }
+}
+
+internal static class RecordingRequestExtensions
+{
+    public static int MinimumBufferMillisecondsOrDefault(this RecordingRequest request) => 2_000;
+}

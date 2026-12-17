@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <RootNamespace>SystemAudioRecording.App</RootNamespace>
+    <AssemblyName>SystemAudioRecording</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.2.2" />
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SystemAudioRecording.Core\SystemAudioRecording.Core.csproj" />
+    <ProjectReference Include="..\SystemAudioRecording.Audio.Linux\SystemAudioRecording.Audio.Linux.csproj" />
+    <ProjectReference Include="..\SystemAudioRecording.Audio.Windows\SystemAudioRecording.Audio.Windows.csproj" />
+    <ProjectReference Include="..\SystemAudioRecording.Audio.MacOS\SystemAudioRecording.Audio.MacOS.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <AvaloniaResource Include="Assets\**" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(RuntimeIdentifier)' != '' And Exists('..\..\build\native\$(RuntimeIdentifier)')">
+    <Content Include="..\..\build\native\$(RuntimeIdentifier)\**\*" Link="runtimes\$(RuntimeIdentifier)\native\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(RuntimeIdentifier)' == ''">
+    <Content Include="..\..\build\native\linux-x64\libmp3lame.so*" Link="runtimes\linux-x64\native\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\build\native\linux-x64')" />
+  </ItemGroup>
+</Project>
