@@ -10,6 +10,12 @@ public interface IAudioSink
     bool Write(ReadOnlySpan<float> interleavedSamples, long firstFrame, long startTimestampTicks, int sampleRate, int channels);
 }
 
+/// <summary>Optional drop reporting from inside a capture source, added to the recording's dropped-frame total.</summary>
+public interface IDroppedFrameSource
+{
+    long DroppedFrames { get; }
+}
+
 /// <summary>One capture stream. Start and Stop are called from the recording worker, never from the audio callback.</summary>
 public interface IAudioSource : IDisposable
 {

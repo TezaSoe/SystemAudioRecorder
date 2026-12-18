@@ -120,9 +120,20 @@ public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend
         CaptureModuleState? leftover = CaptureModuleState.TryRead(_moduleState.Path);
         if (leftover is null)
             return;
+        CleanupLeftoverCaptureModulesAsync(leftover).GetAwaiter().GetResult();
+    }
+
+    private async Task CleanupLeftoverCaptureModulesAsync(CaptureModuleState leftover)
+    {
         var (nullSink, _, nullModule, loopModule) = leftover.TakePending();
         try
         {
+            // After a reboot the saved module ids can belong to other modules: only unload an id
+            // whose arguments still reference our own sar_capture sink name.
+            IReadOnlyList<(int Index, string Arguments)>? loadedModules = await _pulse.ListModulesAsync().ConfigureAwait(false);
+            nullModule = VerifyOwnModule(loadedModules, nullModule, nullSink);
+            loopModule = VerifyOwnModule(loadedModules, loopModule, nullSink);
+
             if (nullSink is not null)
             {
                 string? defaultSink = _pulse.GetDefaultSinkAsync().GetAwaiter().GetResult();
@@ -140,6 +151,27 @@ public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend
         }
 
         leftover.Clear();
+    }
+
+    /// <summary>
+    /// Returns the module index only when the loaded module's arguments contain our sink name.
+    /// When the server reports no modules at all (ownership cannot be checked), the previous
+    /// behaviour is kept so an older server still gets its leftover modules unloaded.
+    /// </summary>
+    private static int VerifyOwnModule(IReadOnlyList<(int Index, string Arguments)>? loadedModules, int moduleIndex, string? nullSink)
+    {
+        if (moduleIndex < 0)
+            return -1;
+        if (string.IsNullOrWhiteSpace(nullSink))
+            return -1;
+        if (loadedModules is null)
+            return moduleIndex;
+        foreach (var (index, arguments) in loadedModules)
+        {
+            if (index == moduleIndex)
+                return arguments.Contains(nullSink, StringComparison.Ordinal) ? moduleIndex : -1;
+        }
+        return -1;
     }
 
     public async Task<IAudioSource> CreateMicrophoneSourceAsync(string? deviceId, AudioCaptureRequest request, CancellationToken cancellationToken = default)
