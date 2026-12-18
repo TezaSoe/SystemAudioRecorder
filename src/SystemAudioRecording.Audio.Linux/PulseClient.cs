@@ -308,6 +308,94 @@ public sealed class PulseClient
         return moduleIndex;
     }
 
+    /// <summary>Returns the arguments of a loaded module, or null when the index is not a loaded module.</summary>
+    public async Task<string?> GetModuleArgumentsAsync(int moduleIndex, CancellationToken cancellationToken = default)
+    {
+        if (moduleIndex < 0)
+            return null;
+        var result = await RunPactlAsync(["list", "modules"], cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (result.ExitCode != 0)
+            return null;
+        return ParseModuleArguments(result.StdOut, moduleIndex);
+    }
+
+    /// <summary>
+    /// Lists loaded modules as (index, arguments). Returns null when the server could not be queried
+    /// or reported no module blocks at all (then module ownership cannot be verified).
+    /// </summary>
+    public async Task<IReadOnlyList<(int Index, string Arguments)>?> ListModulesAsync(CancellationToken cancellationToken = default)
+    {
+        var result = await RunPactlAsync(["list", "modules"], cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (result.ExitCode != 0)
+            return null;
+        return ParseModules(result.StdOut);
+    }
+
+    public static IReadOnlyList<(int Index, string Arguments)>? ParseModules(string pactlListModulesOutput)
+    {
+        var modules = new List<(int Index, string Arguments)>();
+        string? pendingHeader = null;
+        int pendingIndex = -1;
+        bool sawHeader = false;
+        foreach (string rawLine in pactlListModulesOutput.Split('\n'))
+        {
+            string line = rawLine.TrimEnd('\r');
+            if (line.StartsWith("Module #", StringComparison.Ordinal) || line.StartsWith("Module/Index:", StringComparison.Ordinal) || line.StartsWith("Module:", StringComparison.Ordinal))
+            {
+                if (sawHeader && pendingIndex >= 0)
+                    modules.Add((pendingIndex, ""));
+                sawHeader = true;
+                pendingHeader = line;
+                pendingIndex = ParseModuleIndex(line);
+            }
+            else if (pendingIndex >= 0 && line.TrimStart().StartsWith("Argument:", StringComparison.Ordinal))
+            {
+                modules.Add((pendingIndex, line.TrimStart()["Argument:".Length..].Trim()));
+                pendingIndex = -1;
+                pendingHeader = null;
+            }
+        }
+        if (pendingHeader is not null && pendingIndex >= 0)
+            modules.Add((pendingIndex, ""));
+        return sawHeader ? modules : null;
+    }
+
+    public static string? ParseModuleArguments(string pactlListModulesOutput, int moduleIndex)
+    {
+        // pactl list modules prints blocks like:
+        // Module #12
+        //   Name: module-null-sink
+        //   Argument: sink_name=sar_capture_abc ...
+        string? block = null;
+        foreach (string line in pactlListModulesOutput.Split('\n'))
+        {
+            if (line.StartsWith("Module #", StringComparison.Ordinal))
+                block = line;
+            else if (line.StartsWith("Module/Index:", StringComparison.Ordinal) || line.StartsWith("Module:", StringComparison.Ordinal))
+                block = line;
+            if (block is null)
+                continue;
+            if (line.TrimStart().StartsWith("Argument:", StringComparison.Ordinal))
+            {
+                int headerIndex = ParseModuleIndex(block);
+                if (headerIndex == moduleIndex)
+                    return line.TrimStart()["Argument:".Length..].Trim();
+            }
+        }
+        return null;
+    }
+
+    private static int ParseModuleIndex(string headerLine)
+    {
+        int hash = headerLine.IndexOf('#');
+        if (hash >= 0 && int.TryParse(headerLine[(hash + 1)..].TrimEnd(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int index))
+            return index;
+        int colon = headerLine.IndexOf(':');
+        if (colon >= 0 && int.TryParse(headerLine[(colon + 1)..].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out index))
+            return index;
+        return -1;
+    }
+
     public async Task UnloadModuleAsync(int moduleIndex, CancellationToken cancellationToken = default)
     {
         if (moduleIndex < 0)

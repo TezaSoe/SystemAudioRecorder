@@ -26,6 +26,11 @@ public sealed class ParecAudioSource : IAudioSource
     private volatile bool _running;
     private long _firstFrame;
     private long _startTicks;
+    private long _lastArrivalTicks;
+    private long _lastTimestampTicks;
+    private long _smoothedDeltaTicks;
+    private int _outsideRateCount;
+    private bool _hasArrival;
 
     public ParecAudioSource(string parecPath, string device, RecordingSourceKind kind, string id, string displayName, Func<CancellationToken, Task<string?>>? livenessCheck = null)
     {
@@ -82,6 +87,11 @@ public sealed class ParecAudioSource : IAudioSource
             _cancellation = new CancellationTokenSource();
             _firstFrame = 0;
             _startTicks = Stopwatch.GetTimestamp();
+            _lastArrivalTicks = 0;
+            _lastTimestampTicks = 0;
+            _smoothedDeltaTicks = 0;
+            _outsideRateCount = 0;
+            _hasArrival = false;
             _running = true;
             CancellationToken token = _cancellation.Token;
             _readerTask = Task.Factory.StartNew(() => ReadLoop(process, sink, token), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
@@ -159,7 +169,7 @@ public sealed class ParecAudioSource : IAudioSource
                 for (int i = 0; i < samples; i++)
                     floatBuffer[i] = BinaryPrimitives.ReadInt16LittleEndian(byteBuffer.AsSpan(i * 2, 2)) / 32768f;
 
-                long timestamp = _startTicks + (long)(_firstFrame * (double)Stopwatch.Frequency / SampleRate);
+                long timestamp = NextTimestamp(frames);
                 sink.Write(floatBuffer.AsSpan(0, samples), _firstFrame, timestamp, SampleRate, Channels);
                 _firstFrame += frames;
             }
@@ -185,6 +195,78 @@ public sealed class ParecAudioSource : IAudioSource
                 RaiseFault(new SourceFault(FaultKind.Other, "Audio capture from the sound server failed: " + ex.Message, true, ex));
         }
     }
+
+    /// <summary>
+    /// Real monotonic arrival time of the chunk, smoothed for scheduler jitter and corrected for the
+    /// pipeline latency, so that gaps (stalls, slow delivery) show up as timestamp gaps and the
+    /// aligner can insert matching silence. The frame count alone can never reveal a gap.
+    /// The smoother is an EMA of arrival time; its constant lag (latency correction) is subtracted
+    /// so the first chunk aligns with recording start, and a real discontinuity (stall) re-anchors
+    /// the smoother instead of being slowly averaged away.
+    /// </summary>
+    private long NextTimestamp(int frames)
+    {
+        long arrival = Stopwatch.GetTimestamp();
+        long nominalDelta = (long)Math.Round(frames * (double)Stopwatch.Frequency / SampleRate);
+        if (!_hasArrival)
+        {
+            // Latency correction: the first chunk's audio starts at recording start, not at its arrival
+            // (which includes process start-up and the sound server's buffering).
+            _lastArrivalTicks = arrival;
+            _lastTimestampTicks = _startTicks;
+            _smoothedDeltaTicks = 0;
+            _hasArrival = true;
+            return _startTicks;
+        }
+
+        long rawDelta = arrival - _lastArrivalTicks;
+        long advance;
+        // A jump far larger than a chunk is a real gap (stall, lost data): take it whole so the
+        // aligner inserts matching silence, and restart the interval estimate so the gap does not
+        // leak into later chunks.
+        long gapThreshold = Math.Max((long)(DiscontinuitySeconds * Stopwatch.Frequency), nominalDelta * 3);
+        if (rawDelta > gapThreshold)
+        {
+            advance = rawDelta;
+            _smoothedDeltaTicks = 0;
+            _outsideRateCount = 0;
+        }
+        else
+        {
+            _smoothedDeltaTicks = _smoothedDeltaTicks <= 0
+                ? rawDelta
+                : _smoothedDeltaTicks + (long)((rawDelta - _smoothedDeltaTicks) * TimestampSmoothingAlpha);
+
+            // Below the dead-band the difference is scheduler jitter and sound-server buffering, not
+            // clock drift: keep the capture sample clock authoritative so tiny transport wobble does
+            // not break phase continuity. A sustained rate outside the dead-band (a source delivering
+            // well slower or faster than real time) moves the timeline with the arrival clock; one
+            // isolated late chunk is not enough to switch.
+            long low = (long)(nominalDelta * (1.0 - RateDeadband));
+            long high = (long)(nominalDelta * (1.0 + RateDeadband));
+            if (_smoothedDeltaTicks < low || _smoothedDeltaTicks > high)
+                _outsideRateCount++;
+            else
+                _outsideRateCount = 0;
+            advance = _outsideRateCount >= SustainedDeviationChunks ? _smoothedDeltaTicks : nominalDelta;
+        }
+
+        // Audio already in this chunk spans at least its own duration, so the timestamp must not fall
+        // behind the previous timestamp plus those frames (otherwise the aligner would trim real audio
+        // that arrived in a burst, e.g. a buffer prefill from the sound server).
+        if (advance < nominalDelta)
+            advance = nominalDelta;
+
+        long timestamp = _lastTimestampTicks + advance;
+        _lastArrivalTicks = arrival;
+        _lastTimestampTicks = timestamp;
+        return timestamp;
+    }
+
+    private const double TimestampSmoothingAlpha = 0.25;
+    private const double DiscontinuitySeconds = 0.1;
+    private const double RateDeadband = 0.1;
+    private const int SustainedDeviationChunks = 2;
 
     private async Task MonitorLoop(Process process, CancellationToken cancellationToken)
     {

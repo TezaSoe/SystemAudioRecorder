@@ -1,0 +1,186 @@
+using System.Diagnostics;
+using SystemAudioRecording.Audio.Linux;
+using SystemAudioRecording.Core.Audio;
+using SystemAudioRecording.Core.Models;
+using Xunit;
+
+namespace SystemAudioRecording.Integration.Tests;
+
+/// <summary>
+/// ParecAudioSource must stamp chunks with the real (smoothed, latency-corrected) monotonic arrival
+/// time, not with start + frames / rate, so that TimelineAligner can insert silence for gaps and the
+/// recorded duration tracks the wall clock even when parec delivers slower than real time.
+/// </summary>
+public class LinuxCaptureTimestampTests
+{
+    private const string FakeParec = """
+        #!/usr/bin/env python3
+        import math, os, time
+        speed = float(os.environ.get("SAR_TS_SPEED", "1.0"))
+        stall_at_s = float(os.environ.get("SAR_TS_STALL_AT_S", "-1"))
+        stall_ms = float(os.environ.get("SAR_TS_STALL_MS", "0"))
+        run_s = float(os.environ.get("SAR_TS_RUN_S", "120"))
+        rate = 48000
+        chunk_frames = 960
+        buf = bytearray(chunk_frames * 4)
+        n = 0
+        start = time.monotonic()
+        next_due = start
+        stall_done = False
+        while time.monotonic() - start < run_s:
+            if not stall_done and stall_at_s >= 0 and (n / rate) >= stall_at_s:
+                time.sleep(stall_ms / 1000.0)
+                # A real source has nothing to deliver during the stall: push the schedule
+                # forward so the missed frames are never caught up.
+                next_due += stall_ms / 1000.0
+                stall_done = True
+            for f in range(chunk_frames):
+                v = int(0.2 * 32767 * math.sin(2 * math.pi * 440 * ((n + f) % rate) / rate))
+                b = v.to_bytes(2, "little", signed=True)
+                buf[f * 4:f * 4 + 2] = b
+                buf[f * 4 + 2:f * 4 + 4] = b
+            os.write(1, bytes(buf))
+            n += chunk_frames
+            next_due += chunk_frames / (rate * speed)
+            delay = next_due - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+        """;
+
+    private sealed record WriteRecord(long FirstFrame, long TimestampTicks, int Frames);
+
+    private sealed class CollectingSink : IAudioSink
+    {
+        public List<WriteRecord> Writes { get; } = [];
+        public long DroppedFrames => 0;
+        public bool Write(ReadOnlySpan<float> samples, long firstFrame, long startTimestampTicks, int sampleRate, int channels)
+        {
+            Writes.Add(new WriteRecord(firstFrame, startTimestampTicks, samples.Length / channels));
+            return true;
+        }
+    }
+
+    private static string WriteFakeParec(string directory)
+    {
+        string path = Path.Combine(directory, "fake_ts_parec.py");
+        File.WriteAllText(path, FakeParec);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(path, UnixFileMode.UserExecute | UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        return path;
+    }
+
+    [Fact]
+    public async Task SlowDelivery_TimestampsTrackWallClock()
+    {
+        // The fake parec delivers only 80% of real time: 2 s of wall clock yields ~1.6 s of frames.
+        string temp = Path.Combine(Path.GetTempPath(), "sar_ts_tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(temp);
+        try
+        {
+            Environment.SetEnvironmentVariable("SAR_TS_SPEED", "0.8");
+            string parec = WriteFakeParec(temp);
+            var source = new ParecAudioSource(parec, "sar_out.monitor", RecordingSourceKind.System, "system", "System");
+            var sink = new CollectingSink();
+            long wallStart = Stopwatch.GetTimestamp();
+            source.Start(sink);
+            await Task.Delay(2_000, TestContext.Current.CancellationToken);
+            source.Stop();
+            long wallEnd = Stopwatch.GetTimestamp();
+            double wall = (wallEnd - wallStart) / (double)Stopwatch.Frequency;
+
+            Assert.True(sink.Writes.Count > 10, $"Too few writes: {sink.Writes.Count}");
+            long deliveredFrames = sink.Writes.Sum(w => (long)w.Frames);
+            double deliveredSeconds = deliveredFrames / 48_000.0;
+            Assert.True(deliveredSeconds < wall * 0.9, $"Fake parec should deliver ~80% of real time; delivered {deliveredSeconds:F2} s of {wall:F2} s wall.");
+
+            long lastFrameEnd = sink.Writes.Max(w => w.FirstFrame + w.Frames);
+            double frameClockSeconds = lastFrameEnd / 48_000.0;
+            long firstTimestamp = sink.Writes[0].TimestampTicks;
+            long lastTimestamp = sink.Writes[^1].TimestampTicks;
+            double timestampClockSeconds = (lastTimestamp - firstTimestamp) / (double)Stopwatch.Frequency;
+
+            Assert.InRange(deliveredSeconds / wall, 0.75, 0.87);
+            Assert.True(Math.Abs(frameClockSeconds - deliveredSeconds) < 0.02,
+                "Frame positions must still track delivered audio.");
+            // The old code produced timestampClock == frameClock == deliveredSeconds, a ~400 ms error here.
+            Assert.True(Math.Abs(timestampClockSeconds - wall) < 0.1,
+                $"Timestamps must track the wall clock within 100 ms; got {timestampClockSeconds:F3} s vs {wall:F3} s wall.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SAR_TS_SPEED", null);
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task OneSecondStall_TimestampsSpanTheGap()
+    {
+        // 1 s of audio, a 1 s stall, then more audio: wall ~3 s, delivered ~2 s, timestamps must span ~3 s.
+        string temp = Path.Combine(Path.GetTempPath(), "sar_ts_tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(temp);
+        try
+        {
+            Environment.SetEnvironmentVariable("SAR_TS_STALL_AT_S", "1.0");
+            Environment.SetEnvironmentVariable("SAR_TS_STALL_MS", "1000");
+            string parec = WriteFakeParec(temp);
+            var source = new ParecAudioSource(parec, "sar_out.monitor", RecordingSourceKind.System, "system", "System");
+            var sink = new CollectingSink();
+            long wallStart = Stopwatch.GetTimestamp();
+            source.Start(sink);
+            await Task.Delay(3_200, TestContext.Current.CancellationToken);
+            source.Stop();
+            long wallEnd = Stopwatch.GetTimestamp();
+            double wall = (wallEnd - wallStart) / (double)Stopwatch.Frequency;
+            Assert.True(wall > 2.8, $"Wall clock too short: {wall:F2} s");
+
+            long deliveredFrames = sink.Writes.Sum(w => (long)w.Frames);
+            double deliveredSeconds = deliveredFrames / 48_000.0;
+            Assert.True(deliveredSeconds < wall - 0.5, $"Stall should leave a frame deficit; delivered {deliveredSeconds:F2} s of {wall:F2} s.");
+
+            long firstTimestamp = sink.Writes[0].TimestampTicks;
+            long lastTimestamp = sink.Writes[^1].TimestampTicks;
+            double timestampClockSeconds = (lastTimestamp - firstTimestamp) / (double)Stopwatch.Frequency;
+            Assert.True(Math.Abs(timestampClockSeconds - wall) < 0.15,
+                $"Timestamps must span the stall within 150 ms; got {timestampClockSeconds:F3} s vs {wall:F3} s wall.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SAR_TS_STALL_AT_S", null);
+            Environment.SetEnvironmentVariable("SAR_TS_STALL_MS", null);
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SlightlyFastClock_TimestampsStillTrackWallClock()
+    {
+        // A clock 0.1% off must still track the wall clock within 100 ms.
+        string temp = Path.Combine(Path.GetTempPath(), "sar_ts_tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(temp);
+        try
+        {
+            Environment.SetEnvironmentVariable("SAR_TS_SPEED", "1.001");
+            string parec = WriteFakeParec(temp);
+            var source = new ParecAudioSource(parec, "sar_out.monitor", RecordingSourceKind.System, "system", "System");
+            var sink = new CollectingSink();
+            long wallStart = Stopwatch.GetTimestamp();
+            source.Start(sink);
+            await Task.Delay(2_500, TestContext.Current.CancellationToken);
+            source.Stop();
+            long wallEnd = Stopwatch.GetTimestamp();
+            double wall = (wallEnd - wallStart) / (double)Stopwatch.Frequency;
+
+            long firstTimestamp = sink.Writes[0].TimestampTicks;
+            long lastTimestamp = sink.Writes[^1].TimestampTicks;
+            double timestampClockSeconds = (lastTimestamp - firstTimestamp) / (double)Stopwatch.Frequency;
+            Assert.True(Math.Abs(timestampClockSeconds - wall) < 0.1,
+                $"Timestamps must track the wall clock within 100 ms at 0.1% clock error; got {timestampClockSeconds:F3} s vs {wall:F3} s wall.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SAR_TS_SPEED", null);
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+}

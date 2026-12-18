@@ -586,6 +586,8 @@ public sealed class RecordingEngine : IAsyncDisposable
         foreach (TrackSession track in session.Tracks)
         {
             long dropped = track.Ring.DroppedFrames;
+            if (track.Source is IDroppedFrameSource sourceDrops)
+                dropped += sourceDrops.DroppedFrames;
             tracks.Add(new TrackStatus(track.Key, track.DisplayName, track.LastLevel, track.LastLevel.Rms <= 0.0005f, dropped));
         }
 
