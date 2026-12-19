@@ -47,7 +47,7 @@ public class LinuxCaptureTimestampTests
                 time.sleep(delay)
         """;
 
-    private sealed record WriteRecord(long FirstFrame, long TimestampTicks, int Frames);
+    private sealed record WriteRecord(long FirstFrame, long TimestampTicks, int Frames, long ArrivalTicks);
 
     private sealed class CollectingSink : IAudioSink
     {
@@ -55,7 +55,7 @@ public class LinuxCaptureTimestampTests
         public long DroppedFrames => 0;
         public bool Write(ReadOnlySpan<float> samples, long firstFrame, long startTimestampTicks, int sampleRate, int channels)
         {
-            Writes.Add(new WriteRecord(firstFrame, startTimestampTicks, samples.Length / channels));
+            Writes.Add(new WriteRecord(firstFrame, startTimestampTicks, samples.Length / channels, Stopwatch.GetTimestamp()));
             return true;
         }
     }
@@ -81,17 +81,19 @@ public class LinuxCaptureTimestampTests
             string parec = WriteFakeParec(temp);
             var source = new ParecAudioSource(parec, "sar_out.monitor", RecordingSourceKind.System, "system", "System");
             var sink = new CollectingSink();
-            long wallStart = Stopwatch.GetTimestamp();
             source.Start(sink);
             await Task.Delay(2_000, TestContext.Current.CancellationToken);
             source.Stop();
-            long wallEnd = Stopwatch.GetTimestamp();
-            double wall = (wallEnd - wallStart) / (double)Stopwatch.Frequency;
 
             Assert.True(sink.Writes.Count > 10, $"Too few writes: {sink.Writes.Count}");
+            // Measure wall time between the first and the last delivered block, so the fake parec's
+            // process startup and the Stop teardown are not counted as recorded time.
+            double wall = (sink.Writes[^1].ArrivalTicks - sink.Writes[0].ArrivalTicks) / (double)Stopwatch.Frequency;
             long deliveredFrames = sink.Writes.Sum(w => (long)w.Frames);
             double deliveredSeconds = deliveredFrames / 48_000.0;
-            Assert.True(deliveredSeconds < wall * 0.9, $"Fake parec should deliver ~80% of real time; delivered {deliveredSeconds:F2} s of {wall:F2} s wall.");
+            // The last block arrives at the end of that span, so leave it out of the rate check.
+            double deliveredInSpan = (deliveredFrames - sink.Writes[^1].Frames) / 48_000.0;
+            Assert.True(deliveredInSpan < wall * 0.9, $"Fake parec should deliver ~80% of real time; delivered {deliveredInSpan:F2} s of {wall:F2} s wall.");
 
             long lastFrameEnd = sink.Writes.Max(w => w.FirstFrame + w.Frames);
             double frameClockSeconds = lastFrameEnd / 48_000.0;
@@ -99,7 +101,7 @@ public class LinuxCaptureTimestampTests
             long lastTimestamp = sink.Writes[^1].TimestampTicks;
             double timestampClockSeconds = (lastTimestamp - firstTimestamp) / (double)Stopwatch.Frequency;
 
-            Assert.InRange(deliveredSeconds / wall, 0.75, 0.87);
+            Assert.InRange(deliveredInSpan / wall, 0.75, 0.87);
             Assert.True(Math.Abs(frameClockSeconds - deliveredSeconds) < 0.02,
                 "Frame positions must still track delivered audio.");
             // The old code produced timestampClock == frameClock == deliveredSeconds, a ~400 ms error here.
