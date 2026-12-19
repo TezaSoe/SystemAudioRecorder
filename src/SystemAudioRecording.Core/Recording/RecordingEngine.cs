@@ -465,7 +465,7 @@ public sealed class RecordingEngine : IAsyncDisposable
             foreach (TrackSession track in session.Tracks)
             {
                 ProcessAvailable(track, session);
-                await track.Writer.FinishAsync().ConfigureAwait(false);
+                await FinishAndCloseWriterAsync(track).ConfigureAwait(false);
             }
 
             PublishStatusIfDue(session, force: true);
@@ -477,10 +477,23 @@ public sealed class RecordingEngine : IAsyncDisposable
             session.Clock.Stop();
             foreach (TrackSession track in session.Tracks)
             {
-                try { await track.Writer.FinishAsync().ConfigureAwait(false); } catch { }
+                try { await FinishAndCloseWriterAsync(track).ConfigureAwait(false); } catch { }
             }
 
             return new WorkerOutcome(ex, ex, session.Tracks.Any(t => t.Writer.FrameCount > 0));
+        }
+    }
+
+    private static async Task FinishAndCloseWriterAsync(TrackSession track)
+    {
+        try
+        {
+            await track.Writer.FinishAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            // Close the file before finalization repairs and renames it; Windows rejects those while a handle is open.
+            await track.Writer.DisposeAsync().ConfigureAwait(false);
         }
     }
 

@@ -23,7 +23,7 @@ jobs:
           - name: macOS Apple Silicon
             os: macos-latest
           - name: macOS Intel
-            os: macos-13
+            os: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -35,5 +35,9 @@ jobs:
       - name: Build
         run: dotnet build SystemAudioRecording.sln --configuration Release
 
-      - name: Test
-        run: dotnet test SystemAudioRecording.sln --configuration Release --no-build
+      - name: Test Core
+        run: dotnet test tests/SystemAudioRecording.Core.Tests/SystemAudioRecording.Core.Tests.csproj --configuration Release --no-build
+
+      - name: Test Integration (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: dotnet test tests/SystemAudioRecording.Integration.Tests/SystemAudioRecording.Integration.Tests.csproj --configuration Release --no-build
