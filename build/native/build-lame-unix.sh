@@ -21,6 +21,14 @@ case "$platform" in
         ;;
 esac
 
+# LAME 3.100's export list names lame_init_old, which the library does not define.
+# GNU ld ignores this, but the macOS linker fails with "Undefined symbols: _lame_init_old".
+# Remove that one line from the export list (Homebrew applies the same fix).
+if [ "$platform" = "macos" ] && grep -qx 'lame_init_old' "$source_dir/include/libmp3lame.sym"; then
+    sed -i.bak '/^lame_init_old$/d' "$source_dir/include/libmp3lame.sym"
+    echo "Removed lame_init_old from include/libmp3lame.sym for the macOS linker"
+fi
+
 build_dir="$(mktemp -d "${TMPDIR:-/tmp}/lame-build.XXXXXX")"
 trap 'rm -rf "$build_dir"' EXIT
 
