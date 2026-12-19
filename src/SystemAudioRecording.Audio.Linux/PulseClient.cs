@@ -90,9 +90,8 @@ public sealed class PulseClient
     }
 
     /// <summary>
-    /// PulseAudio's parec supports recording one sink-input directly with --monitor-stream.
-    /// pipewire-pulse reports itself as "PulseAudio (on PipeWire ...)" and does not implement monitor streams,
-    /// so only a plain PulseAudio server is treated as supporting it.
+    /// Legacy server-name heuristic retained for compatibility. Newer pipewire-pulse versions do
+    /// support --monitor-stream, so capture decisions must use <see cref="ProbeMonitorStreamAsync"/>.
     /// </summary>
     public static bool SupportsMonitorStream(string? serverName)
     {
@@ -100,6 +99,94 @@ public sealed class PulseClient
             return false;
         string name = serverName.Trim();
         return name.StartsWith("pulseaudio", StringComparison.OrdinalIgnoreCase) && !name.Contains("pipewire", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Short runtime check for direct per-application capture: run parec against the real
+    /// sink-input with --monitor-stream and require one 20 ms chunk of audio before a timeout.
+    /// A server that lacks monitor-stream support exits with an error, so the caller can fall back
+    /// to the private null-sink path.
+    /// </summary>
+    public async Task<bool> ProbeMonitorStreamAsync(
+        string parecPath,
+        int sinkInputIndex,
+        string monitorDevice,
+        int timeoutMilliseconds = 1_000,
+        CancellationToken cancellationToken = default)
+    {
+        const int probeBytes = 960 * 2 * 2;
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = parecPath,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = false,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        foreach (string argument in new[]
+                 {
+                     $"--device={monitorDevice}", $"--monitor-stream={sinkInputIndex}",
+                     "--format=s16le", "--rate=48000", "--channels=2", "--raw",
+                     "--latency-msec=20", "--client-name=SystemAudioRecording-Probe",
+                 })
+            startInfo.ArgumentList.Add(argument);
+
+        using var process = new Process { StartInfo = startInfo };
+        try
+        {
+            if (!process.Start())
+                return false;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            return false;
+        }
+
+        _ = process.StandardError.ReadToEndAsync(CancellationToken.None);
+        var buffer = new byte[probeBytes];
+        int total = 0;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(timeoutMilliseconds);
+        try
+        {
+            while (total < probeBytes)
+            {
+                int read = await process.StandardOutput.BaseStream
+                    .ReadAsync(buffer.AsMemory(total, probeBytes - total), timeout.Token)
+                    .ConfigureAwait(false);
+                if (read <= 0)
+                    break;
+                total += read;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (cancellationToken.IsCancellationRequested)
+                throw;
+        }
+        catch (IOException)
+        {
+        }
+        finally
+        {
+            try
+            {
+                if (!process.HasExited)
+                    process.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException)
+            {
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+            }
+            try { await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false); }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+        return total >= probeBytes;
     }
 
     public static string? ParseInfoValue(string info, string key)
