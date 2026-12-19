@@ -53,6 +53,11 @@ public class LinuxBackendPipelineTests
         #!/usr/bin/env python3
         import math, os, signal, sys, time
         signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+        # This fake server does not support per-stream monitoring, so single-app capture
+        # must take the null-sink fallback after its runtime probe fails.
+        if any(a.startswith("--monitor-stream=") for a in sys.argv[1:]):
+            sys.stderr.write("Failure: Not supported\n")
+            sys.exit(1)
         rate, freq, amp = 48000, 440.0, 0.4
         buf = bytearray(960 * 4)
         i = 0
@@ -180,7 +185,7 @@ public class LinuxBackendPipelineTests
     }
 
     [Fact]
-    public async Task ApplicationRecording_MovesStreamToPrivateSinkAndCleansUp()
+    public async Task ApplicationRecording_WithoutMonitorStreamSupport_MovesStreamToPrivateSinkAndCleansUp()
     {
         using var tools = new FakeTools();
         var backend = new LinuxAudioCaptureBackend(tools.Pactl, tools.Parec);
