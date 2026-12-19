@@ -38,26 +38,31 @@ public static class TimelineMixer
             const int blockFrames = 48_000;
             var mix = new float[blockFrames * 2];
             var scratch = new float[blockFrames * 2];
-            await using var writer = new WavWriter(Path.Combine(Path.GetDirectoryName(destinationPath)!, Path.GetFileName(destinationPath) + ".mixpart"));
-            long written = 0;
-            while (written < totalFrames)
+            string tempPath;
+            await using (var writer = new WavWriter(Path.Combine(Path.GetDirectoryName(destinationPath)!, Path.GetFileName(destinationPath) + ".mixpart")))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                Array.Clear(mix);
-                foreach (var reader in readers)
+                tempPath = writer.TempPath;
+                long written = 0;
+                while (written < totalFrames)
                 {
-                    int read = reader.ReadFrames(scratch, blockFrames);
-                    if (read > 0)
-                        Mixer.MixInPlace(mix.AsSpan(0, read * 2), scratch.AsSpan(0, read * 2));
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Array.Clear(mix);
+                    foreach (var reader in readers)
+                    {
+                        int read = reader.ReadFrames(scratch, blockFrames);
+                        if (read > 0)
+                            Mixer.MixInPlace(mix.AsSpan(0, read * 2), scratch.AsSpan(0, read * 2));
+                    }
+
+                    writer.WriteFrames(mix, blockFrames);
+                    written += blockFrames;
+                    progress?.Report(written / (double)totalFrames);
                 }
 
-                writer.WriteFrames(mix, blockFrames);
-                written += blockFrames;
-                progress?.Report(written / (double)totalFrames);
+                await writer.FinishAsync(cancellationToken);
             }
 
-            await writer.FinishAsync(cancellationToken);
-            File.Move(writer.TempPath, destinationPath, overwrite: false);
+            File.Move(tempPath, destinationPath, overwrite: false);
         }
         finally
         {
