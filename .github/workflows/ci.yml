@@ -9,8 +9,12 @@ permissions:
   contents: read
 
 jobs:
+  libmp3lame:
+    uses: ./.github/workflows/build-lame.yml
+
   build-and-test:
     name: ${{ matrix.name }}
+    needs: libmp3lame
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -18,26 +22,112 @@ jobs:
         include:
           - name: Linux x64
             os: ubuntu-latest
+            rid: linux-x64
+            library: libmp3lame.so.0
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+            rid: linux-arm64
+            library: libmp3lame.so.0
           - name: Windows x64
             os: windows-latest
+            rid: win-x64
+            library: libmp3lame.dll
+          - name: Windows arm64
+            os: windows-11-arm
+            rid: win-arm64
+            library: libmp3lame.dll
           - name: macOS Apple Silicon
             os: macos-latest
+            rid: osx-arm64
+            library: libmp3lame.dylib
           - name: macOS Intel
             os: macos-15-intel
+            rid: osx-x64
+            library: libmp3lame.dylib
+    env:
+      LAME_LIBRARY_PATH: ${{ github.workspace }}/build/native/${{ matrix.rid }}/${{ matrix.library }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up .NET 10
+      - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
 
-      - name: Build
-        run: dotnet build SystemAudioRecording.sln --configuration Release
+      - name: Download libmp3lame ${{ matrix.rid }} from this run
+        uses: actions/download-artifact@v4
+        with:
+          name: libmp3lame-${{ matrix.rid }}
+          path: build/native/${{ matrix.rid }}
 
-      - name: Test Core
+      - name: Restore
+        run: dotnet restore SystemAudioRecording.sln
+
+      - name: Build
+        run: dotnet build SystemAudioRecording.sln --configuration Release --no-restore
+
+      - name: Core tests (including MP3 conversion)
         run: dotnet test tests/SystemAudioRecording.Core.Tests/SystemAudioRecording.Core.Tests.csproj --configuration Release --no-build
 
-      - name: Test Integration (Linux)
-        if: matrix.os == 'ubuntu-latest'
+      - name: Integration tests
+        if: startsWith(matrix.os, 'ubuntu')
         run: dotnet test tests/SystemAudioRecording.Integration.Tests/SystemAudioRecording.Integration.Tests.csproj --configuration Release --no-build
+
+  package:
+    name: Package ${{ matrix.rid }}
+    needs: [libmp3lame, build-and-test]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+            library: libmp3lame.so.0
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+            library: libmp3lame.so.0
+          - os: windows-latest
+            rid: win-x64
+            library: libmp3lame.dll
+          - os: windows-11-arm
+            rid: win-arm64
+            library: libmp3lame.dll
+          - os: macos-latest
+            rid: osx-arm64
+            library: libmp3lame.dylib
+          - os: macos-15-intel
+            rid: osx-x64
+            library: libmp3lame.dylib
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Download libmp3lame ${{ matrix.rid }} from this run
+        uses: actions/download-artifact@v4
+        with:
+          name: libmp3lame-${{ matrix.rid }}
+          path: build/native/${{ matrix.rid }}
+
+      - name: Publish self-contained app
+        run: dotnet publish src/SystemAudioRecording.App/SystemAudioRecording.App.csproj --configuration Release --runtime ${{ matrix.rid }} --self-contained true -p:DebugType=None --output publish/${{ matrix.rid }}
+
+      - name: Verify bundled libmp3lame
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundled="publish/${{ matrix.rid }}/runtimes/${{ matrix.rid }}/native/${{ matrix.library }}"
+          test -s "$bundled"
+          echo "Bundled $bundled ($(wc -c < "$bundled") bytes)"
+
+      - name: Upload app ${{ matrix.rid }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: SystemAudioRecording-${{ matrix.rid }}
+          path: publish/${{ matrix.rid }}
+          if-no-files-found: error
+          retention-days: 7

@@ -7,3 +7,5 @@ obj/
 .DS_Store
 TestResults/
 *.log
+.lame-src/
+build/native/*/

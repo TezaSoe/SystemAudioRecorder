@@ -1,0 +1,119 @@
+name: Build libmp3lame
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LAME_VERSION: "3.100"
+  LAME_URL: "https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz"
+  LAME_SHA256: "ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e"
+
+jobs:
+  build:
+    name: libmp3lame ${{ matrix.rid }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: win-x64
+            os: windows-latest
+            platform: windows
+            arch: x64
+            library: libmp3lame.dll
+          - rid: win-arm64
+            os: windows-11-arm
+            platform: windows
+            arch: arm64
+            library: libmp3lame.dll
+          - rid: osx-x64
+            os: macos-15-intel
+            platform: macos
+            arch: x64
+            lipo_arch: x86_64
+            library: libmp3lame.dylib
+          - rid: osx-arm64
+            os: macos-latest
+            platform: macos
+            arch: arm64
+            lipo_arch: arm64
+            library: libmp3lame.dylib
+          - rid: linux-x64
+            os: ubuntu-latest
+            platform: linux
+            arch: x64
+            library: libmp3lame.so.0
+            file_arch: x86-64
+          - rid: linux-arm64
+            os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            library: libmp3lame.so.0
+            file_arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache libmp3lame ${{ env.LAME_VERSION }}
+        id: cache-lame
+        uses: actions/cache@v4
+        with:
+          path: build/native/${{ matrix.rid }}
+          key: libmp3lame-${{ env.LAME_VERSION }}-${{ matrix.rid }}-${{ hashFiles('build/native/fetch-lame.sh', 'build/native/build-lame-unix.sh', 'build/native/build-lame-windows.ps1') }}
+
+      - name: Download and verify LAME ${{ env.LAME_VERSION }} source
+        if: steps.cache-lame.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash build/native/fetch-lame.sh .lame-src
+
+      - name: Build libmp3lame (Linux/macOS)
+        if: steps.cache-lame.outputs.cache-hit != 'true' && matrix.platform != 'windows'
+        shell: bash
+        run: bash build/native/build-lame-unix.sh ".lame-src/lame-${{ env.LAME_VERSION }}" "build/native/${{ matrix.rid }}" "${{ matrix.platform }}"
+
+      - name: Build libmp3lame (Windows)
+        if: steps.cache-lame.outputs.cache-hit != 'true' && matrix.platform == 'windows'
+        shell: pwsh
+        run: ./build/native/build-lame-windows.ps1 -SourceDir ".lame-src/lame-${{ env.LAME_VERSION }}" -OutputDir "build/native/${{ matrix.rid }}" -Arch "${{ matrix.arch }}"
+
+      - name: Verify library architecture (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $path = "build/native/${{ matrix.rid }}/${{ matrix.library }}"
+          if (-not (Test-Path $path)) { throw "Missing $path" }
+          $bytes = [System.IO.File]::ReadAllBytes($path)
+          if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "$path is not a PE file" }
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          $expected = if ("${{ matrix.arch }}" -eq "x64") { 0x8664 } else { 0xAA64 }
+          if ($machine -ne $expected) { throw "$path has PE machine 0x$($machine.ToString('X4')), expected 0x$($expected.ToString('X4'))" }
+          Write-Host "$path is a valid ${{ matrix.arch }} PE library ($((Get-Item $path).Length) bytes)"
+
+      - name: Verify library architecture (Unix)
+        if: matrix.platform != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          path="build/native/${{ matrix.rid }}/${{ matrix.library }}"
+          test -s "$path"
+          file "$path"
+          if [ "${{ matrix.platform }}" = "macos" ]; then
+            archs="$(lipo -archs "$path")"
+            echo "lipo -archs: $archs"
+            test "$archs" = "${{ matrix.lipo_arch }}"
+            otool -L "$path"
+          else
+            file "$path" | grep -qi "${{ matrix.file_arch }}"
+          fi
+
+      - name: Upload libmp3lame ${{ matrix.rid }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmp3lame-${{ matrix.rid }}
+          path: build/native/${{ matrix.rid }}/${{ matrix.library }}
+          if-no-files-found: error
+          retention-days: 7
