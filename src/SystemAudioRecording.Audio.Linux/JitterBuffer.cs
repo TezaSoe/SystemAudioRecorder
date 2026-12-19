@@ -3,21 +3,21 @@ using System.Collections.Concurrent;
 namespace SystemAudioRecording.Audio.Linux;
 
 /// <summary>
-/// Bounds the playout delay of monitor-stream capture. A small prebuffer absorbs jitter; anything
-/// that would push the queue past the delay bound is dropped and counted, so a late chunk can never
-/// add a permanent delay (R6: track offset under 50 ms).
+/// Bounds the playout delay of monitor-stream capture. A 100 ms prebuffer absorbs jitter and
+/// scheduling hiccups; audio is only dropped once queued delay would exceed the 200 ms maximum,
+/// and dropped chunks are counted. Track alignment is handled by capture-time timestamps, not by
+/// shrinking this buffer (R6 bounds the offset between tracks, not buffer latency).
 /// </summary>
 public sealed class JitterBufferPolicy
 {
-    public JitterBufferPolicy(int sampleRate, int chunkFrames, double prebufferMs = 40, double maxDelayMs = 50)
+    public JitterBufferPolicy(int sampleRate, int chunkFrames, double prebufferMs = 100, double maxDelayMs = 200)
     {
         double chunkMs = chunkFrames * 1000.0 / sampleRate;
         PrebufferMs = prebufferMs;
         MaxDelayMs = maxDelayMs;
         PrebufferChunks = Math.Max(1, (int)Math.Ceiling(prebufferMs / chunkMs));
-        // R6 bounds the track offset (queued chunks plus the chunk being played) under maxDelayMs,
-        // so the queue holds one chunk less than the offset bound. With 20 ms chunks and a 50 ms
-        // bound the queue holds a single chunk, which also keeps a burst from stacking extra delay.
+        // The queue holds all but the chunk currently being played, so the total playout delay is
+        // at most (MaxQueuedChunks + 1) chunks: 9 queued + 1 playing = 200 ms with 20 ms chunks.
         MaxQueuedChunks = Math.Max(1, (int)Math.Floor(maxDelayMs / chunkMs) - 1);
         // The prebuffer gate must be reachable inside the queue bound, or warm-up never happens
         // and every late chunk grows the delay instead of being absorbed.
@@ -75,7 +75,7 @@ public sealed class MonitorJitterBuffer
     public void Enqueue(StampedChunk chunk)
     {
         // The queue may hold at most MaxQueuedChunks chunks; the chunk being played is not queued
-        // but is part of the R6 track offset, which is why the bound is one chunk below 50 ms.
+        // but is part of the 200 ms delay bound, which is why the queue holds one chunk less.
         while (_queue.Count >= _policy.MaxQueuedChunks && _queue.TryDequeue(out _))
             _policy.AddDropped(1);
         _queue.Enqueue(chunk);
@@ -86,5 +86,5 @@ public sealed class MonitorJitterBuffer
     public bool TryDequeue(out StampedChunk? chunk) => _queue.TryDequeue(out chunk);
 }
 
-/// <summary>A chunk with its capture index, so the playout loop can drop chunks that are too old to play on time.</summary>
+/// <summary>A chunk with its capture index, used to stamp playout with the chunk's capture time.</summary>
 public sealed record StampedChunk(long Index, float[] Samples);

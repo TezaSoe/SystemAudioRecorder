@@ -8,16 +8,15 @@ namespace SystemAudioRecording.Audio.Linux;
 /// <summary>
 /// Linux capture through PulseAudio or PipeWire's pipewire-pulse. Whole-system capture reads the default
 /// sink's .monitor source. Single-app capture monitors the app's sink-inputs directly with
-/// "parec --monitor-stream" on PulseAudio. Where monitor streams are not supported (pipewire-pulse), it falls
-/// back to moving the app's sink-inputs to a private null sink with a loopback to the original output, and
-/// records that sink's monitor; those modules are recorded in a state file and cleaned up at the next launch
-/// if the app crashed before removing them.
+/// "parec --monitor-stream" after a short runtime probe succeeds (PulseAudio and newer pipewire-pulse both
+/// support it). Only when that probe fails does it fall back to moving the app's sink-inputs to a private
+/// null sink with a loopback to the original output and recording that sink's monitor; those modules are
+/// recorded in a state file and cleaned up at the next launch if the app crashed before removing them.
 /// </summary>
 public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend
 {
     private readonly PulseClient _pulse;
     private readonly string _parecPath;
-    private readonly bool _supportsMonitorStream;
     private readonly CaptureModuleState _moduleState;
 
     public LinuxAudioCaptureBackend(string? pactlPath = null, string? parecPath = null, string? captureStatePath = null)
@@ -32,7 +31,6 @@ public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend
         if (probe.ExitCode == 0)
         {
             Availability = new BackendAvailability(true, null);
-            _supportsMonitorStream = PulseClient.SupportsMonitorStream(PulseClient.ParseInfoValue(probe.StdOut, "Server Name"));
             CleanupLeftoverCaptureModules();
         }
         else
@@ -110,7 +108,10 @@ public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend
             .ToList();
         if (matches.Count == 0)
             throw new CaptureUnavailableException($"'{appKey}' is not playing audio right now. Start playback in the app, refresh the list, and try again.");
-        if (_supportsMonitorStream)
+        IReadOnlyList<PulseSink> sinks = await _pulse.ListSinksAsync(cancellationToken).ConfigureAwait(false);
+        PulseSink? sink = sinks.FirstOrDefault(s => s.Index == matches[0].Sink);
+        if (sink is not null &&
+            await _pulse.ProbeMonitorStreamAsync(_parecPath, matches[0].Index, sink.Name + ".monitor", cancellationToken: cancellationToken).ConfigureAwait(false))
             return new PulseMonitorStreamSource(_pulse, _parecPath, appKey, matches[0].Name);
         return new LinuxApplicationSource(_pulse, _parecPath, appKey, matches[0].Name, _moduleState);
     }

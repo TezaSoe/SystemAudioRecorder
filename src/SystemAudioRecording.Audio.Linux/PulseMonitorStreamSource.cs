@@ -23,7 +23,7 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
     private const int RestartThrottleMs = 1_000;
     private const int AppExitGraceMs = 1_500;
     private const int DiscoveryFailureLimit = 4;
-    private readonly JitterBufferPolicy _jitterPolicy = new(SampleRate, ChunkFrames, prebufferMs: 40, maxDelayMs: 50);
+    private readonly JitterBufferPolicy _jitterPolicy = new(SampleRate, ChunkFrames);
     /// <summary>Monitor chunks dropped to keep the playout delay bounded, for the user-facing counter.</summary>
     public long DroppedChunkCount => _jitterPolicy.DroppedChunks;
     public long DroppedFrames => _jitterPolicy.DroppedChunks * ChunkFrames;
@@ -98,7 +98,12 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
 
         lock (_gate)
         {
+            // The capture start for an initial stream is the end of discovery, just before pacing
+            // starts. Discovery itself spawns several pactl processes, so anchoring earlier would
+            // stamp every chunk that much before it was actually captured.
             _startTicks = Stopwatch.GetTimestamp();
+            foreach (MonitoredStream stream in _streams.Values)
+                stream.TimelineStartTicks = _startTicks;
             _running = true;
             CancellationToken token = cancellation.Token;
             _pacingThread = new Thread(() => PaceLoop(sink, token)) { IsBackground = true, Name = "sar-monitor-pace" };
@@ -166,26 +171,39 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
     {
         float[] mix = new float[ChunkFrames * Channels];
         long framePosition = 0;
-        long nextDue = _startTicks;
-        // Jitter prebuffer: wait for the first chunks of every active stream (bounded) before the
-        // first tick, so a slightly late first chunk never becomes permanent extra delay.
-        long warmUpDeadline = _startTicks + (long)(_jitterPolicy.PrebufferMs * Stopwatch.Frequency / 1000);
+        long chunkTicks = (long)Math.Round(ChunkFrames * (double)Stopwatch.Frequency / SampleRate);
+        long prebufferTicks = (long)Math.Round(_jitterPolicy.PrebufferMs * Stopwatch.Frequency / 1000);
+        // Playout starts one prebuffer after capture starts, so the first chunk plays only after
+        // the target 100 ms of audio has queued up.
+        long playoutAnchorTicks = _startTicks + prebufferTicks;
+        long nextDue = playoutAnchorTicks;
+
+        // Jitter prebuffer: wait for every active stream to accumulate the target 100 ms of audio.
+        // A slow-starting parec gets until the 200 ms maximum to warm up; after that playout starts
+        // rather than waiting forever.
+        long warmUpDeadlineTicks = _startTicks + (long)Math.Round(_jitterPolicy.MaxDelayMs * Stopwatch.Frequency / 1000);
+        while (!token.IsCancellationRequested)
+        {
+            bool allWarmed;
+            lock (_gate)
+                allWarmed = _streams.Values.All(s => s.Jitter.WarmedUp || s.Completed);
+            if (allWarmed)
+                break;
+            long warmNow = Stopwatch.GetTimestamp();
+            if (warmNow >= warmUpDeadlineTicks)
+                break;
+            Thread.Sleep(2);
+        }
+        long warmedAtTicks = Stopwatch.GetTimestamp();
+        if (warmedAtTicks > playoutAnchorTicks)
+        {
+            playoutAnchorTicks = warmedAtTicks;
+            nextDue = playoutAnchorTicks;
+        }
+
         while (!token.IsCancellationRequested)
         {
             long now = Stopwatch.GetTimestamp();
-            if (now < warmUpDeadline)
-            {
-                bool allWarmed;
-                lock (_gate)
-                    allWarmed = _streams.Values.All(s => s.Jitter.WarmedUp || s.Completed);
-                if (allWarmed)
-                    warmUpDeadline = now;
-                else
-                {
-                    Thread.Sleep(2);
-                    continue;
-                }
-            }
             if (now < nextDue)
             {
                 long remainingMs = (nextDue - now) * 1000 / Stopwatch.Frequency;
@@ -193,31 +211,29 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
                 continue;
             }
 
-            // If the thread was starved, re-anchor instead of emitting a burst.
+            // If the thread was starved, re-anchor playout instead of emitting a burst. Capture
+            // timestamps stay on the original _startTicks timeline.
             if ((now - nextDue) * 1000 > Stopwatch.Frequency * 150)
             {
-                _startTicks = now - (long)(framePosition * (double)Stopwatch.Frequency / SampleRate);
+                playoutAnchorTicks = now - (long)(framePosition * (double)Stopwatch.Frequency / SampleRate);
+                nextDue = now;
             }
 
             Array.Clear(mix);
             MonitoredStream[] streams;
             lock (_gate)
                 streams = [.. _streams.Values];
+            long? captureTimestamp = null;
             foreach (MonitoredStream stream in streams)
             {
-                // A chunk dequeued while a burst was still arriving would play several ticks late;
-                // that is the delay R6 forbids. Drop chunks older than the bound relative to the
-                // newest arrival instead of playing them late (counted). The bound is two chunks
-                // of spread (newest vs oldest = MaxQueuedChunks + in-flight chunk), so anything
-                // further behind is discarded rather than delayed.
-                while (stream.Jitter.TryPeek(out StampedChunk? pending) &&
-                       stream.ChunksRead - 1 - pending.Index > 1)
-                {
-                    stream.Jitter.TryDequeue(out _);
-                    _jitterPolicy.AddDropped(1);
-                }
+                // The bounded queue drops the oldest chunks only when a burst would exceed the
+                // 200 ms maximum delay; anything still queued is playable.
                 if (!stream.Jitter.TryDequeue(out StampedChunk? play) || play is null)
                     continue;
+                long chunkCaptureTicks = stream.TimelineStartTicks + play.Index * chunkTicks;
+                captureTimestamp = captureTimestamp is null
+                    ? chunkCaptureTicks
+                    : (captureTimestamp.Value + chunkCaptureTicks) / 2;
                 for (int i = 0; i < mix.Length; i++)
                     mix[i] += play.Samples[i];
             }
@@ -225,11 +241,14 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
             for (int i = 0; i < mix.Length; i++)
                 mix[i] = mix[i] > 1f ? 1f : mix[i] < -1f ? -1f : mix[i];
 
-            long timestamp = _startTicks + (long)(framePosition * (double)Stopwatch.Frequency / SampleRate);
+            // Playout happens after the prebuffer, so subtract the buffered delay from the
+            // playout clock to stamp the audio at its capture time (keeps tracks aligned, R6).
+            long scheduledPlayoutTicks = playoutAnchorTicks + (long)(framePosition * (double)Stopwatch.Frequency / SampleRate);
+            long timestamp = captureTimestamp ?? scheduledPlayoutTicks - prebufferTicks;
             sink.Write(mix, framePosition, timestamp, SampleRate, Channels);
             framePosition += ChunkFrames;
             _framePosition = framePosition;
-            nextDue = _startTicks + (long)(framePosition * (double)Stopwatch.Frequency / SampleRate);
+            nextDue = playoutAnchorTicks + (long)(framePosition * (double)Stopwatch.Frequency / SampleRate);
         }
     }
 
@@ -383,7 +402,10 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
             return;
         }
 
-        var stream = new MonitoredStream(index, process, new MonitorJitterBuffer(_jitterPolicy));
+        long timelineStartTicks;
+        lock (_gate)
+            timelineStartTicks = _running ? Stopwatch.GetTimestamp() : _startTicks;
+        var stream = new MonitoredStream(index, process, new MonitorJitterBuffer(_jitterPolicy), timelineStartTicks);
         stream.StderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
         lock (_gate)
             _streams[index] = stream;
@@ -485,16 +507,19 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
     {
         private int _disposed;
 
-        public MonitoredStream(int index, Process process, MonitorJitterBuffer jitter)
+        public MonitoredStream(int index, Process process, MonitorJitterBuffer jitter, long timelineStartTicks)
         {
             Index = index;
             Process = process;
             Jitter = jitter;
+            TimelineStartTicks = timelineStartTicks;
         }
 
         public int Index { get; }
         public Process Process { get; }
         public MonitorJitterBuffer Jitter { get; }
+        /// <summary>Capture-clock timestamp of this stream's first chunk (index 0).</summary>
+        public long TimelineStartTicks { get; set; }
         /// <summary>Chunks read from parec so far; the newest queued chunk has index ChunksRead - 1.</summary>
         public long ChunksRead;
         public Thread? ReaderThread { get; set; }

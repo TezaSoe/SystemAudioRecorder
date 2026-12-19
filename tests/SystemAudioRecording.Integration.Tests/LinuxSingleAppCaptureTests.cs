@@ -85,6 +85,11 @@ public class LinuxSingleAppCaptureTests
                 if i["index"] == monitor:
                     return float(i.get("freq", 440.0))
             return None
+        if monitor is not None:
+            with open(state_path) as f:
+                if not json.load(f).get("monitor_stream", True):
+                    sys.stderr.write("Failure: Not supported\n")
+                    sys.exit(1)
         freq = freq_for()
         if freq is None:
             sys.exit(1)
@@ -139,7 +144,7 @@ public class LinuxSingleAppCaptureTests
         public string Parec { get; }
         public string SaveFolder { get; }
 
-        public void SetState(string server, FakeInput[] inputs, string[]? extraSinks = null)
+        public void SetState(string server, FakeInput[] inputs, string[]? extraSinks = null, bool monitorStream = true)
         {
             var sinks = new List<object>
             {
@@ -154,6 +159,7 @@ public class LinuxSingleAppCaptureTests
                 sinks,
                 sink_inputs = inputs.Select(i => new { index = i.Index, sink = i.Sink, app = i.App, pid = i.Pid, freq = i.Freq }),
                 next_module_id = 70,
+                monitor_stream = monitorStream,
             };
             lock (FileLock)
             {
@@ -417,10 +423,39 @@ public class LinuxSingleAppCaptureTests
     }
 
     [Fact]
-    public async Task PipeWirePulse_FallsBackToPrivateNullSink_AndCleansUpOnStop()
+    public async Task PipeWirePulse_UsesDirectMonitorStream_WhenProbeSucceeds()
     {
         using var world = new FakeWorld();
-        world.SetState("PulseAudio (on PipeWire 0.3.65)", [new FakeInput(10, 0, "FakePlayer", Environment.ProcessId, 440)]);
+        world.SetState("PulseAudio (on PipeWire 1.6.2)", [new FakeInput(10, 0, "FakePlayer", Environment.ProcessId, 440)]);
+        var backend = new LinuxAudioCaptureBackend(world.Pactl, world.Parec, world.StateHandlePath);
+        var engine = new RecordingEngine(backend, new AudioConversionService());
+        try
+        {
+            await engine.StartAsync(Request(world.SaveFolder, AppRequest("FakePlayer")));
+            await Task.Delay(1_300);
+            RecordingResult result = await engine.StopAsync();
+            Assert.True(result.Succeeded, result.Message);
+            string wav = Assert.Single(result.OutputPaths, p => p.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
+            (_, float[] samples) = ReadResult(wav, result);
+            Assert.InRange(AmplitudeAt(samples, 440), 0.25, 0.55);
+
+            Assert.Contains("--monitor-stream=10", world.ReadParecLog());
+            string pactlLog = world.ReadPactlLog();
+            Assert.DoesNotContain("load-module", pactlLog);
+            Assert.DoesNotContain("move-sink-input", pactlLog);
+            Assert.False(File.Exists(world.StateHandlePath));
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task PipeWirePulse_FallsBackToPrivateNullSink_WhenProbeFails_AndCleansUpOnStop()
+    {
+        using var world = new FakeWorld();
+        world.SetState("PulseAudio (on PipeWire 0.3.65)", [new FakeInput(10, 0, "FakePlayer", Environment.ProcessId, 440)], monitorStream: false);
         var backend = new LinuxAudioCaptureBackend(world.Pactl, world.Parec, world.StateHandlePath);
         var engine = new RecordingEngine(backend, new AudioConversionService());
         try
@@ -435,7 +470,8 @@ public class LinuxSingleAppCaptureTests
 
             string parecLog = world.ReadParecLog();
             Assert.Contains("--device=sar_capture_", parecLog);
-            Assert.DoesNotContain("--monitor-stream", parecLog);
+            // The only --monitor-stream call is the failed probe; recording itself uses the null sink.
+            Assert.Single(parecLog.Split('\n'), line => line.Contains("--monitor-stream"));
 
             string pactlLog = world.ReadPactlLog();
             Assert.Contains("load-module module-null-sink", pactlLog);
