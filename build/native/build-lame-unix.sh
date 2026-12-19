@@ -21,12 +21,16 @@ case "$platform" in
         ;;
 esac
 
-# LAME 3.100's export list names lame_init_old, which the library does not define.
-# GNU ld ignores this, but the macOS linker fails with "Undefined symbols: _lame_init_old".
-# Remove that one line from the export list (Homebrew applies the same fix).
-if [ "$platform" = "macos" ] && grep -qx 'lame_init_old' "$source_dir/include/libmp3lame.sym"; then
-    sed -i.bak '/^lame_init_old$/d' "$source_dir/include/libmp3lame.sym"
-    echo "Removed lame_init_old from include/libmp3lame.sym for the macOS linker"
+# LAME 3.100's export list (include/libmp3lame.sym) names symbols that this build does not define:
+# lame_init_old (never implemented) and, because of --disable-decoder, the hip_* and lame_decode*
+# decoder functions. GNU ld ignores unknown exports, but the macOS linker fails with
+# "Undefined symbols". Remove exactly those names from the export list on macOS.
+# The app decodes MP3 with a managed decoder, so it does not use LAME's decoder.
+if [ "$platform" = "macos" ]; then
+    sym="$source_dir/include/libmp3lame.sym"
+    sed -i.bak -E '/^(lame_init_old|hip_[A-Za-z0-9_]+|lame_decode[A-Za-z0-9_]*)$/d' "$sym"
+    echo "Trimmed undefined exports from include/libmp3lame.sym for the macOS linker:"
+    diff "$sym.bak" "$sym" || true
 fi
 
 build_dir="$(mktemp -d "${TMPDIR:-/tmp}/lame-build.XXXXXX")"
