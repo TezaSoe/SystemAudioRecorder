@@ -375,17 +375,39 @@ static OSStatus sar_tap_io_proc(AudioDeviceID inDevice, const AudioTimeStamp *in
     return noErr;
 }
 
+/* Typed declaration of the CATapDescription initializers. Calling an init method through a
+   casted objc_msgSend hides the init ownership rules from ARC: ARC then releases the +1 object
+   from alloc after the call although init already consumed it, which over-releases the object
+   (crash in objc_release inside sar_tap_create on macOS 15.8.3, Intel). A normal message send to
+   a typed receiver lets ARC apply the init family rules. No implementation exists for this class:
+   it is only used as a static type for the real CATapDescription instance. */
+@interface SarTapDescriptionInitializers : NSObject
+- (instancetype)initStereoMixdownOfProcesses:(NSArray<NSNumber *> *)processes;
+- (instancetype)initStereoGlobalTapButExcludeProcesses:(NSArray<NSNumber *> *)processes;
+@end
+
+static void sar_trace(const char *step)
+{
+    const char *flag = getenv("SAR_TRACE");
+    if (flag && flag[0] == '1') {
+        fprintf(stderr, "[sar] %s\n", step);
+        fflush(stderr);
+    }
+}
+
 static id sar_tap_description(Class descClass, int mode, NSArray<NSNumber *> *ids)
 {
     id description = nil;
     if (mode == SAR_TAP_MODE_MIXDOWN) {
-        SEL selector = NSSelectorFromString(@"initStereoMixdownOfProcesses:");
-        if ([descClass instancesRespondToSelector:selector])
-            description = ((id (*)(id, SEL, id))objc_msgSend)([descClass alloc], selector, ids);
+        if ([descClass instancesRespondToSelector:@selector(initStereoMixdownOfProcesses:)]) {
+            SarTapDescriptionInitializers *allocated = (SarTapDescriptionInitializers *)[descClass alloc];
+            description = [allocated initStereoMixdownOfProcesses:ids];
+        }
     } else {
-        SEL selector = NSSelectorFromString(@"initStereoGlobalTapButExcludeProcesses:");
-        if ([descClass instancesRespondToSelector:selector])
-            description = ((id (*)(id, SEL, id))objc_msgSend)([descClass alloc], selector, ids);
+        if ([descClass instancesRespondToSelector:@selector(initStereoGlobalTapButExcludeProcesses:)]) {
+            SarTapDescriptionInitializers *allocated = (SarTapDescriptionInitializers *)[descClass alloc];
+            description = [allocated initStereoGlobalTapButExcludeProcesses:ids];
+        }
     }
     return description;
 }
@@ -411,7 +433,9 @@ SarTapSession *sar_tap_create(int mode, const uint32_t *objectIds, int objectIdC
             return NULL;
         }
 
+        sar_trace("tap: creating description");
         id description = sar_tap_description(descClass, mode, ids);
+        sar_trace("tap: description created");
         if (description == nil) {
             sar_set_error(errBuf, errBufSize, "Could not configure a system audio tap. System audio capture needs macOS 14.2 or later.");
             return NULL;
@@ -446,7 +470,9 @@ SarTapSession *sar_tap_create(int mode, const uint32_t *objectIds, int objectIdC
         }
 
         AudioObjectID tapId = kAudioObjectUnknown;
+        sar_trace("tap: AudioHardwareCreateProcessTap");
         OSStatus status = gCreateTap(description, &tapId);
+        sar_trace("tap: process tap created");
         if (status != noErr || tapId == kAudioObjectUnknown) {
             sar_set_error_status(errBuf, errBufSize,
                                  "macOS refused to start system audio capture. Check System Settings > Privacy & Security > Screen & System Audio Recording, or update to macOS 14.2 or later.", status);
@@ -484,6 +510,7 @@ SarTapSession *sar_tap_create(int mode, const uint32_t *objectIds, int objectIdC
             @kAudioAggregateDeviceTapListKey : @[ tapEntry ],
         };
         AudioDeviceID aggregateId = kAudioObjectUnknown;
+        sar_trace("tap: creating aggregate device");
         status = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)aggregate, &aggregateId);
         if (status != noErr || aggregateId == kAudioObjectUnknown) {
             gDestroyTap(tapId);
@@ -524,6 +551,7 @@ SarTapSession *sar_tap_create(int mode, const uint32_t *objectIds, int objectIdC
             return NULL;
         }
         session->ioProcCreated = 1;
+        sar_trace("tap: session ready");
         return session;
     }
 }
