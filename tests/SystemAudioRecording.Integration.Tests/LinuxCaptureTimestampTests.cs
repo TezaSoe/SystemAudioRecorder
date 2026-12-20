@@ -20,6 +20,9 @@ public class LinuxCaptureTimestampTests
         stall_at_s = float(os.environ.get("SAR_TS_STALL_AT_S", "-1"))
         stall_ms = float(os.environ.get("SAR_TS_STALL_MS", "0"))
         run_s = float(os.environ.get("SAR_TS_RUN_S", "120"))
+        startup_ms = float(os.environ.get("SAR_TS_STARTUP_MS", "0"))
+        if startup_ms > 0:
+            time.sleep(startup_ms / 1000.0)
         rate = 48000
         chunk_frames = 960
         buf = bytearray(chunk_frames * 4)
@@ -150,6 +153,33 @@ public class LinuxCaptureTimestampTests
         {
             Environment.SetEnvironmentVariable("SAR_TS_STALL_AT_S", null);
             Environment.SetEnvironmentVariable("SAR_TS_STALL_MS", null);
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task StartupDelay_FirstTimestampAnchorsToFirstAudioArrival()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), "sar_ts_tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(temp);
+        try
+        {
+            Environment.SetEnvironmentVariable("SAR_TS_STARTUP_MS", "250");
+            string parec = WriteFakeParec(temp);
+            var source = new ParecAudioSource(parec, "sar_out.monitor", RecordingSourceKind.System, "system", "System");
+            var sink = new CollectingSink();
+            source.Start(sink);
+            await Task.Delay(900, TestContext.Current.CancellationToken);
+            source.Stop();
+
+            Assert.NotEmpty(sink.Writes);
+            double startupError = (sink.Writes[0].ArrivalTicks - sink.Writes[0].TimestampTicks) / (double)Stopwatch.Frequency;
+            Assert.True(Math.Abs(startupError) < 0.05,
+                $"First chunk timestamp must match its arrival, not include process start-up; got {startupError:F3} s.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SAR_TS_STARTUP_MS", null);
             Directory.Delete(temp, recursive: true);
         }
     }
