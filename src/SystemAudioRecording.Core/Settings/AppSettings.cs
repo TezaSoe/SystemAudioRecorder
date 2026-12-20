@@ -13,6 +13,7 @@ public sealed class AppSettings
     public int OpusBitrateKbps { get; set; } = AppConstants.DefaultOpusBitrateKbps;
     public OutputMode OutputMode { get; set; } = OutputMode.Separate;
     public CaptureScope DefaultScope { get; set; } = CaptureScope.System;
+    public SpeakerCaptureMode SpeakerCaptureMode { get; set; } = SpeakerCaptureMode.SystemAudio;
     public string? DefaultApplicationId { get; set; }
     public bool MicrophoneEnabled { get; set; } = true;
     public string? DefaultMicrophoneId { get; set; }
@@ -36,6 +37,8 @@ public sealed class AppSettings
             OutputMode = OutputMode.Separate;
         if (!Enum.IsDefined(DefaultScope))
             DefaultScope = CaptureScope.System;
+        if (!Enum.IsDefined(SpeakerCaptureMode))
+            SpeakerCaptureMode = SpeakerCaptureMode.SystemAudio;
         Mp3BitrateKbps = Math.Clamp(Mp3BitrateKbps, AppConstants.MinimumMp3BitrateKbps, AppConstants.MaximumMp3BitrateKbps);
         OpusBitrateKbps = Math.Clamp(OpusBitrateKbps, 24, 256);
         if (string.IsNullOrWhiteSpace(SaveFolder))

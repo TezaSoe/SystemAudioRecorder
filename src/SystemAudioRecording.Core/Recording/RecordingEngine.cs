@@ -18,17 +18,19 @@ public sealed class RecordingEngine : IAsyncDisposable
     private readonly IAudioConversionService _converter;
     private readonly Func<DateTimeOffset> _now;
     private readonly double _silenceSeconds;
+    private readonly double _zeroSignalSeconds;
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly RecordingStateMachine _machine = new();
     private Session? _session;
     private bool _disposed;
 
-    public RecordingEngine(IAudioCaptureBackend backend, IAudioConversionService converter, Func<DateTimeOffset>? localNow = null, double silenceSeconds = AppConstants.SilentSourceWarningSeconds)
+    public RecordingEngine(IAudioCaptureBackend backend, IAudioConversionService converter, Func<DateTimeOffset>? localNow = null, double silenceSeconds = AppConstants.SilentSourceWarningSeconds, double zeroSignalSeconds = AppConstants.ZeroSignalWarningSeconds)
     {
         _backend = backend;
         _converter = converter;
         _now = localNow ?? (() => DateTimeOffset.Now);
         _silenceSeconds = silenceSeconds;
+        _zeroSignalSeconds = zeroSignalSeconds;
         _machine.StateChanged += (_, next) => StateChanged?.Invoke(next);
     }
 
@@ -422,6 +424,8 @@ public sealed class RecordingEngine : IAsyncDisposable
                         track.NeedRebase = true;
                         track.Silence.Reset();
                         track.SilenceWarningIssued = false;
+                        track.ZeroSignalSeconds = 0;
+                        track.IsZeroSignal = false;
                         track.Resampler.Reset();
                         track.Drift.Reset();
                     }
@@ -563,6 +567,32 @@ public sealed class RecordingEngine : IAsyncDisposable
         }
     }
 
+    private void UpdateZeroSignal(TrackSession track, CaptureBlockInfo block)
+    {
+        bool allZero = true;
+        int sampleCount = block.FrameCount * block.Channels;
+        for (int i = 0; i < sampleCount; i++)
+        {
+            if (track.RawScratch[i] != 0f)
+            {
+                allZero = false;
+                break;
+            }
+        }
+
+        if (!allZero)
+        {
+            track.ZeroSignalSeconds = 0;
+            track.IsZeroSignal = false;
+            return;
+        }
+
+        if (block.SampleRate > 0)
+            track.ZeroSignalSeconds += block.FrameCount / (double)block.SampleRate;
+        if (track.ZeroSignalSeconds >= _zeroSignalSeconds)
+            track.IsZeroSignal = true;
+    }
+
     private void ProcessAvailable(TrackSession track, Session session)
     {
         while (track.Ring.TryRead(track.RawScratch, out CaptureBlockInfo block))
@@ -581,6 +611,7 @@ public sealed class RecordingEngine : IAsyncDisposable
             }
 
             track.LastTimestampTicks = block.TimestampTicks;
+            UpdateZeroSignal(track, block);
             int stereoFrames = ChannelConverter.ToStereo(track.RawScratch, block.Channels, block.FrameCount, track.StereoScratch);
             double correction = track.Drift.Update(block.FirstFrame, block.TimestampTicks, Stopwatch.Frequency);
             double rateRatio = AppConstants.SampleRate / (double)block.SampleRate * correction;
@@ -628,7 +659,7 @@ public sealed class RecordingEngine : IAsyncDisposable
             long dropped = track.Ring.DroppedFrames;
             if (track.Source is IDroppedFrameSource sourceDrops)
                 dropped += sourceDrops.DroppedFrames;
-            tracks.Add(new TrackStatus(track.Key, track.DisplayName, track.LastLevel, track.LastLevel.Rms <= 0.0005f, dropped));
+            tracks.Add(new TrackStatus(track.Key, track.DisplayName, track.LastLevel, track.LastLevel.Rms <= 0.0005f, dropped, ZeroSignal: track.IsZeroSignal));
         }
 
         StatusUpdated?.Invoke(new RecordingStatus(session.Clock.Elapsed, tracks, tracks.Sum(t => t.DroppedFrames), State));
@@ -851,6 +882,8 @@ public sealed class RecordingEngine : IAsyncDisposable
         public bool NeedRebase { get; set; } = true;
         public long SegmentStartFrame { get; set; }
         public bool SilenceWarningIssued { get; set; }
+        public double ZeroSignalSeconds { get; set; }
+        public bool IsZeroSignal { get; set; }
         public long LastTimestampTicks { get; set; } = long.MinValue;
         public LevelReading LastLevel { get; set; }
     }

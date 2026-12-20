@@ -27,6 +27,12 @@ public enum RecordingSourceKind
     Microphone,
 }
 
+public enum SpeakerCaptureMode
+{
+    SystemAudio,
+    Microphone,
+}
+
 public enum RecordingState
 {
     Idle,
