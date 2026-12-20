@@ -12,9 +12,50 @@ jobs:
   libmp3lame:
     uses: ./.github/workflows/build-lame.yml
 
+  macos-helper:
+    name: macOS audio helper ${{ matrix.rid }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: osx-arm64
+            os: macos-latest
+            arch: arm64
+          - rid: osx-x64
+            os: macos-15-intel
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build libsystemaudiorecording_macos.dylib
+        shell: bash
+        run: bash native/macos/build-macos-helper.sh "${{ matrix.arch }}" "build/native/${{ matrix.rid }}"
+
+      - name: Verify helper architecture and exports
+        shell: bash
+        run: |
+          set -euo pipefail
+          path="build/native/${{ matrix.rid }}/libsystemaudiorecording_macos.dylib"
+          test -s "$path"
+          file "$path"
+          otool -L "$path"
+          nm -gU "$path" | grep -q "_sar_tap_create"
+          nm -gU "$path" | grep -q "_sar_mic_create"
+          nm -gU "$path" | grep -q "_sar_list_audio_processes"
+          codesign --verify --verbose=2 "$path"
+
+      - name: Upload macOS audio helper ${{ matrix.rid }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-audio-helper-${{ matrix.rid }}
+          path: build/native/${{ matrix.rid }}/libsystemaudiorecording_macos.dylib
+          if-no-files-found: error
+          retention-days: 7
+
   build-and-test:
     name: ${{ matrix.name }}
-    needs: libmp3lame
+    needs: [libmp3lame, macos-helper]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -60,6 +101,13 @@ jobs:
           name: libmp3lame-${{ matrix.rid }}
           path: build/native/${{ matrix.rid }}
 
+      - name: Download macOS audio helper ${{ matrix.rid }} from this run
+        if: startsWith(matrix.os, 'macos')
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-audio-helper-${{ matrix.rid }}
+          path: build/native/${{ matrix.rid }}
+
       - name: Restore
         run: dotnet restore SystemAudioRecording.sln
 
@@ -69,13 +117,19 @@ jobs:
       - name: Core tests (including MP3 conversion)
         run: dotnet test tests/SystemAudioRecording.Core.Tests/SystemAudioRecording.Core.Tests.csproj --configuration Release --no-build
 
+      - name: macOS capture tests and native helper smoke test
+        if: startsWith(matrix.os, 'macos')
+        env:
+          SAR_MACOS_AUDIO_LIBRARY: ${{ github.workspace }}/build/native/${{ matrix.rid }}/libsystemaudiorecording_macos.dylib
+        run: dotnet test tests/SystemAudioRecording.Audio.MacOS.Tests/SystemAudioRecording.Audio.MacOS.Tests.csproj --configuration Release --no-build
+
       - name: Integration tests
         if: startsWith(matrix.os, 'ubuntu')
         run: dotnet test tests/SystemAudioRecording.Integration.Tests/SystemAudioRecording.Integration.Tests.csproj --configuration Release --no-build
 
   package:
     name: Package ${{ matrix.rid }}
-    needs: [libmp3lame, build-and-test]
+    needs: [libmp3lame, macos-helper, build-and-test]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -113,6 +167,13 @@ jobs:
           name: libmp3lame-${{ matrix.rid }}
           path: build/native/${{ matrix.rid }}
 
+      - name: Download macOS audio helper ${{ matrix.rid }} from this run
+        if: startsWith(matrix.os, 'macos')
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-audio-helper-${{ matrix.rid }}
+          path: build/native/${{ matrix.rid }}
+
       - name: Publish self-contained app
         run: dotnet publish src/SystemAudioRecording.App/SystemAudioRecording.App.csproj --configuration Release --runtime ${{ matrix.rid }} --self-contained true -p:DebugType=None --output publish/${{ matrix.rid }}
 
@@ -124,10 +185,127 @@ jobs:
           test -s "$bundled"
           echo "Bundled $bundled ($(wc -c < "$bundled") bytes)"
 
+      - name: Verify bundled libmp3lame and macOS audio helper
+        if: startsWith(matrix.os, 'macos')
+        shell: bash
+        run: |
+          set -euo pipefail
+          for library in libmp3lame.dylib libsystemaudiorecording_macos.dylib; do
+            bundled="publish/${{ matrix.rid }}/runtimes/${{ matrix.rid }}/native/$library"
+            test -s "$bundled"
+            echo "Bundled $bundled ($(wc -c < "$bundled") bytes, $(lipo -archs "$bundled"))"
+          done
+
       - name: Upload app ${{ matrix.rid }}
         uses: actions/upload-artifact@v4
         with:
           name: SystemAudioRecording-${{ matrix.rid }}
           path: publish/${{ matrix.rid }}
+          if-no-files-found: error
+          retention-days: 7
+
+  package-macos-app:
+    name: macOS .app bundle ${{ matrix.rid }}
+    needs: [libmp3lame, macos-helper, build-and-test]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            rid: osx-arm64
+            arch: arm64
+          - os: macos-15-intel
+            rid: osx-x64
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Download libmp3lame ${{ matrix.rid }} from this run
+        uses: actions/download-artifact@v4
+        with:
+          name: libmp3lame-${{ matrix.rid }}
+          path: build/native/${{ matrix.rid }}
+
+      - name: Download macOS audio helper ${{ matrix.rid }} from this run
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-audio-helper-${{ matrix.rid }}
+          path: build/native/${{ matrix.rid }}
+
+      - name: Publish desktop app
+        run: dotnet publish src/SystemAudioRecording.App/SystemAudioRecording.App.csproj --configuration Release --runtime ${{ matrix.rid }} --self-contained true -p:DebugType=None --output publish/app-${{ matrix.rid }}
+
+      - name: Package desktop .app bundle (ad-hoc signed)
+        shell: bash
+        run: bash build/macos/package-macos-app.sh "publish/app-${{ matrix.rid }}" "${{ matrix.rid }}" "dist" "1.0.0"
+
+      - name: Verify desktop bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="dist/System Audio Recording.app"
+          test -x "$app/Contents/MacOS/SystemAudioRecording"
+          test -s "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSAudioCaptureUsageDescription" "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Contents/Info.plist"
+          lipo -archs "$app/Contents/MacOS/SystemAudioRecording"
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+      - name: Publish diagnostic tool
+        run: dotnet publish tools/SystemAudioRecording.MacOS.Diagnostic/SystemAudioRecording.MacOS.Diagnostic.csproj --configuration Release --runtime ${{ matrix.rid }} --self-contained true -p:DebugType=None --output publish/diagnostic-${{ matrix.rid }}
+
+      - name: Package diagnostic .app bundle (ad-hoc signed)
+        shell: bash
+        run: bash build/macos/package-macos-diagnostic.sh "publish/diagnostic-${{ matrix.rid }}" "${{ matrix.rid }}" "dist" "1.0.0"
+
+      - name: Launch diagnostic bundle on ${{ matrix.arch }} runner and list devices and audio processes
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="dist/System Audio Recording Diagnostic.app"
+          test -x "$app/Contents/MacOS/SystemAudioRecording.MacOS.Diagnostic"
+          "$app/Contents/MacOS/SystemAudioRecording.MacOS.Diagnostic" --list | tee diagnostic-list.txt
+          grep -q "Native helper: loaded" diagnostic-list.txt
+          grep -q "Backend availability: supported" diagnostic-list.txt
+          grep -q "Apps playing audio" diagnostic-list.txt
+          grep -q "Input devices" diagnostic-list.txt
+
+      - name: Zip bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          ditto -c -k --sequesterRsrc --keepParent "dist/System Audio Recording.app" "artifacts/SystemAudioRecording-macos-app-${{ matrix.rid }}.zip"
+          ditto -c -k --sequesterRsrc --keepParent "dist/System Audio Recording Diagnostic.app" "artifacts/SystemAudioRecording-macos-diagnostic-${{ matrix.rid }}.zip"
+          ls -l artifacts
+
+      - name: Upload macOS .app bundle ${{ matrix.rid }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: SystemAudioRecording-macos-app-${{ matrix.rid }}
+          path: artifacts/SystemAudioRecording-macos-app-${{ matrix.rid }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload macOS diagnostic bundle ${{ matrix.rid }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: SystemAudioRecording-macos-diagnostic-${{ matrix.rid }}
+          path: artifacts/SystemAudioRecording-macos-diagnostic-${{ matrix.rid }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload diagnostic listing
+        uses: actions/upload-artifact@v4
+        with:
+          name: SystemAudioRecording-macos-diagnostic-list-${{ matrix.rid }}
+          path: diagnostic-list.txt
           if-no-files-found: error
           retention-days: 7

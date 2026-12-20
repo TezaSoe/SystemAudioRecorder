@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>SystemAudioRecording.MacOS.Diagnostic</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.tezasoe.systemaudiorecording.diagnostic</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>System Audio Recording Diagnostic</string>
+    <key>CFBundleDisplayName</key>
+    <string>System Audio Recording Diagnostic</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1.0.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.2</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>System Audio Recording Diagnostic records audio that apps play on this Mac to check that system audio capture works.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>System Audio Recording Diagnostic records your microphone for a few seconds to check that microphone capture works.</string>
+</dict>
+</plist>

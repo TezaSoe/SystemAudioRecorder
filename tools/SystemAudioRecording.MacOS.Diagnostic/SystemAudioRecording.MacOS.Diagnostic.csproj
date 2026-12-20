@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>SystemAudioRecording.MacOS.Diagnostic</RootNamespace>
+    <AssemblyName>SystemAudioRecording.MacOS.Diagnostic</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\SystemAudioRecording.Core\SystemAudioRecording.Core.csproj" />
+    <ProjectReference Include="..\..\src\SystemAudioRecording.Audio.MacOS\SystemAudioRecording.Audio.MacOS.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(RuntimeIdentifier)' != '' And Exists('..\..\build\native\$(RuntimeIdentifier)')">
+    <Content Include="..\..\build\native\$(RuntimeIdentifier)\**\*" Link="runtimes\$(RuntimeIdentifier)\native\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

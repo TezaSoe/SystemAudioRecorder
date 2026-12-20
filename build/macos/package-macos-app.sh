@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Packages the self-contained publish output of SystemAudioRecording.App as an ad-hoc signed
+# "System Audio Recording.app" bundle.
+#
+#   package-macos-app.sh <publish-dir> <rid> <output-dir> [version]
+#
+# Produces <output-dir>/System Audio Recording.app and checks that the Info.plist usage strings,
+# the macOS audio helper and libmp3lame are present and built for the right architecture.
+set -euo pipefail
+
+if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
+  echo "Usage: $0 <publish-dir> <rid> <output-dir> [version]" >&2
+  exit 2
+fi
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+PUBLISH_DIR="$1"
+RID="$2"
+OUTPUT_DIR="$3"
+VERSION="${4:-1.0.0}"
+APP="$OUTPUT_DIR/System Audio Recording.app"
+
+"$ROOT/build/macos/package-macos-bundle.sh" \
+  "$PUBLISH_DIR" "$RID" "$APP" "$ROOT/build/macos/Info.plist" "SystemAudioRecording" "$VERSION"
+
+cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
+cp "$ROOT/THIRD-PARTY-NOTICES.md" "$APP/Contents/Resources/THIRD-PARTY-NOTICES.md"
+
+for library in libsystemaudiorecording_macos.dylib libmp3lame.dylib; do
+  bundled="$APP/Contents/MacOS/runtimes/$RID/native/$library"
+  if [ ! -s "$bundled" ]; then
+    echo "Missing bundled native library: $bundled" >&2
+    exit 1
+  fi
+  echo "Bundled $library ($(wc -c < "$bundled" | tr -d ' ') bytes)"
+done
+
+codesign --verify --deep --strict --verbose=2 "$APP"
+echo "Packaged app: $APP"
