@@ -415,6 +415,7 @@ public sealed class RecordingEngine : IAsyncDisposable
                 if (session.PauseRequested && !session.IsPaused)
                 {
                     StopSources(session);
+                    AlignSegmentEnds(session);
                     foreach (TrackSession track in session.Tracks)
                     {
                         track.Ring.Discard();
@@ -463,10 +464,10 @@ public sealed class RecordingEngine : IAsyncDisposable
             StopSources(session);
             session.Clock.Stop();
             foreach (TrackSession track in session.Tracks)
-            {
                 ProcessAvailable(track, session);
+            AlignSegmentEnds(session);
+            foreach (TrackSession track in session.Tracks)
                 await FinishAndCloseWriterAsync(track).ConfigureAwait(false);
-            }
 
             PublishStatusIfDue(session, force: true);
             return new WorkerOutcome(session.FaultMessage is null ? null : new InvalidOperationException(session.FaultMessage), null, anyStarted && session.Tracks.Any(t => t.Writer.FrameCount > 0));
@@ -504,6 +505,8 @@ public sealed class RecordingEngine : IAsyncDisposable
         {
             foreach (TrackSession track in session.Tracks)
             {
+                track.SegmentStartFrame = track.Writer.FrameCount;
+                track.NeedRebase = true;
                 track.Source.Start(track.Ring);
                 started.Add(track);
             }
@@ -521,9 +524,33 @@ public sealed class RecordingEngine : IAsyncDisposable
 
     private static void StopSources(Session session)
     {
-        foreach (TrackSession track in session.Tracks)
+        // Signal every source together: stopping one source can wait for its capture thread, and
+        // stopping them one after another lets later tracks keep recording after the stop request.
+        Parallel.ForEach(session.Tracks, track =>
         {
             try { track.Source.Stop(); } catch { }
+        });
+    }
+
+    private static void AlignSegmentEnds(Session session)
+    {
+        long targetFrames = 0;
+        foreach (TrackSession track in session.Tracks)
+        {
+            long added = Math.Max(0, track.Writer.FrameCount - track.SegmentStartFrame);
+            targetFrames = Math.Max(targetFrames, added);
+        }
+
+        foreach (TrackSession track in session.Tracks)
+        {
+            long added = Math.Max(0, track.Writer.FrameCount - track.SegmentStartFrame);
+            long missing = targetFrames - added;
+            while (missing > 0)
+            {
+                int chunk = (int)Math.Min(missing, 48_000);
+                track.Writer.WriteSilence(chunk);
+                missing -= chunk;
+            }
         }
     }
 
@@ -822,6 +849,7 @@ public sealed class RecordingEngine : IAsyncDisposable
         public float[] StereoScratch { get; init; } = [];
         public float[] ResampleScratch { get; init; } = [];
         public bool NeedRebase { get; set; } = true;
+        public long SegmentStartFrame { get; set; }
         public bool SilenceWarningIssued { get; set; }
         public long LastTimestampTicks { get; set; } = long.MinValue;
         public LevelReading LastLevel { get; set; }

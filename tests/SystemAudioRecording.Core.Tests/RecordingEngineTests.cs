@@ -79,6 +79,76 @@ public class RecordingEngineTests
     }
 
     [Fact]
+    public async Task SeparateRecording_EqualizesTrackEnds_WhenOneSourceStartsLate()
+    {
+        using var folder = new TempFolder();
+        var backend = new DelayedMicrophoneBackend(
+            new FakeAudioCaptureBackend(new FakeBackendOptions(SystemToneHz: 440, MicrophoneToneHz: 220, Amplitude: 0.4)),
+            TimeSpan.FromMilliseconds(150));
+        var engine = new RecordingEngine(backend, new AudioConversionService());
+        try
+        {
+            await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
+                new RecordingSourceRequest(RecordingSourceKind.System),
+                new RecordingSourceRequest(RecordingSourceKind.Microphone)));
+            await Task.Delay(1_000);
+            RecordingResult result = await engine.StopAsync();
+
+            Assert.True(result.Succeeded, result.Message);
+            string systemPath = Assert.Single(result.OutputPaths, p => p.Contains("_system"));
+            string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
+            var systemReader = new WavReader(systemPath);
+            var micReader = new WavReader(micPath);
+            Assert.True(Math.Abs(systemReader.FrameCount - micReader.FrameCount) < 48_000 * 0.05,
+                $"Track lengths must match when one source starts late: system {systemReader.FrameCount}, mic {micReader.FrameCount} frames.");
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+    }
+
+    private sealed class DelayedMicrophoneBackend(IAudioCaptureBackend inner, TimeSpan delay) : IAudioCaptureBackend
+    {
+        public string Name => inner.Name;
+        public BackendAvailability Availability => inner.Availability;
+        public Task<IReadOnlyList<AudioAppInfo>> GetActiveAppsAsync(CancellationToken cancellationToken = default)
+            => inner.GetActiveAppsAsync(cancellationToken);
+        public Task<IReadOnlyList<AudioDeviceInfo>> GetMicrophonesAsync(CancellationToken cancellationToken = default)
+            => inner.GetMicrophonesAsync(cancellationToken);
+        public Task<IAudioSource> CreateSystemSourceAsync(AudioCaptureRequest request, CancellationToken cancellationToken = default)
+            => inner.CreateSystemSourceAsync(request, cancellationToken);
+        public Task<IAudioSource> CreateApplicationSourceAsync(string appId, AudioCaptureRequest request, CancellationToken cancellationToken = default)
+            => inner.CreateApplicationSourceAsync(appId, request, cancellationToken);
+        public async Task<IAudioSource> CreateMicrophoneSourceAsync(string? deviceId, AudioCaptureRequest request, CancellationToken cancellationToken = default)
+        {
+            IAudioSource source = await inner.CreateMicrophoneSourceAsync(deviceId, request, cancellationToken);
+            return new DelayedStartSource(source, delay);
+        }
+    }
+
+    private sealed class DelayedStartSource(IAudioSource inner, TimeSpan delay) : IAudioSource
+    {
+        public string Id => inner.Id;
+        public string DisplayName => inner.DisplayName;
+        public RecordingSourceKind Kind => inner.Kind;
+        public AudioStreamFormat Format => inner.Format;
+        public bool IsRunning => inner.IsRunning;
+        public event Action<SourceFault>? Faulted
+        {
+            add => inner.Faulted += value;
+            remove => inner.Faulted -= value;
+        }
+        public void Start(IAudioSink sink)
+        {
+            Thread.Sleep(delay);
+            inner.Start(sink);
+        }
+        public void Stop() => inner.Stop();
+        public void Dispose() => inner.Dispose();
+    }
+
+    [Fact]
     public async Task MixedAndBothModes_ProduceMixedFileAndKeepTrackFilesWhenRequested()
     {
         using var mixedFolder = new TempFolder();
