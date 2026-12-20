@@ -435,7 +435,15 @@ SarTapSession *sar_tap_create(int mode, const uint32_t *objectIds, int objectIdC
         SEL setUuid = NSSelectorFromString(@"setUUID:");
         if ([description respondsToSelector:setUuid])
             ((void (*)(id, SEL, id))objc_msgSend)(description, setUuid, uuid);
+        /* Use the UUID the description really carries, so the aggregate device's tap list
+           always names this tap, even if setUUID: is not available on this macOS version. */
         NSString *tapUid = [uuid UUIDString];
+        SEL getUuid = NSSelectorFromString(@"UUID");
+        if ([description respondsToSelector:getUuid]) {
+            NSUUID *actual = ((id (*)(id, SEL))objc_msgSend)(description, getUuid);
+            if (actual != nil)
+                tapUid = [actual UUIDString];
+        }
 
         AudioObjectID tapId = kAudioObjectUnknown;
         OSStatus status = gCreateTap(description, &tapId);
@@ -464,16 +472,16 @@ SarTapSession *sar_tap_create(int mode, const uint32_t *objectIds, int objectIdC
 
         NSString *aggregateUid = [NSString stringWithFormat:@"sar.tap.%@", [NSUUID UUID].UUIDString];
         NSDictionary *tapEntry = @{
-            (__bridge NSString *)kAudioSubTapUIDKey : tapUid,
-            (__bridge NSString *)kAudioSubTapDriftCompensationKey : @YES,
+            @kAudioSubTapUIDKey : tapUid,
+            @kAudioSubTapDriftCompensationKey : @YES,
         };
         NSDictionary *aggregate = @{
-            (__bridge NSString *)kAudioAggregateDeviceUIDKey : aggregateUid,
-            (__bridge NSString *)kAudioAggregateDeviceNameKey : @"System Audio Recording Tap",
-            (__bridge NSString *)kAudioAggregateDeviceIsPrivateKey : @YES,
-            (__bridge NSString *)kAudioAggregateDeviceIsStackedKey : @NO,
-            (__bridge NSString *)kAudioAggregateDeviceTapAutoStartKey : @YES,
-            (__bridge NSString *)kAudioAggregateDeviceTapListKey : @[ tapEntry ],
+            @kAudioAggregateDeviceUIDKey : aggregateUid,
+            @kAudioAggregateDeviceNameKey : @"System Audio Recording Tap",
+            @kAudioAggregateDeviceIsPrivateKey : @YES,
+            @kAudioAggregateDeviceIsStackedKey : @NO,
+            @kAudioAggregateDeviceTapAutoStartKey : @YES,
+            @kAudioAggregateDeviceTapListKey : @[ tapEntry ],
         };
         AudioDeviceID aggregateId = kAudioObjectUnknown;
         status = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)aggregate, &aggregateId);
