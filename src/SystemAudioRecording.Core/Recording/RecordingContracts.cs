@@ -25,7 +25,8 @@ public sealed record TrackStatus(
     LevelReading Level,
     bool IsSilent,
     long DroppedFrames,
-    string? Fault = null);
+    string? Fault = null,
+    bool ZeroSignal = false);
 
 public sealed record RecordingStatus(
     TimeSpan Elapsed,

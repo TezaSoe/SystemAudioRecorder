@@ -18,5 +18,6 @@ public static class AppConstants
     public const int MinimumMp3BitrateKbps = 64;
     public const int MaximumMp3BitrateKbps = 320;
     public const int SilentSourceWarningSeconds = 10;
+    public const int ZeroSignalWarningSeconds = 2;
     public const int Rf64ReserveBytes = 36;
 }
