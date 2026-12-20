@@ -702,10 +702,42 @@ static OSStatus sar_mic_input_proc(void *inRefCon, AudioUnitRenderActionFlags *i
     return noErr;
 }
 
+/* Ask macOS for microphone access when it has not been decided yet, and wait for the answer.
+   Without this request a HAL input unit opens without error but delivers no samples, so the
+   recording is silent and no permission prompt appears (seen on macOS 15.8.3, Intel).
+   Returns 0 when access is granted, -1 when it is denied or the user did not answer in time. */
+static int sar_ensure_microphone_access(char *errBuf, size_t errBufSize)
+{
+    AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    if (status == AVAuthorizationStatusNotDetermined) {
+        sar_trace("mic: requesting microphone access");
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block BOOL granted = NO;
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL ok) {
+            granted = ok;
+            dispatch_semaphore_signal(done);
+        }];
+        /* Wait up to 2 minutes for the user to answer the prompt. */
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 120LL * NSEC_PER_SEC)) != 0) {
+            sar_set_error(errBuf, errBufSize, "Microphone access was not answered. Allow it in System Settings > Privacy & Security > Microphone and try again.");
+            return -1;
+        }
+        sar_trace(granted ? "mic: access granted" : "mic: access denied");
+        status = granted ? AVAuthorizationStatusAuthorized : AVAuthorizationStatusDenied;
+    }
+    if (status != AVAuthorizationStatusAuthorized) {
+        sar_set_error(errBuf, errBufSize, "Microphone access is denied. Allow it in System Settings > Privacy & Security > Microphone and try again.");
+        return -1;
+    }
+    return 0;
+}
+
 SarMicSession *sar_mic_create(uint32_t deviceId, char *errBuf, size_t errBufSize)
 {
     sar_set_error(errBuf, errBufSize, "");
     @autoreleasepool {
+        if (sar_ensure_microphone_access(errBuf, errBufSize) != 0)
+            return NULL;
         AudioDeviceID device = deviceId != 0 ? (AudioDeviceID)deviceId : sar_default_device(kAudioHardwarePropertyDefaultInputDevice);
         if (device == kAudioObjectUnknown) {
             sar_set_error(errBuf, errBufSize, "No microphone input device is available.");
