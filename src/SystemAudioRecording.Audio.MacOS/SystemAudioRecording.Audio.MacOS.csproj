@@ -7,4 +7,8 @@
   <ItemGroup>
     <ProjectReference Include="..\SystemAudioRecording.Core\SystemAudioRecording.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="SystemAudioRecording.Audio.MacOS.Tests" />
+    <InternalsVisibleTo Include="SystemAudioRecording.MacOS.Diagnostic" />
+  </ItemGroup>
 </Project>

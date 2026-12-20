@@ -21,6 +21,12 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SystemAudioRecording.Core.T
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SystemAudioRecording.Integration.Tests", "tests\SystemAudioRecording.Integration.Tests\SystemAudioRecording.Integration.Tests.csproj", "{C53F9B45-0296-4CDB-8E9E-27B1D280A8E0}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SystemAudioRecording.Audio.MacOS.Tests", "tests\SystemAudioRecording.Audio.MacOS.Tests\SystemAudioRecording.Audio.MacOS.Tests.csproj", "{C690429D-CFDF-4B1E-B31E-38B02DEDB2CE}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tools", "tools", "{07C2787E-EAC7-C090-1BA3-A61EC2A24D84}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SystemAudioRecording.MacOS.Diagnostic", "tools\SystemAudioRecording.MacOS.Diagnostic\SystemAudioRecording.MacOS.Diagnostic.csproj", "{FD6C65F8-7302-456D-9FC6-B46DFFC97811}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -115,6 +121,30 @@ Global
 		{C53F9B45-0296-4CDB-8E9E-27B1D280A8E0}.Release|x64.Build.0 = Release|Any CPU
 		{C53F9B45-0296-4CDB-8E9E-27B1D280A8E0}.Release|x86.ActiveCfg = Release|Any CPU
 		{C53F9B45-0296-4CDB-8E9E-27B1D280A8E0}.Release|x86.Build.0 = Release|Any CPU
+		{C690429D-CFDF-4B1E-B31E-38B02DEDB2CE}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{C690429D-CFDF-4B1E-B31E-38B02DEDB2CE}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{C690429D-CFDF-4B1E-B31E-38B02DEDB2CE}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{C690429D-CFDF-4B1E-B31E-38B02DEDB2CE}.Debug|x64.Build.0 = Debug|Any CPU
+		{C690429D-CFDF-4B1E-B31E-38B02DEDB2CE}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{C690429D-CFDF-4B1E-B31E-38B02DEDB2CE}.Debug|x86.Build.0 = Debug|Any CPU
+		{C690429D-CFDF-4B1E-B31E-38B02DEDB2CE}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{C690429D-CFDF-4B1E-B31E-38B02DEDB2CE}.Release|Any CPU.Build.0 = Release|Any CPU
+		{C690429D-CFDF-4B1E-B31E-38B02DEDB2CE}.Release|x64.ActiveCfg = Release|Any CPU
+		{C690429D-CFDF-4B1E-B31E-38B02DEDB2CE}.Release|x64.Build.0 = Release|Any CPU
+		{C690429D-CFDF-4B1E-B31E-38B02DEDB2CE}.Release|x86.ActiveCfg = Release|Any CPU
+		{C690429D-CFDF-4B1E-B31E-38B02DEDB2CE}.Release|x86.Build.0 = Release|Any CPU
+		{FD6C65F8-7302-456D-9FC6-B46DFFC97811}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{FD6C65F8-7302-456D-9FC6-B46DFFC97811}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{FD6C65F8-7302-456D-9FC6-B46DFFC97811}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{FD6C65F8-7302-456D-9FC6-B46DFFC97811}.Debug|x64.Build.0 = Debug|Any CPU
+		{FD6C65F8-7302-456D-9FC6-B46DFFC97811}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{FD6C65F8-7302-456D-9FC6-B46DFFC97811}.Debug|x86.Build.0 = Debug|Any CPU
+		{FD6C65F8-7302-456D-9FC6-B46DFFC97811}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{FD6C65F8-7302-456D-9FC6-B46DFFC97811}.Release|Any CPU.Build.0 = Release|Any CPU
+		{FD6C65F8-7302-456D-9FC6-B46DFFC97811}.Release|x64.ActiveCfg = Release|Any CPU
+		{FD6C65F8-7302-456D-9FC6-B46DFFC97811}.Release|x64.Build.0 = Release|Any CPU
+		{FD6C65F8-7302-456D-9FC6-B46DFFC97811}.Release|x86.ActiveCfg = Release|Any CPU
+		{FD6C65F8-7302-456D-9FC6-B46DFFC97811}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -127,5 +157,7 @@ Global
 		{304F1C45-4189-41F6-AC45-3136DDE99284} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{93E3864D-07A4-473C-A584-3884A70C1FA7} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{C53F9B45-0296-4CDB-8E9E-27B1D280A8E0} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
+		{C690429D-CFDF-4B1E-B31E-38B02DEDB2CE} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
+		{FD6C65F8-7302-456D-9FC6-B46DFFC97811} = {07C2787E-EAC7-C090-1BA3-A61EC2A24D84}
 	EndGlobalSection
 EndGlobal
