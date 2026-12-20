@@ -25,7 +25,6 @@ public sealed class ParecAudioSource : IAudioSource
     private Task? _monitorTask;
     private volatile bool _running;
     private long _firstFrame;
-    private long _startTicks;
     private long _lastArrivalTicks;
     private long _lastTimestampTicks;
     private long _smoothedDeltaTicks;
@@ -86,7 +85,6 @@ public sealed class ParecAudioSource : IAudioSource
             _process = process;
             _cancellation = new CancellationTokenSource();
             _firstFrame = 0;
-            _startTicks = Stopwatch.GetTimestamp();
             _lastArrivalTicks = 0;
             _lastTimestampTicks = 0;
             _smoothedDeltaTicks = 0;
@@ -200,9 +198,11 @@ public sealed class ParecAudioSource : IAudioSource
     /// Real monotonic arrival time of the chunk, smoothed for scheduler jitter and corrected for the
     /// pipeline latency, so that gaps (stalls, slow delivery) show up as timestamp gaps and the
     /// aligner can insert matching silence. The frame count alone can never reveal a gap.
-    /// The smoother is an EMA of arrival time; its constant lag (latency correction) is subtracted
-    /// so the first chunk aligns with recording start, and a real discontinuity (stall) re-anchors
-    /// the smoother instead of being slowly averaged away.
+    /// The smoother is an EMA of arrival time, and a real discontinuity (stall) re-anchors the
+    /// smoother instead of being slowly averaged away. The first chunk is stamped at its arrival:
+    /// process start-up and sound-server buffering happen before any audio exists, so including them
+    /// would make timestamp span longer than the wall time over which the chunks arrived. The engine
+    /// rebases the track to the shared recording origin, adding leading silence for that start-up.
     /// </summary>
     private long NextTimestamp(int frames)
     {
@@ -210,13 +210,11 @@ public sealed class ParecAudioSource : IAudioSource
         long nominalDelta = (long)Math.Round(frames * (double)Stopwatch.Frequency / SampleRate);
         if (!_hasArrival)
         {
-            // Latency correction: the first chunk's audio starts at recording start, not at its arrival
-            // (which includes process start-up and the sound server's buffering).
             _lastArrivalTicks = arrival;
-            _lastTimestampTicks = _startTicks;
+            _lastTimestampTicks = arrival;
             _smoothedDeltaTicks = 0;
             _hasArrival = true;
-            return _startTicks;
+            return arrival;
         }
 
         long rawDelta = arrival - _lastArrivalTicks;

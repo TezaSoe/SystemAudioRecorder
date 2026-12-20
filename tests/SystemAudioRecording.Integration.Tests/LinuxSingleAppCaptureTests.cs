@@ -113,6 +113,20 @@ public class LinuxSingleAppCaptureTests
 
     private sealed record FakeInput(int Index, int Sink, string App, int Pid, double Freq);
 
+    private sealed class TimestampSink : IAudioSink
+    {
+        public List<(long Frame, long TimestampTicks, int Frames)> Writes { get; } = [];
+        public long DroppedFrames => 0;
+
+        public bool Write(ReadOnlySpan<float> stereoMix, long firstFrame, long startTimestampTicks, int sampleRate, int channels)
+        {
+            int frames = stereoMix.Length / Math.Max(1, channels);
+            lock (Writes)
+                Writes.Add((firstFrame, startTimestampTicks, frames));
+            return true;
+        }
+    }
+
     private sealed class FakeWorld : IDisposable
     {
         private static readonly object FileLock = new();
@@ -255,6 +269,31 @@ public class LinuxSingleAppCaptureTests
         Assert.False(PulseClient.SupportsMonitorStream("fake"));
         Assert.False(PulseClient.SupportsMonitorStream(""));
         Assert.False(PulseClient.SupportsMonitorStream(null));
+    }
+
+    [Fact]
+    public async Task DirectMonitor_LateStreamDoesNotJumpTrackTimestamps()
+    {
+        using var world = new FakeWorld();
+        world.SetState("pulseaudio", [new FakeInput(10, 0, "FakePlayer", Environment.ProcessId, 440)]);
+        using var source = new PulseMonitorStreamSource(new PulseClient(world.Pactl), world.Parec, "FakePlayer", "FakePlayer");
+        var sink = new TimestampSink();
+        source.Start(sink);
+        await Task.Delay(700, TestContext.Current.CancellationToken);
+        world.SetState("pulseaudio", [
+            new FakeInput(10, 0, "FakePlayer", Environment.ProcessId, 440),
+            new FakeInput(11, 0, "FakePlayer", Environment.ProcessId, 1000),
+        ]);
+        await Task.Delay(900, TestContext.Current.CancellationToken);
+        source.Stop();
+
+        long[] timestamps = sink.Writes.Select(w => w.TimestampTicks).ToArray();
+        Assert.True(timestamps.Length > 30, $"Too few writes: {timestamps.Length}");
+        double maxStepSeconds = 0;
+        for (int i = 1; i < timestamps.Length; i++)
+            maxStepSeconds = Math.Max(maxStepSeconds, Math.Abs(timestamps[i] - timestamps[i - 1]) / (double)Stopwatch.Frequency);
+        Assert.True(maxStepSeconds < 0.06,
+            $"A stream joining mid-recording must not jump the track timestamp; largest step was {maxStepSeconds:F3} s.");
     }
 
     [Fact]
