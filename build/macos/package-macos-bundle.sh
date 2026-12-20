@@ -60,9 +60,17 @@ while IFS= read -r -d '' file; do
   if file "$file" | grep -q "Mach-O"; then
     MACHO_COUNT=$((MACHO_COUNT + 1))
     file_archs="$(lipo -archs "$file" 2>/dev/null || true)"
+    # Some third-party natives (SkiaSharp, HarfBuzzSharp from Avalonia) ship as universal
+    # binaries ("x86_64 arm64"). They run fine, so accept any file that contains our architecture.
+    case " $file_archs " in
+      *" $ARCH "*) ;;
+      *)
+        echo "Architecture mismatch in $file: expected $ARCH, got '$file_archs'" >&2
+        exit 1
+        ;;
+    esac
     if [ "$file_archs" != "$ARCH" ]; then
-      echo "Architecture mismatch in $file: expected $ARCH, got '$file_archs'" >&2
-      exit 1
+      echo "Note: $(basename "$file") is a universal binary ($file_archs)"
     fi
   fi
 done < <(find "$OUTPUT_APP" -type f -print0)

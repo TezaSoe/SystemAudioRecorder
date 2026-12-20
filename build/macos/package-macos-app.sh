@@ -32,7 +32,14 @@ for library in libsystemaudiorecording_macos.dylib libmp3lame.dylib; do
     echo "Missing bundled native library: $bundled" >&2
     exit 1
   fi
-  echo "Bundled $library ($(wc -c < "$bundled" | tr -d ' ') bytes)"
+  # Libraries we build ourselves must be exactly the target architecture, not universal.
+  case "$RID" in osx-arm64) expected="arm64" ;; *) expected="x86_64" ;; esac
+  actual="$(lipo -archs "$bundled")"
+  if [ "$actual" != "$expected" ]; then
+    echo "$library must be built for $expected only, got '$actual'" >&2
+    exit 1
+  fi
+  echo "Bundled $library ($(wc -c < "$bundled" | tr -d ' ') bytes, $actual)"
 done
 
 codesign --verify --deep --strict --verbose=2 "$APP"
