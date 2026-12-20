@@ -42,5 +42,8 @@ for library in libsystemaudiorecording_macos.dylib libmp3lame.dylib; do
   echo "Bundled $library ($(wc -c < "$bundled" | tr -d ' ') bytes, $actual)"
 done
 
+# LICENSE and THIRD-PARTY-NOTICES.md were added after package-macos-bundle.sh signed the bundle,
+# so sign it again; otherwise verification fails with "a sealed resource is missing or invalid".
+codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 echo "Packaged app: $APP"
