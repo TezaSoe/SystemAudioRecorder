@@ -91,6 +91,7 @@ internal sealed class FakeTrayIndicator : ITrayIndicator
 {
     public bool IsAvailable { get; set; } = true;
     public bool IsVisible { get; private set; }
+    public bool FailShow { get; set; }
     public int ShowCount { get; private set; }
     public int HideCount { get; private set; }
     public string? LastStatusText { get; private set; }
@@ -102,6 +103,8 @@ internal sealed class FakeTrayIndicator : ITrayIndicator
     {
         if (!IsAvailable)
             throw new InvalidOperationException("Tray is not available.");
+        if (FailShow)
+            throw new InvalidOperationException("Tray creation failed transiently.");
         ShowCount++;
         LastStatusText = statusText;
         OnShowWindow = onShowWindow;

@@ -257,6 +257,13 @@ public sealed class TimelineAligner
         _writtenFrames += frames;
     }
 
+    /// <summary>Moves the written position forward after silence was written directly to the writer.</summary>
+    public void AdvanceTo(long writtenFrames)
+    {
+        if (writtenFrames > _writtenFrames)
+            _writtenFrames = writtenFrames;
+    }
+
     /// <summary>Frame-position helper retained for backends whose timestamps are synthesized from frames.</summary>
     public static long FrameTimestamp(long firstFrame, int sampleRate, long frequency) =>
         firstFrame <= 0 ? 0 : (long)(firstFrame * (double)frequency / sampleRate);
