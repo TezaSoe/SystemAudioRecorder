@@ -85,6 +85,16 @@
                     </StackPanel>
                 </Border>
 
+                <Border Classes="banner warning" IsVisible="{Binding HasQuitConfirmation}">
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="A recording is still in progress. Stop and save it before quitting?" TextWrapping="Wrap" FontWeight="Medium" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button Classes="primary" Content="Stop and save" Command="{Binding ConfirmQuitCommand}" />
+                            <Button Content="Cancel" Command="{Binding CancelQuitCommand}" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
                 <Border Classes="banner info" IsVisible="{Binding HasRecoveryConversionOffer}">
                     <StackPanel Spacing="8">
                         <TextBlock Text="{Binding RecoveryConversionOfferMessage}" TextWrapping="Wrap" />

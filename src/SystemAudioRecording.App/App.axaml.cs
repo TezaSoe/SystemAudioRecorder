@@ -40,6 +40,15 @@ public partial class App : Application
                 window.Activate();
             };
             viewModel.QuitRequested += () => desktop.Shutdown();
+            desktop.ShutdownRequested += (_, args) =>
+            {
+                // Cmd+Q, the app menu Quit and OS shutdown requests arrive here. A recording in
+                // progress is never stopped or discarded silently: ask "Stop and save" / "Cancel".
+                if (!viewModel.IsActive)
+                    return;
+                args.Cancel = true;
+                _ = viewModel.RequestQuitAsync();
+            };
 
             window.Closing += (_, args) =>
             {
@@ -64,7 +73,16 @@ public partial class App : Application
                 if (_viewModel is not null)
                     await _viewModel.DisposeAsync();
             };
-            window.Opened += async (_, _) => await viewModel.InitializeAsync();
+            bool initialized = false;
+            window.Opened += async (_, _) =>
+            {
+                // Opened fires each time a hidden window is shown again (tray "Show window");
+                // startup work, including crash repair, belongs to the first show only.
+                if (initialized)
+                    return;
+                initialized = true;
+                await viewModel.InitializeAsync();
+            };
         }
 
         base.OnFrameworkInitializationCompleted();

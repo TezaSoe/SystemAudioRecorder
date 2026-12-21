@@ -43,6 +43,8 @@ public class PulseBufferAlignmentTests
                 n = 0
                 held = []
                 start = time.monotonic()
+                with open(os.path.join(os.path.dirname(__file__), "parec_start_ns"), "w") as f:
+                    f.write(str(time.monotonic_ns()))
                 next_due = start
                 while n < rate * 12:
                     chunk_index = n // chunk_frames
@@ -124,9 +126,19 @@ public class PulseBufferAlignmentTests
 
             var source = new PulseMonitorStreamSource(new PulseClient(pactlPath), parecPath, "system", "System");
             var collector = new AlignmentSink();
+            long startTicks = Stopwatch.GetTimestamp();
             source.Start(collector);
             await Task.Delay(4_500, TestContext.Current.CancellationToken);
             source.Stop();
+
+            // Leading silence equal to the source's own startup (discovery plus the fake parec
+            // process launch) is correct A1 behaviour and anchors the timeline at Start(); playout
+            // delay is measured from when the source process actually started.
+            long parecStartNs = long.Parse(File.ReadAllText(Path.Combine(temp, "parec_start_ns")));
+            double frequency = Stopwatch.Frequency;
+            double startupTicks = Math.Max(0,
+                parecStartNs * (frequency / 1_000_000_000.0) - startTicks);
+            double startupMs = startupTicks * 1000 / frequency;
 
             Assert.True(collector.Writes.Count > 180, $"Too few writes: {collector.Writes.Count}");
             var marked = new List<(WriteRecord Write, long Chunk)>();
@@ -158,7 +170,6 @@ public class PulseBufferAlignmentTests
             // Timestamps follow capture time (chunk index), not delayed playout time.
             WriteRecord first = marked[0].Write;
             long firstChunk = marked[0].Chunk;
-            double frequency = Stopwatch.Frequency;
             double maxTimestampErrorMs = 0;
             double minDelayMs = double.MaxValue;
             double maxDelayMs = 0;
@@ -167,7 +178,7 @@ public class PulseBufferAlignmentTests
                 double expectedTimestamp = first.TimestampTicks + (chunk - firstChunk) * 960.0 / 48_000.0 * frequency;
                 double errorMs = Math.Abs(write.TimestampTicks - expectedTimestamp) * 1000 / frequency;
                 maxTimestampErrorMs = Math.Max(maxTimestampErrorMs, errorMs);
-                double delayMs = (write.ArrivalTicks - write.TimestampTicks) * 1000 / frequency;
+                double delayMs = (write.ArrivalTicks - write.TimestampTicks - startupTicks) * 1000 / frequency;
                 minDelayMs = Math.Min(minDelayMs, delayMs);
                 maxDelayMs = Math.Max(maxDelayMs, delayMs);
             }
@@ -176,7 +187,7 @@ public class PulseBufferAlignmentTests
             Assert.True(minDelayMs >= 60,
                 $"Timestamps must subtract the buffered delay; minimum playout delay was {minDelayMs:F1} ms.");
             Assert.True(maxDelayMs <= 300,
-                $"Playout delay must stay near the 200 ms maximum; was {maxDelayMs:F1} ms.");
+                $"Playout delay must stay near the 200 ms maximum; was {maxDelayMs:F1} ms (source startup {startupMs:F1} ms excluded).");
         }
         finally
         {

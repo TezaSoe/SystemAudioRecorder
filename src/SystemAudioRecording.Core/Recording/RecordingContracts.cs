@@ -34,7 +34,7 @@ public sealed record RecordingStatus(
     long DroppedFrames,
     RecordingState State);
 
-public sealed record RecordingMessage(string Text, bool IsWarning = true);
+public sealed record RecordingMessage(string Text, bool IsWarning = true, RecordingSourceKind? SourceKind = null);
 
 public sealed record ConversionProgressInfo(string FileName, double Fraction);
 

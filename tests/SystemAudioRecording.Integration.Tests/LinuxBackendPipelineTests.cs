@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using SystemAudioRecording.Audio.Linux;
 using SystemAudioRecording.Core;
 using SystemAudioRecording.Core.Audio;
@@ -59,6 +60,8 @@ public class LinuxBackendPipelineTests
             sys.stderr.write("Failure: Not supported\n")
             sys.exit(1)
         rate, freq, amp = 48000, 440.0, 0.4
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "parec_start_ns"), "w") as f:
+            f.write(str(time.monotonic_ns()))
         buf = bytearray(960 * 4)
         i = 0
         start = time.monotonic()
@@ -124,6 +127,20 @@ public class LinuxBackendPipelineTests
     private static RecordingRequest Request(string folder, params RecordingSourceRequest[] sources) =>
         new(folder, OutputMode.Mixed, RecordingFormat.Wav, AppConstants.DefaultMp3BitrateKbps, AppConstants.DefaultOpusBitrateKbps, sources);
 
+    // A source's startup latency (discovery and the parec process launch) is leading silence on
+    // the track (A1), but only as much as the source actually took to start. Counting up to the
+    // first non-silent frame alone would hide audio lost at the start of the recording.
+    private static int LeadingSilenceFrames(float[] stereo)
+    {
+        int frames = stereo.Length / 2;
+        int start = 0;
+        while (start < frames && Math.Abs(stereo[start * 2]) <= 0.01f && Math.Abs(stereo[start * 2 + 1]) <= 0.01f)
+            start++;
+        return start;
+    }
+
+    private const double LeadingSilenceMarginSeconds = 0.1;
+
     private static double AmplitudeAt(float[] stereo, double frequency)
     {
         int frames = stereo.Length / 2;
@@ -149,6 +166,7 @@ public class LinuxBackendPipelineTests
         var engine = new RecordingEngine(backend, new AudioConversionService());
         try
         {
+            long recordStartTicks = Stopwatch.GetTimestamp();
             await engine.StartAsync(Request(tools.SaveFolder, source));
             await Task.Delay(1_400);
             RecordingResult result = await engine.StopAsync();
@@ -161,7 +179,22 @@ public class LinuxBackendPipelineTests
             var samples = new float[reader.FrameCount * 2];
             int read = reader.ReadFrames(samples, (int)reader.FrameCount);
             Assert.Equal(reader.FrameCount, read);
-            return (result, samples);
+            // Leading silence may cover the source's own measured startup (its process launch) plus a
+            // small margin; anything beyond that is audio that was lost at the start of the recording.
+            long parecStartNs = long.Parse(File.ReadAllText(Path.Combine(tools.Root, "parec_start_ns")));
+            double clockRatio = Stopwatch.Frequency / 1_000_000_000.0;
+            double measuredStartupSeconds = Math.Max(0, parecStartNs * clockRatio - recordStartTicks) / Stopwatch.Frequency;
+            int leadingFrames = LeadingSilenceFrames(samples);
+            double leadingSeconds = leadingFrames / 48_000.0;
+            double allowedSeconds = measuredStartupSeconds + LeadingSilenceMarginSeconds;
+            Assert.True(leadingSeconds <= allowedSeconds,
+                $"Leading silence {leadingSeconds * 1000:F0} ms exceeds the source's measured startup " +
+                $"{measuredStartupSeconds * 1000:F0} ms plus {LeadingSilenceMarginSeconds * 1000:F0} ms " +
+                $"({allowedSeconds * 1000:F0} ms): audio at the start was lost.");
+            float[] audio = leadingFrames == 0 ? samples : samples.AsSpan(leadingFrames * 2).ToArray();
+            Assert.True(audio.Length / 2 >= 24_000,
+                $"Too little audio after the source's leading silence: {audio.Length / 2 / 48_000.0:F2} s.");
+            return (result, audio);
         }
         finally
         {
@@ -192,6 +225,7 @@ public class LinuxBackendPipelineTests
         var engine = new RecordingEngine(backend, new AudioConversionService());
         try
         {
+            long recordStartTicks = Stopwatch.GetTimestamp();
             await engine.StartAsync(Request(tools.SaveFolder,
                 new RecordingSourceRequest(RecordingSourceKind.Application, ApplicationId: "pulse:FakePlayer", ApplicationName: "FakePlayer")));
             await Task.Delay(1_400);
@@ -202,7 +236,22 @@ public class LinuxBackendPipelineTests
             Assert.InRange(reader.Duration.TotalSeconds, 0.8, 2.5);
             var samples = new float[reader.FrameCount * 2];
             reader.ReadFrames(samples, (int)reader.FrameCount);
-            Assert.InRange(AmplitudeAt(samples, 440), 0.25, 0.55);
+            // Leading silence may cover the source's own measured startup (its process launch) plus a
+            // small margin; anything beyond that is audio that was lost at the start of the recording.
+            long parecStartNs = long.Parse(File.ReadAllText(Path.Combine(tools.Root, "parec_start_ns")));
+            double clockRatio = Stopwatch.Frequency / 1_000_000_000.0;
+            double measuredStartupSeconds = Math.Max(0, parecStartNs * clockRatio - recordStartTicks) / Stopwatch.Frequency;
+            int leadingFrames = LeadingSilenceFrames(samples);
+            double leadingSeconds = leadingFrames / 48_000.0;
+            double allowedSeconds = measuredStartupSeconds + LeadingSilenceMarginSeconds;
+            Assert.True(leadingSeconds <= allowedSeconds,
+                $"Leading silence {leadingSeconds * 1000:F0} ms exceeds the source's measured startup " +
+                $"{measuredStartupSeconds * 1000:F0} ms plus {LeadingSilenceMarginSeconds * 1000:F0} ms " +
+                $"({allowedSeconds * 1000:F0} ms): audio at the start was lost.");
+            float[] audio = leadingFrames == 0 ? samples : samples.AsSpan(leadingFrames * 2).ToArray();
+            Assert.True(audio.Length / 2 >= 24_000,
+                $"Too little audio after the source's leading silence: {audio.Length / 2 / 48_000.0:F2} s.");
+            Assert.InRange(AmplitudeAt(audio, 440), 0.25, 0.55);
 
             string calls = File.ReadAllText(tools.LogPath);
             Assert.Contains("load-module module-null-sink", calls);

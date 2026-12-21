@@ -18,7 +18,11 @@ public sealed class AvaloniaTrayIndicator : ITrayIndicator
 {
     private readonly Application _application;
     private TrayIcon? _icon;
-    private bool _showFailed;
+    private NativeMenuItem? _statusItem;
+    private Action? _onShowWindow;
+    private Action? _onStopRecording;
+    private Action? _onQuit;
+    private bool _attached;
     private static bool? _linuxTrayAvailable;
 
     public AvaloniaTrayIndicator(Application application)
@@ -26,7 +30,8 @@ public sealed class AvaloniaTrayIndicator : ITrayIndicator
         _application = application;
     }
 
-    public bool IsAvailable => !_showFailed && TrayAvailableOnThisDesktop();
+    // A failed ShowRecording call is retried on the next update rather than permanently hiding the indicator.
+    public bool IsAvailable => TrayAvailableOnThisDesktop();
 
     public bool IsVisible => _icon?.IsVisible == true;
 
@@ -79,35 +84,83 @@ public sealed class AvaloniaTrayIndicator : ITrayIndicator
 
     public void ShowRecording(string statusText, Action onShowWindow, Action onStopRecording, Action onQuit)
     {
+        _onShowWindow = onShowWindow;
+        _onStopRecording = onStopRecording;
+        _onQuit = onQuit;
         try
         {
-            if (_icon is null)
-            {
-                _icon = new TrayIcon
-                {
-                    Icon = LoadIcon(),
-                    ToolTipText = statusText,
-                    IsVisible = false,
-                };
-                _icon.Clicked += (_, _) => onShowWindow();
-                TrayIcon.SetIcons(_application, new TrayIcons { _icon });
-            }
-
-            _icon.Menu = BuildMenu(onShowWindow, onStopRecording, onQuit);
-            _icon.ToolTipText = statusText;
-            _icon.IsVisible = true;
+            if (_icon is null || !_attached)
+                CreateIcon(statusText);
+            else
+                UpdateIcon(statusText);
         }
         catch (Exception)
         {
-            _showFailed = true;
+            DisposeIcon();
             throw;
         }
     }
 
+    private void CreateIcon(string statusText)
+    {
+        // The menu must exist before the tray icon is attached: on macOS the status item takes its
+        // native menu during attach, and an icon attached with no menu can fail to appear.
+        var statusItem = new NativeMenuItem(statusText) { IsEnabled = false };
+        var showItem = new NativeMenuItem("Show window");
+        showItem.Click += (_, _) => _onShowWindow?.Invoke();
+        var stopItem = new NativeMenuItem("Stop recording");
+        stopItem.Click += (_, _) => _onStopRecording?.Invoke();
+        var quitItem = new NativeMenuItem("Quit");
+        quitItem.Click += (_, _) => _onQuit?.Invoke();
+        var menu = new NativeMenu();
+        menu.Items.Add(statusItem);
+        menu.Items.Add(new NativeMenuItemSeparator());
+        menu.Items.Add(showItem);
+        menu.Items.Add(stopItem);
+        menu.Items.Add(quitItem);
+
+        var icon = new TrayIcon
+        {
+            Icon = LoadIcon(),
+            ToolTipText = statusText,
+            Menu = menu,
+            IsVisible = true,
+        };
+        // macOS status items open their menu on click; TrayIcon.Clicked is not raised there.
+        if (!OperatingSystem.IsMacOS())
+            icon.Clicked += (_, _) => _onShowWindow?.Invoke();
+
+        try
+        {
+            TrayIcon.SetIcons(_application, new TrayIcons { icon });
+            _icon = icon;
+            _statusItem = statusItem;
+            _attached = true;
+        }
+        catch
+        {
+            try { icon.Dispose(); } catch { }
+            throw;
+        }
+    }
+
+    private void UpdateIcon(string statusText)
+    {
+        if (_icon is null)
+            return;
+        _icon.ToolTipText = statusText;
+        if (_statusItem is not null)
+            _statusItem.Header = statusText;
+        _icon.IsVisible = true;
+    }
+
     public void UpdateRecording(string statusText)
     {
-        if (_icon is not null)
-            _icon.ToolTipText = statusText;
+        if (_icon is null || !_attached)
+            return;
+        _icon.ToolTipText = statusText;
+        if (_statusItem is not null)
+            _statusItem.Header = statusText;
     }
 
     public void Hide()
@@ -116,27 +169,22 @@ public sealed class AvaloniaTrayIndicator : ITrayIndicator
             _icon.IsVisible = false;
     }
 
-    private static NativeMenu BuildMenu(Action onShowWindow, Action onStopRecording, Action onQuit)
+    private void DisposeIcon()
     {
-        var show = new NativeMenuItem("Show window");
-        show.Click += (_, _) => onShowWindow();
-        var stop = new NativeMenuItem("Stop recording");
-        stop.Click += (_, _) => onStopRecording();
-        var quit = new NativeMenuItem("Quit");
-        quit.Click += (_, _) => onQuit();
-        var menu = new NativeMenu();
-        menu.Items.Add(show);
-        menu.Items.Add(stop);
-        menu.Items.Add(new NativeMenuItemSeparator());
-        menu.Items.Add(quit);
-        return menu;
+        if (_icon is not null)
+        {
+            try { _icon.Dispose(); } catch { }
+            _icon = null;
+        }
+        _statusItem = null;
+        _attached = false;
     }
 
     private static WindowIcon LoadIcon()
     {
         try
         {
-            using Stream stream = AssetLoader.Open(new Uri("avares://SystemAudioRecording/Assets/tray-recording.png"));
+            using var stream = AssetLoader.Open(new Uri("avares://SystemAudioRecording/Assets/tray-recording.png"));
             return new WindowIcon(stream);
         }
         catch

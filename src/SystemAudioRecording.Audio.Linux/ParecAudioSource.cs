@@ -235,18 +235,22 @@ public sealed class ParecAudioSource : IAudioSource
                 ? rawDelta
                 : _smoothedDeltaTicks + (long)((rawDelta - _smoothedDeltaTicks) * TimestampSmoothingAlpha);
 
-            // Below the dead-band the difference is scheduler jitter and sound-server buffering, not
-            // clock drift: keep the capture sample clock authoritative so tiny transport wobble does
-            // not break phase continuity. A sustained rate outside the dead-band (a source delivering
-            // well slower or faster than real time) moves the timeline with the arrival clock; one
-            // isolated late chunk is not enough to switch.
+            // Below the dead-band the difference is scheduler jitter and chunk generation overhead, not
+            // clock drift: keep the capture sample clock authoritative so small transport wobble does
+            // not break phase continuity (a timestamp a couple of ms ahead of every chunk makes the
+            // aligner insert a 2-3 ms silence gap between chunks, chopping the audio). A rate outside
+            // the dead-band held for SustainedDeviationSeconds (a source delivering well slower or
+            // faster than real time) moves the timeline with the arrival clock; one slow burst is not
+            // enough to switch.
             long low = (long)(nominalDelta * (1.0 - RateDeadband));
             long high = (long)(nominalDelta * (1.0 + RateDeadband));
             if (_smoothedDeltaTicks < low || _smoothedDeltaTicks > high)
                 _outsideRateCount++;
             else
                 _outsideRateCount = 0;
-            advance = _outsideRateCount >= SustainedDeviationChunks ? _smoothedDeltaTicks : nominalDelta;
+            int sustainedChunks = Math.Max(2,
+                (int)Math.Ceiling(SustainedDeviationSeconds * Stopwatch.Frequency / Math.Max(1, nominalDelta)));
+            advance = _outsideRateCount >= sustainedChunks ? _smoothedDeltaTicks : nominalDelta;
         }
 
         // Audio already in this chunk spans at least its own duration, so the timestamp must not fall
@@ -263,8 +267,8 @@ public sealed class ParecAudioSource : IAudioSource
 
     private const double TimestampSmoothingAlpha = 0.25;
     private const double DiscontinuitySeconds = 0.1;
-    private const double RateDeadband = 0.1;
-    private const int SustainedDeviationChunks = 2;
+    private const double RateDeadband = 0.2;
+    private const double SustainedDeviationSeconds = 0.1;
 
     private async Task MonitorLoop(Process process, CancellationToken cancellationToken)
     {
