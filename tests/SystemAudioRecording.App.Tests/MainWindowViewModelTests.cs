@@ -568,4 +568,448 @@ public class MainWindowViewModelTests
         Assert.All(vm.LastResult.OutputPaths, p => Assert.True(File.Exists(p)));
         Assert.Contains(".mp3", vm.ResultMessage);
     }
+
+    // UI milestone 2: settings
+
+    [Fact]
+    public async Task Settings_ChooseSaveFolder_Persists_AndResetRestoresDefault()
+    {
+        using var folder = new TestFolder();
+        var shell = new RecordingShell { FolderToPick = folder.Path };
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()), shell: shell);
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+
+        await vm.ChooseSaveFolderCommand.ExecuteAsync(null);
+        Assert.Equal(folder.Path, vm.SaveFolder);
+        Assert.Equal(folder.Path, h.Settings.Stored.SaveFolder);
+        Assert.False(vm.IsSaveFolderMissing);
+
+        vm.ResetSaveFolderCommand.Execute(null);
+        Assert.Equal(new AppSettings().GetEffectiveSaveFolder(), vm.SaveFolder);
+        Assert.NotEqual(folder.Path, vm.SaveFolder);
+    }
+
+    [Fact]
+    public async Task Start_WithMissingSaveFolder_ShowsErrorAndOffersChangeFolder()
+    {
+        string gone;
+        using (var missing = new TestFolder())
+            gone = missing.Path;
+        AppSettings settings = BaseSettings();
+        settings.SaveFolder = gone;
+        var shell = new RecordingShell();
+        await using var h = new VmHarness(settings: new InMemorySettingsService(settings), shell: shell);
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+
+        Assert.True(vm.IsSaveFolderMissing);
+        Assert.True(vm.ShowChangeSaveFolderAction);
+
+        await vm.StartCommand.ExecuteAsync(null);
+        Assert.Equal(RecordingState.Idle, vm.State);
+        Assert.Contains("save folder", vm.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.True(vm.ShowChangeSaveFolderAction);
+
+        using var replacement = new TestFolder();
+        shell.FolderToPick = replacement.Path;
+        await vm.ChooseSaveFolderCommand.ExecuteAsync(null);
+        Assert.False(vm.IsSaveFolderMissing);
+        Assert.False(vm.ShowChangeSaveFolderAction);
+    }
+
+    [Fact]
+    public async Task Settings_FormatAndBitrate_Persist_AndBitrateOnlyShowsForCompressedFormats()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        Assert.False(vm.IsBitrateVisible);
+
+        vm.SelectedFormatChoice = vm.FormatOptions.First(c => c.Value == RecordingFormat.Mp3);
+        Assert.True(vm.IsBitrateVisible);
+        Assert.Equal(RecordingFormat.Mp3, h.Settings.Stored.Format);
+        int mp3Bitrate = vm.BitrateChoices[^1].Value;
+        vm.SelectedBitrateChoice = vm.BitrateChoices[^1];
+        Assert.Equal(mp3Bitrate, h.Settings.Stored.Mp3BitrateKbps);
+
+        vm.SelectedFormatChoice = vm.FormatOptions.First(c => c.Value == RecordingFormat.Opus);
+        int opusBitrate = vm.BitrateChoices[^1].Value;
+        vm.SelectedBitrateChoice = vm.BitrateChoices[^1];
+        Assert.Equal(opusBitrate, h.Settings.Stored.OpusBitrateKbps);
+
+        vm.SelectedFormatChoice = vm.FormatOptions.First(c => c.Value == RecordingFormat.Wav);
+        Assert.False(vm.IsBitrateVisible);
+    }
+
+    // UI milestone 2: recordings list
+
+    [Fact]
+    public async Task RecordingsPage_ListsNewestFirst_WithRenameDeleteAndFolderActions()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        string older = WriteWav(h.Folder.Path, "2026-12-01_10-00-00_system.wav");
+        WriteWav(h.Folder.Path, "2026-12-02_10-00-00_system.wav");
+
+        await vm.InitializeAsync();
+        vm.ShowRecordingsPageCommand.Execute(null);
+
+        Assert.True(vm.IsRecordingsPage);
+        Assert.Equal(2, vm.Recordings.Count);
+        Assert.Equal("2026-12-02_10-00-00_system.wav", vm.Recordings[0].FileName);
+        Assert.Equal("2026-12-01_10-00-00_system.wav", vm.Recordings[1].FileName);
+        Assert.Equal("WAV", vm.Recordings[0].Format);
+        Assert.Equal("00:01", vm.Recordings[0].DurationText);
+        Assert.Contains("2", vm.RecordingsSummary);
+        Assert.True(vm.HasRecordings);
+        Assert.False(vm.HasNoRecordings);
+
+        vm.Recordings[0].IsSelected = true;
+        Assert.True(vm.HasSelectedRecordings);
+        Assert.Contains("1", vm.ConvertSelectedLabel);
+        Assert.True(vm.ConvertSelectedCommand.CanExecute(null));
+
+        vm.SelectedRecording = vm.Recordings[0];
+        vm.StartRenameCommand.Execute(null);
+        Assert.True(vm.IsRenameVisible);
+        vm.RenameText = "renamed-check.wav";
+        vm.ConfirmRename();
+        Assert.False(vm.IsRenameVisible);
+        Assert.Contains(vm.Recordings, r => r.FileName == "renamed-check.wav");
+        Assert.True(File.Exists(Path.Combine(h.Folder.Path, "renamed-check.wav")));
+
+        vm.SelectedRecording = vm.Recordings.First(r => r.FileName == "renamed-check.wav");
+        vm.StartRenameCommand.Execute(null);
+        vm.RenameText = Path.GetFileName(older);
+        vm.ConfirmRename();
+        Assert.True(vm.IsRenameVisible);
+        Assert.NotNull(vm.RecordingsMessage);
+        vm.CancelRenameCommand.Execute(null);
+        Assert.False(vm.IsRenameVisible);
+
+        vm.SelectedRecording = vm.Recordings.First(r => r.FileName == "renamed-check.wav");
+        vm.RequestDeleteCommand.Execute(null);
+        Assert.True(vm.IsDeleteConfirmationVisible);
+        Assert.Equal("renamed-check.wav", vm.PendingDeleteFileName);
+        vm.ConfirmDelete();
+        Assert.False(vm.IsDeleteConfirmationVisible);
+        Assert.Single(vm.Recordings);
+        Assert.False(File.Exists(Path.Combine(h.Folder.Path, "renamed-check.wav")));
+
+        vm.SelectedRecording = vm.Recordings[0];
+        vm.OpenRecordingFolderCommand.Execute(null);
+        Assert.Contains(h.Folder.Path, h.Shell.OpenedFolders);
+    }
+
+    // UI milestone 2: converter
+
+    [Fact]
+    public async Task Converter_FromRecordingsSelection_UsesSharedService_AndDeletesOriginalOnSuccess()
+    {
+        var fake = new FakeConversionService();
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()), conversionService: fake);
+        MainWindowViewModel vm = h.ViewModel;
+        WriteWav(h.Folder.Path, "2026-12-03_10-00-00_system.wav");
+        WriteWav(h.Folder.Path, "2026-12-03_11-00-00_system.wav");
+        await vm.InitializeAsync();
+        vm.ShowRecordingsPageCommand.Execute(null);
+        foreach (RecordingItemViewModel item in vm.Recordings)
+            item.IsSelected = true;
+
+        await vm.ConvertSelectedCommand.ExecuteAsync(null);
+
+        Assert.True(vm.IsConverterPage);
+        Assert.Equal(2, vm.Converter.Items.Count);
+        Assert.Equal(h.Folder.Path, vm.Converter.OutputFolder);
+        vm.Converter.SelectedTargetFormat = vm.Converter.TargetFormatChoices.First(c => c.Value == RecordingFormat.Mp3);
+        int bitrate = vm.Converter.BitrateChoices[0].Value;
+        vm.Converter.SelectedBitrate = vm.Converter.BitrateChoices[0];
+        vm.Converter.DeleteOriginalAfterSuccess = true;
+
+        await vm.Converter.StartCommand.ExecuteAsync(null);
+
+        Assert.Equal(2, fake.Requests.Count);
+        Assert.All(fake.Requests, r => Assert.Equal(RecordingFormat.Mp3, r.TargetFormat));
+        Assert.All(fake.Requests, r => Assert.Equal(bitrate, r.BitrateKbps));
+        Assert.All(fake.Requests, r => Assert.True(r.DeleteOriginalAfterSuccess));
+        Assert.All(vm.Converter.Items, i => Assert.Equal(ConversionItemState.Succeeded, i.State));
+        Assert.Empty(Directory.GetFiles(h.Folder.Path, "*.wav"));
+        Assert.Equal(2, Directory.GetFiles(h.Folder.Path, "*.mp3").Length);
+        Assert.True(vm.Converter.HasSummaryMessage);
+    }
+
+    [Fact]
+    public async Task Converter_OneFailedFile_DoesNotStopTheRest()
+    {
+        var fake = new FakeConversionService();
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()), conversionService: fake);
+        MainWindowViewModel vm = h.ViewModel;
+        string first = WriteWav(h.Folder.Path, "a.wav");
+        string second = WriteWav(h.Folder.Path, "b.wav");
+        fake.Handler = (request, progress, token) =>
+        {
+            if (request.SourcePath.EndsWith("a.wav", StringComparison.Ordinal))
+                return Task.FromResult(new ConversionResult(request.SourcePath, null, false, false, "Encoder failed."));
+            string output = Path.Combine(request.OutputDirectory, Path.GetFileNameWithoutExtension(request.SourcePath) + ".mp3");
+            File.WriteAllText(output, "ok");
+            return Task.FromResult(new ConversionResult(request.SourcePath, output, true, false, null));
+        };
+
+        vm.OpenConverterWithFiles([first, second]);
+        Assert.True(vm.IsConverterPage);
+        Assert.Equal(2, vm.Converter.Items.Count);
+        vm.Converter.SelectedTargetFormat = vm.Converter.TargetFormatChoices.First(c => c.Value == RecordingFormat.Mp3);
+
+        await vm.Converter.StartCommand.ExecuteAsync(null);
+
+        ConversionItemViewModel failed = vm.Converter.Items.Single(i => i.FileName == "a.wav");
+        ConversionItemViewModel succeeded = vm.Converter.Items.Single(i => i.FileName == "b.wav");
+        Assert.Equal(ConversionItemState.Failed, failed.State);
+        Assert.NotNull(failed.Error);
+        Assert.Equal(ConversionItemState.Succeeded, succeeded.State);
+        Assert.True(vm.Converter.HasSummaryMessage);
+        Assert.Contains("1", vm.Converter.SummaryMessage);
+    }
+
+    [Fact]
+    public async Task Converter_Cancel_StopsRunningFile()
+    {
+        var fake = new FakeConversionService();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fake.Handler = async (request, progress, token) =>
+        {
+            started.TrySetResult();
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), token);
+            }
+            catch (OperationCanceledException)
+            {
+                return new ConversionResult(request.SourcePath, null, false, true, null);
+            }
+            return new ConversionResult(request.SourcePath, null, true, false, null);
+        };
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()), conversionService: fake);
+        MainWindowViewModel vm = h.ViewModel;
+        string wav = WriteWav(h.Folder.Path, "cancel-me.wav");
+        vm.OpenConverterWithFiles([wav]);
+        vm.Converter.SelectedTargetFormat = vm.Converter.TargetFormatChoices.First(c => c.Value == RecordingFormat.Opus);
+
+        Task running = vm.Converter.StartCommand.ExecuteAsync(null);
+        await started.Task;
+        Assert.True(vm.Converter.Items[0].CanCancel);
+        vm.Converter.Items[0].CancelCommand.Execute(null);
+        await running;
+
+        Assert.Equal(ConversionItemState.Cancelled, vm.Converter.Items[0].State);
+        Assert.True(File.Exists(wav));
+    }
+
+    // UI milestone 2: tray indicator
+
+    [Fact]
+    public async Task Tray_ShowsWhileRecording_StaysVisibleAcrossPause_AndHidesOnStop()
+    {
+        var tray = new FakeTrayIndicator();
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()), tray: tray);
+        MainWindowViewModel vm = h.ViewModel;
+        Assert.False(tray.IsVisible);
+
+        await StartAndWaitForRecordingAsync(h);
+        Assert.True(tray.IsVisible);
+        Assert.Equal(1, tray.ShowCount);
+        Assert.Contains("Recording", tray.LastStatusText);
+        Assert.True(vm.CanHideWindowWhileRecording);
+
+        vm.ShowRecordingsPageCommand.Execute(null);
+        vm.ShowSettingsPageCommand.Execute(null);
+        Assert.True(tray.IsVisible);
+        Assert.Equal(0, tray.HideCount);
+
+        await vm.PauseCommand.ExecuteAsync(null);
+        Assert.True(tray.IsVisible);
+        Assert.Contains("Paused", tray.LastStatusText);
+
+        await vm.ResumeCommand.ExecuteAsync(null);
+        Assert.True(tray.IsVisible);
+
+        await StopAndWaitAsync(h);
+        Assert.False(tray.IsVisible);
+        Assert.Equal(1, tray.HideCount);
+    }
+
+    [Fact]
+    public async Task Tray_Actions_ShowWindow_StopRecording_AndQuitCleanly()
+    {
+        var tray = new FakeTrayIndicator();
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()), tray: tray);
+        MainWindowViewModel vm = h.ViewModel;
+        int shown = 0;
+        int quit = 0;
+        vm.ShowMainWindowRequested += () => shown++;
+        vm.QuitRequested += () => quit++;
+
+        await StartAndWaitForRecordingAsync(h);
+        tray.OnShowWindow!.Invoke();
+        Assert.Equal(1, shown);
+
+        tray.OnStopRecording!.Invoke();
+        await Wait.UntilAsync(() => vm.State == RecordingState.Completed, what: "tray stop");
+        Assert.False(tray.IsVisible);
+
+        await StartAndWaitForRecordingAsync(h);
+        tray.OnQuit!.Invoke();
+        await Wait.UntilAsync(() => quit == 1, what: "quit");
+        Assert.Equal(RecordingState.Completed, vm.State);
+        Assert.False(tray.IsVisible);
+        Assert.NotNull(vm.LastResult);
+    }
+
+    [Fact]
+    public async Task Tray_Unavailable_ExplainsWhyWindowCannotHideWhileRecording()
+    {
+        var tray = new FakeTrayIndicator { IsAvailable = false };
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()), tray: tray);
+        MainWindowViewModel vm = h.ViewModel;
+        Assert.False(vm.CanHideWindowWhileRecording);
+
+        await StartAndWaitForRecordingAsync(h);
+        Assert.True(vm.HasTrayUnavailableMessage);
+        Assert.False(tray.IsVisible);
+        Assert.False(vm.CanHideWindowWhileRecording);
+
+        await StopAndWaitAsync(h);
+        Assert.False(vm.HasTrayUnavailableMessage);
+    }
+
+    // UI milestone 2: crash repair and resilience messages
+
+    [Fact]
+    public async Task CrashRepair_InitializeDetectsAndRepairs_AndOffersConversionForOpus()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        string baseName = "2026-12-17_10-00-00_system";
+        string tempFile = "." + baseName + ".system.track.wav.part";
+        var writer = new WavWriter(Path.Combine(h.Folder.Path, tempFile));
+        writer.WriteFrames(new float[24_000 * 2], 24_000);
+        await writer.DisposeAsync();
+        var manifest = new SystemAudioRecording.Core.Recovery.RecordingManifest
+        {
+            Id = "recover-me",
+            StartedAt = DateTimeOffset.Now,
+            SaveFolder = h.Folder.Path,
+            BaseName = baseName,
+            OutputMode = OutputMode.Separate,
+            Format = RecordingFormat.Opus,
+            BitrateKbps = 96,
+            Tracks =
+            [
+                new SystemAudioRecording.Core.Recovery.TrackManifest
+                {
+                    SourceKey = "system",
+                    Kind = RecordingSourceKind.System,
+                    DisplayName = "System",
+                    TempFileName = tempFile,
+                },
+            ],
+        };
+        new SystemAudioRecording.Core.Recovery.PendingRecordingStore(h.Folder.Path).Save(manifest);
+
+        await vm.InitializeAsync();
+        Assert.True(vm.HasCrashRepairPrompt);
+        Assert.NotNull(vm.CrashRepairMessage);
+        Assert.True(vm.RecoverPendingCommand.CanExecute(null));
+
+        await vm.RecoverPendingCommand.ExecuteAsync(null);
+        Assert.False(vm.HasCrashRepairPrompt);
+        Assert.NotNull(vm.ResilienceMessage);
+        Assert.True(vm.HasRecoveryConversionOffer);
+        Assert.Contains("Opus", vm.RecoveryConversionOfferMessage);
+        Assert.Contains("96", vm.RecoveryConversionOfferMessage);
+        string wav = Assert.Single(Directory.GetFiles(h.Folder.Path, "*.wav"));
+        Assert.Contains(vm.Recordings, r => r.Path == wav);
+
+        vm.AcceptRecoveryConversionCommand.Execute(null);
+        Assert.True(vm.IsConverterPage);
+        Assert.False(vm.HasRecoveryConversionOffer);
+        Assert.Equal(RecordingFormat.Opus, vm.Converter.SelectedTargetFormat!.Value);
+        Assert.Equal(96, vm.Converter.SelectedBitrate!.Value);
+        ConversionItemViewModel item = Assert.Single(vm.Converter.Items);
+        Assert.Equal(wav, item.SourcePath);
+    }
+
+    [Fact]
+    public async Task Resilience_LowDiskWarnsThenStopsCleanly_AndMessageSurvivesStop()
+    {
+        var disk = new FakeDiskSpaceProvider();
+        await using var h = new VmHarness(
+            settings: new InMemorySettingsService(BaseSettings()),
+            diskSpace: disk,
+            lowDiskWarnBytes: 200L * 1024 * 1024,
+            lowDiskStopBytes: 20L * 1024 * 1024,
+            diskCheckInterval: TimeSpan.FromMilliseconds(40));
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        await Task.Delay(100);
+        Assert.Null(vm.WarningMessage);
+        disk.AvailableBytes = 150L * 1024 * 1024;
+        await Wait.UntilAsync(
+            () => vm.WarningMessage?.Contains("Disk space is low", StringComparison.OrdinalIgnoreCase) == true,
+            3000,
+            $"low-disk warning (state={vm.State}, warning={vm.WarningMessage}, resilience={vm.ResilienceMessage}, error={vm.ErrorMessage}, result={vm.LastResult?.Message})");
+        Assert.Equal(RecordingState.Recording, vm.State);
+
+        disk.AvailableBytes = 5L * 1024 * 1024;
+        await Wait.UntilAsync(() => vm.State == RecordingState.Completed, what: "low-disk stop");
+
+        Assert.NotNull(vm.ResilienceMessage);
+        Assert.Contains("disk space is low", vm.ResilienceMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("kept", vm.ResilienceMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.NotNull(vm.LastResult);
+        Assert.Contains(vm.LastResult!.OutputPaths, p => File.Exists(p));
+    }
+
+    [Fact]
+    public async Task Resilience_DeviceChangeAndAppExit_ShowPersistentMessages_AndAppExitKeepsFile()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        FakeAudioSource system = h.Backend.CreatedSources.First(s => s.Kind == RecordingSourceKind.System);
+        system.SimulateFault(FaultKind.DeviceChanged, "The output device changed. Recording continues on the new device.", terminal: false);
+        await Wait.UntilAsync(() => vm.ResilienceMessage?.Contains("device changed", StringComparison.OrdinalIgnoreCase) == true, what: "device change message");
+        Assert.Equal(RecordingState.Recording, vm.State);
+
+        system.SimulateFault(FaultKind.AppExited, "The chosen app exited. The recording was stopped cleanly and the file was kept.", terminal: true);
+        await Wait.UntilAsync(() => vm.State == RecordingState.Completed, what: "app exit stop");
+        Assert.Contains("exited", vm.ResilienceMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.NotNull(vm.LastResult);
+        Assert.Contains(vm.LastResult!.OutputPaths, p => File.Exists(p));
+    }
+
+    private static string WriteWav(string folder, string fileName, int seconds = 1, int sampleRate = 48_000, int channels = 1)
+    {
+        string path = Path.Combine(folder, fileName);
+        int dataBytes = sampleRate * channels * 2 * seconds;
+        using FileStream stream = File.Create(path);
+        using var writer = new BinaryWriter(stream);
+        writer.Write("RIFF"u8);
+        writer.Write(36 + dataBytes);
+        writer.Write("WAVE"u8);
+        writer.Write("fmt "u8);
+        writer.Write(16);
+        writer.Write((short)1);
+        writer.Write((short)channels);
+        writer.Write(sampleRate);
+        writer.Write(sampleRate * channels * 2);
+        writer.Write((short)(channels * 2));
+        writer.Write((short)16);
+        writer.Write("data"u8);
+        writer.Write(dataBytes);
+        writer.Write(new byte[dataBytes]);
+        return path;
+    }
 }
