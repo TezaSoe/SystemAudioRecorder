@@ -17,20 +17,40 @@ public sealed class RecordingEngine : IAsyncDisposable
     private readonly IAudioCaptureBackend _backend;
     private readonly IAudioConversionService _converter;
     private readonly Func<DateTimeOffset> _now;
+    public const long DefaultLowDiskWarnBytes = 200L * 1024 * 1024;
+    public const long DefaultLowDiskStopBytes = 20L * 1024 * 1024;
+
     private readonly double _silenceSeconds;
     private readonly double _zeroSignalSeconds;
+    private readonly IDiskSpaceProvider _diskSpace;
+    private readonly long _lowDiskWarnBytes;
+    private readonly long _lowDiskStopBytes;
+    private readonly long _diskCheckIntervalTicks;
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly RecordingStateMachine _machine = new();
     private Session? _session;
     private bool _disposed;
 
-    public RecordingEngine(IAudioCaptureBackend backend, IAudioConversionService converter, Func<DateTimeOffset>? localNow = null, double silenceSeconds = AppConstants.SilentSourceWarningSeconds, double zeroSignalSeconds = AppConstants.ZeroSignalWarningSeconds)
+    public RecordingEngine(
+        IAudioCaptureBackend backend,
+        IAudioConversionService converter,
+        Func<DateTimeOffset>? localNow = null,
+        double silenceSeconds = AppConstants.SilentSourceWarningSeconds,
+        double zeroSignalSeconds = AppConstants.ZeroSignalWarningSeconds,
+        IDiskSpaceProvider? diskSpace = null,
+        long lowDiskWarnBytes = DefaultLowDiskWarnBytes,
+        long lowDiskStopBytes = DefaultLowDiskStopBytes,
+        TimeSpan? diskCheckInterval = null)
     {
         _backend = backend;
         _converter = converter;
         _now = localNow ?? (() => DateTimeOffset.Now);
         _silenceSeconds = silenceSeconds;
         _zeroSignalSeconds = zeroSignalSeconds;
+        _diskSpace = diskSpace ?? new DriveInfoDiskSpaceProvider();
+        _lowDiskWarnBytes = lowDiskWarnBytes;
+        _lowDiskStopBytes = lowDiskStopBytes;
+        _diskCheckIntervalTicks = (long)((diskCheckInterval ?? TimeSpan.FromMilliseconds(500)).TotalSeconds * Stopwatch.Frequency);
         _machine.StateChanged += (_, next) => StateChanged?.Invoke(next);
     }
 
@@ -445,6 +465,9 @@ public sealed class RecordingEngine : IAsyncDisposable
                     session.ResumeAck?.TrySetResult();
                 }
 
+                if (CheckDiskSpace(session))
+                    session.StopRequested = true;
+
                 if (session.StopRequested || terminalFault)
                     break;
 
@@ -557,6 +580,45 @@ public sealed class RecordingEngine : IAsyncDisposable
             }
         }
     }
+
+    private bool CheckDiskSpace(Session session)
+    {
+        long now = Stopwatch.GetTimestamp();
+        if (session.LastDiskCheckTicks != 0 && now - session.LastDiskCheckTicks < _diskCheckIntervalTicks)
+            return false;
+        session.LastDiskCheckTicks = now;
+
+        long freeBytes;
+        try
+        {
+            freeBytes = _diskSpace.GetAvailableBytes(session.Manifest.SaveFolder);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return false;
+        }
+
+        if (freeBytes <= _lowDiskStopBytes)
+        {
+            Message?.Invoke(new RecordingMessage(
+                $"Recording stopped safely because disk space is low ({FormatMegabytes(freeBytes)} MB free). The recording was finalized and kept.",
+                true));
+            session.DiskStopRequested = true;
+            return true;
+        }
+
+        if (freeBytes <= _lowDiskWarnBytes && !session.DiskWarningIssued)
+        {
+            session.DiskWarningIssued = true;
+            Message?.Invoke(new RecordingMessage(
+                $"Disk space is low: {FormatMegabytes(freeBytes)} MB free. Recording will stop automatically before the disk is full.",
+                true));
+        }
+
+        return false;
+    }
+
+    private static long FormatMegabytes(long bytes) => Math.Max(0, bytes / (1024 * 1024));
 
     private static void TryStopSources(Session session)
     {
@@ -853,6 +915,9 @@ public sealed class RecordingEngine : IAsyncDisposable
         public volatile bool IsPaused;
         public string? FaultMessage { get; set; }
         public long LastStatusTicks;
+        public long LastDiskCheckTicks;
+        public bool DiskWarningIssued;
+        public bool DiskStopRequested;
     }
 
     private sealed class TrackSession

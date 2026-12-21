@@ -52,3 +52,24 @@ public sealed class RecordingFolderUnavailableException : Exception
 {
     public RecordingFolderUnavailableException(string message, Exception? inner = null) : base(message, inner) { }
 }
+
+public interface IDiskSpaceProvider
+{
+    long GetAvailableBytes(string folder);
+}
+
+public sealed class DriveInfoDiskSpaceProvider : IDiskSpaceProvider
+{
+    public long GetAvailableBytes(string folder)
+    {
+        try
+        {
+            string root = Path.GetPathRoot(Path.GetFullPath(folder)) ?? folder;
+            return new DriveInfo(root).AvailableFreeSpace;
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException)
+        {
+            return long.MaxValue;
+        }
+    }
+}

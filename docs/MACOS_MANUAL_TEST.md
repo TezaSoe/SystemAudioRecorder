@@ -63,6 +63,8 @@ Expected: no crash when the permission is denied or not yet granted. If the perm
 
 ## 5. Main app: microphone
 
+Note: on a MacBook used with an external display and the lid closed (clamshell mode), the built-in microphone is turned off and records only digital silence. Open the lid or choose another microphone for microphone tests.
+
 1. Choose the microphone source (optionally pick an input device), start recording, speak, stop.
 2. Expected: level meter moves with your voice; saved file contains your voice.
 

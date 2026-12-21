@@ -6,6 +6,7 @@ using SystemAudioRecording.Core.Audio;
 using SystemAudioRecording.Core.Conversion;
 using SystemAudioRecording.Core.Models;
 using SystemAudioRecording.Core.Recording;
+using SystemAudioRecording.Core.Recovery;
 using SystemAudioRecording.Core.Settings;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -17,6 +18,14 @@ public enum SourceChoice
     System,
     Application,
     None,
+}
+
+public enum AppSection
+{
+    Record,
+    Recordings,
+    Convert,
+    Settings,
 }
 
 public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
@@ -36,9 +45,32 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     private readonly IOutputDeviceProbe _outputProbe;
     private readonly IUiDispatcher _dispatcher;
     private readonly RecordingEngine _engine;
+    private readonly IAudioConversionService _conversionService;
+    private readonly IRecordingLibrary _library;
+    private readonly ITrayIndicator? _tray;
+    private readonly RecoveryService _recovery = new();
     private readonly bool _ownsEngine;
     private readonly AppSettings _settings;
     private readonly BackendAvailability _availability;
+    private AppSection _selectedSection = AppSection.Record;
+    private string? _resilienceMessage;
+    private string? _recoveryConversionOfferMessage;
+    private readonly List<string> _recoveryConversionPaths = [];
+    private RecordingFormat _recoveryConversionFormat;
+    private int _recoveryConversionBitrate;
+    private bool _hasCrashRepairPrompt;
+    private string? _crashRepairMessage;
+    private bool _showChangeSaveFolderAction;
+    private RecordingItemViewModel? _selectedRecording;
+    private bool _isRenameVisible;
+    private string _renameText = string.Empty;
+    private RecordingItemViewModel? _pendingDelete;
+    private bool _isDeleteConfirmationVisible;
+    private string? _recordingsMessage;
+    private RecordingItemViewModel? _renameTarget;
+    private bool _trayShown;
+    private int _trayElapsedSeconds;
+    private string? _trayUnavailableMessage;
 
     private SourceChoice _systemSourceChoice;
     private bool _systemMicrophoneEnabled;
@@ -70,17 +102,24 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         IAppShell shell,
         IOutputDeviceProbe outputProbe,
         IUiDispatcher? dispatcher = null,
-        RecordingEngine? engine = null)
+        RecordingEngine? engine = null,
+        ITrayIndicator? tray = null,
+        IAudioConversionService? conversionService = null,
+        IRecordingLibrary? recordingLibrary = null)
     {
         _backend = backend;
         _settingsService = settingsService;
         _shell = shell;
         _outputProbe = outputProbe;
         _dispatcher = dispatcher ?? new InlineDispatcher();
+        _tray = tray;
         _settings = settingsService.Load().Normalize();
         _availability = backend.Availability;
+        _conversionService = conversionService ?? new AudioConversionService();
+        _library = recordingLibrary ?? new RecordingLibrary();
         _ownsEngine = engine is null;
-        _engine = engine ?? new RecordingEngine(backend, new AudioConversionService());
+        _engine = engine ?? new RecordingEngine(backend, _conversionService);
+        Converter = new ConverterViewModel(_conversionService, shell, _dispatcher, SaveFolder);
 
         _systemSourceChoice = SourceChoice.System;
         _systemMicrophoneEnabled = _settings.MicrophoneEnabled;
@@ -107,6 +146,27 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         SwitchToMicrophoneCommand = new AsyncRelayCommand(SwitchToMicrophoneAsync, () => IsSystemAudioMode && (CanEditSettings || State is RecordingState.Recording or RecordingState.Paused));
         DismissErrorCommand = new RelayCommand(DismissMessages);
         RefreshOutputDeviceCommand = new AsyncRelayCommand(RefreshOutputDeviceAsync, () => CanEditSettings);
+        DismissResilienceCommand = new RelayCommand(() => ResilienceMessage = null);
+        ShowRecordPageCommand = new RelayCommand(() => SelectedSection = AppSection.Record);
+        ShowRecordingsPageCommand = new RelayCommand(ShowRecordingsPage);
+        ShowConverterPageCommand = new RelayCommand(ShowConverterPage);
+        ShowSettingsPageCommand = new RelayCommand(ShowSettingsPage);
+        RefreshRecordingsCommand = new RelayCommand(RefreshRecordings);
+        PlayRecordingCommand = new RelayCommand(PlaySelectedRecording, () => SelectedRecording is not null);
+        OpenRecordingFolderCommand = new RelayCommand(OpenRecordingFolder, () => SelectedRecording is not null);
+        StartRenameCommand = new RelayCommand(StartRename, () => SelectedRecording is not null);
+        ConfirmRenameCommand = new RelayCommand(ConfirmRename, () => IsRenameVisible);
+        CancelRenameCommand = new RelayCommand(CancelRename);
+        RequestDeleteCommand = new RelayCommand(RequestDelete, () => SelectedRecording is not null);
+        ConfirmDeleteCommand = new RelayCommand(ConfirmDelete, () => _pendingDelete is not null);
+        CancelDeleteCommand = new RelayCommand(CancelDelete);
+        ConvertSelectedCommand = new AsyncRelayCommand(ConvertSelectedAsync, () => SelectedRecordings.Count > 0);
+        ChooseSaveFolderCommand = new AsyncRelayCommand(ChooseSaveFolderAsync, () => CanEditSettings);
+        ResetSaveFolderCommand = new RelayCommand(ResetSaveFolder, () => CanEditSettings);
+        RecoverPendingCommand = new AsyncRelayCommand(RecoverPendingAsync, () => HasCrashRepairPrompt);
+        DismissCrashRepairCommand = new RelayCommand(DismissCrashRepair);
+        AcceptRecoveryConversionCommand = new RelayCommand(AcceptRecoveryConversion);
+        DismissRecoveryConversionCommand = new RelayCommand(DismissRecoveryConversion);
 
         UpdateOutputModeChoices();
         UpdateBitrateChoices();
@@ -131,6 +191,10 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     public ObservableCollection<TrackLevelViewModel> Tracks { get; } = [];
 
+    public ObservableCollection<RecordingItemViewModel> Recordings { get; } = [];
+
+    public ConverterViewModel Converter { get; }
+
     public IReadOnlyList<Choice<RecordingFormat>> FormatOptions { get; }
 
     public IReadOnlyList<Choice<OutputMode>> OutputModes { get; private set; }
@@ -148,6 +212,30 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public IRelayCommand OpenMicrophoneSettingsCommand { get; }
     public IAsyncRelayCommand SwitchToMicrophoneCommand { get; }
     public IRelayCommand DismissErrorCommand { get; }
+    public IRelayCommand DismissResilienceCommand { get; }
+    public IRelayCommand ShowRecordPageCommand { get; }
+    public IRelayCommand ShowRecordingsPageCommand { get; }
+    public IRelayCommand ShowConverterPageCommand { get; }
+    public IRelayCommand ShowSettingsPageCommand { get; }
+    public IRelayCommand RefreshRecordingsCommand { get; }
+    public IRelayCommand PlayRecordingCommand { get; }
+    public IRelayCommand OpenRecordingFolderCommand { get; }
+    public IRelayCommand StartRenameCommand { get; }
+    public IRelayCommand ConfirmRenameCommand { get; }
+    public IRelayCommand CancelRenameCommand { get; }
+    public IRelayCommand RequestDeleteCommand { get; }
+    public IRelayCommand ConfirmDeleteCommand { get; }
+    public IRelayCommand CancelDeleteCommand { get; }
+    public IAsyncRelayCommand ConvertSelectedCommand { get; }
+    public IAsyncRelayCommand ChooseSaveFolderCommand { get; }
+    public IRelayCommand ResetSaveFolderCommand { get; }
+    public IAsyncRelayCommand RecoverPendingCommand { get; }
+    public IRelayCommand DismissCrashRepairCommand { get; }
+    public IRelayCommand AcceptRecoveryConversionCommand { get; }
+    public IRelayCommand DismissRecoveryConversionCommand { get; }
+
+    public event Action? ShowMainWindowRequested;
+    public event Action? QuitRequested;
     public IAsyncRelayCommand RefreshOutputDeviceCommand { get; }
 
     public BackendAvailability Availability => _availability;
@@ -519,6 +607,486 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     public string SaveFolderLabel => $"Saves to {SaveFolder}";
 
+    public string FormatSizeHint => _settings.Format switch
+    {
+        RecordingFormat.Mp3 => $"About {(_settings.Mp3BitrateKbps * 450L)} MB per hour at {_settings.Mp3BitrateKbps} kbps.",
+        RecordingFormat.Opus => $"About {(_settings.OpusBitrateKbps * 450L)} MB per hour at {_settings.OpusBitrateKbps} kbps.",
+        _ => "About 620 MB per hour at 48 kHz, 16-bit stereo (WAV).",
+    };
+
+    public bool IsSaveFolderMissing => !Directory.Exists(SaveFolder);
+
+    public string SaveFolderStatusText => IsSaveFolderMissing
+        ? "This folder is missing. Choose another folder before recording."
+        : "Recordings are saved here.";
+
+    public bool ShowChangeSaveFolderAction
+    {
+        get => _showChangeSaveFolderAction;
+        private set => SetProperty(ref _showChangeSaveFolderAction, value);
+    }
+
+    // Navigation
+
+    public AppSection SelectedSection
+    {
+        get => _selectedSection;
+        set
+        {
+            if (SetProperty(ref _selectedSection, value))
+            {
+                OnPropertyChanged(nameof(IsRecordPage));
+                OnPropertyChanged(nameof(IsRecordingsPage));
+                OnPropertyChanged(nameof(IsConverterPage));
+                OnPropertyChanged(nameof(IsSettingsPage));
+            }
+        }
+    }
+
+    public bool IsRecordPage => _selectedSection == AppSection.Record;
+    public bool IsRecordingsPage => _selectedSection == AppSection.Recordings;
+    public bool IsConverterPage => _selectedSection == AppSection.Convert;
+    public bool IsSettingsPage => _selectedSection == AppSection.Settings;
+
+    private void ShowRecordingsPage()
+    {
+        RefreshRecordings();
+        SelectedSection = AppSection.Recordings;
+    }
+
+    private void ShowConverterPage()
+    {
+        if (string.IsNullOrWhiteSpace(Converter.OutputFolder))
+            Converter.SetDefaultOutputFolder(SaveFolder);
+        SelectedSection = AppSection.Convert;
+    }
+
+    private void ShowSettingsPage()
+    {
+        SelectedSection = AppSection.Settings;
+        OnPropertyChanged(nameof(SaveFolderStatusText));
+        OnPropertyChanged(nameof(IsSaveFolderMissing));
+        _ = RefreshOutputDeviceAsync();
+    }
+
+    private async Task ChooseSaveFolderAsync()
+    {
+        if (!CanEditSettings)
+            return;
+        string? picked = await _shell.PickFolderAsync(SaveFolder).ConfigureAwait(true);
+        if (string.IsNullOrWhiteSpace(picked))
+            return;
+        ApplySaveFolder(picked);
+        NoticeMessage = $"Recordings will now be saved to {picked}.";
+    }
+
+    private void ResetSaveFolder()
+    {
+        if (!CanEditSettings)
+            return;
+        ApplySaveFolder(null);
+        NoticeMessage = $"Save folder reset to {SaveFolder}.";
+    }
+
+    private void ApplySaveFolder(string? folder)
+    {
+        _settings.SaveFolder = folder;
+        SaveSettings();
+        if (string.IsNullOrWhiteSpace(_settings.SaveFolder))
+            _settings.SaveFolder = null;
+        OnPropertyChanged(nameof(SaveFolder));
+        OnPropertyChanged(nameof(SaveFolderLabel));
+        OnPropertyChanged(nameof(SaveFolderStatusText));
+        OnPropertyChanged(nameof(IsSaveFolderMissing));
+        Converter.SetDefaultOutputFolder(SaveFolder);
+        if (!IsSaveFolderMissing)
+        {
+            ErrorMessage = null;
+            IsPermissionError = false;
+            ShowChangeSaveFolderAction = false;
+        }
+    }
+
+    // Recordings list (R15)
+
+    public RecordingItemViewModel? SelectedRecording
+    {
+        get => _selectedRecording;
+        set
+        {
+            if (SetProperty(ref _selectedRecording, value))
+            {
+                SelectedRecordingChanged();
+            }
+        }
+    }
+
+    public string? RecordingsMessage
+    {
+        get => _recordingsMessage;
+        private set
+        {
+            if (SetProperty(ref _recordingsMessage, value))
+                OnPropertyChanged(nameof(HasRecordingsMessage));
+        }
+    }
+
+    public bool HasRecordingsMessage => !string.IsNullOrWhiteSpace(_recordingsMessage);
+
+    public bool HasRecordings => Recordings.Count > 0;
+
+    public bool HasNoRecordings => Recordings.Count == 0;
+
+    public string RecordingsSummary
+    {
+        get
+        {
+            if (!Directory.Exists(SaveFolder))
+                return "Save folder is missing.";
+            if (Recordings.Count == 0)
+                return "No recordings in this folder yet.";
+            return Recordings.Count == 1
+                ? $"1 recording in {SaveFolder}"
+                : $"{Recordings.Count} recordings in {SaveFolder}";
+        }
+    }
+
+    public IReadOnlyList<RecordingItemViewModel> SelectedRecordings => Recordings.Where(r => r.IsSelected).ToList();
+
+    public int SelectedRecordingsCount => Recordings.Count(r => r.IsSelected);
+
+    public bool HasSelectedRecordings => SelectedRecordingsCount > 0;
+
+    public string ConvertSelectedLabel => SelectedRecordingsCount == 1
+        ? "Convert 1 selected"
+        : $"Convert {SelectedRecordingsCount} selected";
+
+    public bool IsRenameVisible
+    {
+        get => _isRenameVisible;
+        private set
+        {
+            if (SetProperty(ref _isRenameVisible, value))
+                ConfirmRenameCommand.NotifyCanExecuteChanged();
+        }
+    }
+
+    public string RenameText
+    {
+        get => _renameText;
+        set => SetProperty(ref _renameText, value);
+    }
+
+    public bool IsDeleteConfirmationVisible
+    {
+        get => _isDeleteConfirmationVisible;
+        private set
+        {
+            if (SetProperty(ref _isDeleteConfirmationVisible, value))
+                ConfirmDeleteCommand.NotifyCanExecuteChanged();
+        }
+    }
+
+    public string? PendingDeleteFileName => _pendingDelete?.FileName;
+
+    public void RefreshRecordings()
+    {
+        IReadOnlyList<RecordingFileInfo> files = _library.Scan(SaveFolder);
+        string? selectedPath = SelectedRecording?.Path;
+        Recordings.Clear();
+        foreach (RecordingFileInfo file in files)
+            Recordings.Add(new RecordingItemViewModel(file, OnRecordingSelectionChanged));
+        SelectedRecording = selectedPath is null
+            ? null
+            : Recordings.FirstOrDefault(r => string.Equals(r.Path, selectedPath, StringComparison.OrdinalIgnoreCase));
+        IsRenameVisible = false;
+        IsDeleteConfirmationVisible = false;
+        OnPropertyChanged(nameof(HasRecordings));
+        OnPropertyChanged(nameof(HasNoRecordings));
+        OnPropertyChanged(nameof(RecordingsSummary));
+        NotifyRecordingSelectionChanged();
+        RefreshRecordingsCommand.NotifyCanExecuteChanged();
+    }
+
+    private void OnRecordingSelectionChanged(RecordingItemViewModel item) => NotifyRecordingSelectionChanged();
+
+    private void NotifyRecordingSelectionChanged()
+    {
+        OnPropertyChanged(nameof(SelectedRecordings));
+        OnPropertyChanged(nameof(SelectedRecordingsCount));
+        OnPropertyChanged(nameof(HasSelectedRecordings));
+        OnPropertyChanged(nameof(ConvertSelectedLabel));
+        ConvertSelectedCommand.NotifyCanExecuteChanged();
+    }
+
+    private void SelectedRecordingChanged()
+    {
+        IsRenameVisible = false;
+        IsDeleteConfirmationVisible = false;
+        PlayRecordingCommand.NotifyCanExecuteChanged();
+        OpenRecordingFolderCommand.NotifyCanExecuteChanged();
+        StartRenameCommand.NotifyCanExecuteChanged();
+        RequestDeleteCommand.NotifyCanExecuteChanged();
+        OnPropertyChanged(nameof(PendingDeleteFileName));
+    }
+
+    private void PlaySelectedRecording()
+    {
+        if (SelectedRecording is not null)
+            _shell.OpenFile(SelectedRecording.Path);
+    }
+
+    private void OpenRecordingFolder()
+    {
+        string folder = SelectedRecording is not null
+            ? Path.GetDirectoryName(SelectedRecording.Path) ?? SaveFolder
+            : SaveFolder;
+        _shell.OpenFolder(folder);
+    }
+
+    private void StartRename()
+    {
+        if (SelectedRecording is null)
+            return;
+        _renameTarget = SelectedRecording;
+        RenameText = SelectedRecording.FileName;
+        IsDeleteConfirmationVisible = false;
+        IsRenameVisible = true;
+        RecordingsMessage = null;
+    }
+
+    public void ConfirmRename()
+    {
+        RecordingItemViewModel? target = _renameTarget ?? SelectedRecording;
+        if (target is null)
+            return;
+        string? newPath = _library.Rename(target.Path, RenameText, out string? error);
+        if (newPath is null)
+        {
+            RecordingsMessage = error ?? "Could not rename the recording.";
+            return;
+        }
+
+        IsRenameVisible = false;
+        RecordingsMessage = null;
+        RefreshRecordings();
+        SelectedRecording = Recordings.FirstOrDefault(r => string.Equals(r.Path, newPath, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private void CancelRename()
+    {
+        IsRenameVisible = false;
+        _renameTarget = null;
+    }
+
+    private void RequestDelete()
+    {
+        if (SelectedRecording is null)
+            return;
+        _pendingDelete = SelectedRecording;
+        IsRenameVisible = false;
+        IsDeleteConfirmationVisible = true;
+        RecordingsMessage = null;
+        OnPropertyChanged(nameof(PendingDeleteFileName));
+    }
+
+    public void ConfirmDelete()
+    {
+        if (_pendingDelete is null)
+            return;
+        string path = _pendingDelete.Path;
+        if (!_library.Delete(path, out string? error))
+        {
+            RecordingsMessage = error ?? "Could not delete the recording.";
+            IsDeleteConfirmationVisible = false;
+            _pendingDelete = null;
+            return;
+        }
+
+        IsDeleteConfirmationVisible = false;
+        _pendingDelete = null;
+        SelectedRecording = null;
+        RecordingsMessage = null;
+        RefreshRecordings();
+    }
+
+    private void CancelDelete()
+    {
+        IsDeleteConfirmationVisible = false;
+        _pendingDelete = null;
+        OnPropertyChanged(nameof(PendingDeleteFileName));
+    }
+
+    private async Task ConvertSelectedAsync()
+    {
+        IReadOnlyList<RecordingItemViewModel> selected = SelectedRecordings;
+        if (selected.Count == 0)
+            return;
+        string[] paths = selected.Select(r => r.Path).ToArray();
+        List<string> missing = paths.Where(p => !File.Exists(p)).ToList();
+        if (missing.Count > 0)
+        {
+            RecordingsMessage = "One or more selected recordings no longer exist. Refresh the list.";
+            RefreshRecordings();
+            return;
+        }
+
+        OpenConverterWithFiles(paths);
+    }
+
+    public void OpenConverterWithFiles(IEnumerable<string> paths)
+    {
+        string[] valid = paths.Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p)).ToArray();
+        if (valid.Length == 0)
+            return;
+        SelectedSection = AppSection.Convert;
+        if (string.IsNullOrWhiteSpace(Converter.OutputFolder))
+            Converter.SetDefaultOutputFolder(SaveFolder);
+        Converter.AddFiles(valid);
+    }
+
+    // Resilience notices (R17, R18, R19)
+
+    public string? ResilienceMessage
+    {
+        get => _resilienceMessage;
+        private set
+        {
+            if (SetProperty(ref _resilienceMessage, value))
+                OnPropertyChanged(nameof(HasResilienceMessage));
+        }
+    }
+
+    public bool HasResilienceMessage => !string.IsNullOrWhiteSpace(_resilienceMessage);
+
+    // Crash repair prompt
+
+    public bool HasCrashRepairPrompt
+    {
+        get => _hasCrashRepairPrompt;
+        private set
+        {
+            if (SetProperty(ref _hasCrashRepairPrompt, value))
+            {
+                OnPropertyChanged(nameof(HasNoCrashRepairPrompt));
+                RecoverPendingCommand.NotifyCanExecuteChanged();
+            }
+        }
+    }
+
+    public bool HasNoCrashRepairPrompt => !HasCrashRepairPrompt;
+
+    public string? CrashRepairMessage
+    {
+        get => _crashRepairMessage;
+        private set => SetProperty(ref _crashRepairMessage, value);
+    }
+
+    public string? RecoveryConversionOfferMessage
+    {
+        get => _recoveryConversionOfferMessage;
+        private set
+        {
+            if (SetProperty(ref _recoveryConversionOfferMessage, value))
+                OnPropertyChanged(nameof(HasRecoveryConversionOffer));
+        }
+    }
+
+    public bool HasRecoveryConversionOffer => !string.IsNullOrWhiteSpace(_recoveryConversionOfferMessage);
+
+    private void DetectPendingRecordings()
+    {
+        try
+        {
+            var store = new PendingRecordingStore(SaveFolder);
+            IReadOnlyList<(string Path, RecordingManifest Manifest)> pending = store.LoadAll();
+            if (pending.Count == 0)
+                return;
+            HasCrashRepairPrompt = true;
+            CrashRepairMessage = pending.Count == 1
+                ? "A previous recording did not finish. Repair it now to recover the audio?"
+                : $"{pending.Count} previous recordings did not finish. Repair them now to recover the audio?";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    public async Task RecoverPendingAsync()
+    {
+        try
+        {
+            RecoverySummary summary = await _recovery.RecoverPendingAsync(SaveFolder, _conversionService).ConfigureAwait(true);
+            HasCrashRepairPrompt = false;
+            CrashRepairMessage = null;
+            if (summary.Recovered.Count > 0)
+            {
+                string files = string.Join(", ", summary.Recovered
+                    .SelectMany(r => r.Outcome.FinalOutputPaths.Count > 0 ? r.Outcome.FinalOutputPaths : r.Outcome.WavOutputPaths)
+                    .Select(Path.GetFileName)
+                    .Where(n => n is not null));
+                ResilienceMessage = summary.Errors.Count == 0
+                    ? $"Recovered unfinished recording: {files}"
+                    : $"Recovered unfinished recording: {files}. Some steps reported: {string.Join("; ", summary.Errors)}";
+            }
+            else
+            {
+                ResilienceMessage = summary.Errors.Count > 0
+                    ? $"Could not repair the unfinished recording: {string.Join("; ", summary.Errors)}"
+                    : "Nothing could be repaired from the unfinished recording.";
+            }
+
+            List<RecoveredRecording> needConversion = summary.Recovered
+                .Where(r => r.Outcome.NeedsConversion && r.Outcome.WavOutputPaths.Count > 0)
+                .ToList();
+            if (needConversion.Count > 0)
+            {
+                _recoveryConversionPaths.Clear();
+                foreach (RecoveredRecording recovered in needConversion)
+                    _recoveryConversionPaths.AddRange(recovered.Outcome.WavOutputPaths);
+                _recoveryConversionFormat = needConversion[0].OriginalFormat;
+                _recoveryConversionBitrate = needConversion[0].BitrateKbps;
+                string formatName = _recoveryConversionFormat == RecordingFormat.Mp3 ? "MP3" : "Opus";
+                RecoveryConversionOfferMessage =
+                    $"The repaired recording was saved as WAV. Convert it to {formatName} ({_recoveryConversionBitrate} kbps) now?";
+            }
+
+            RefreshRecordings();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+        {
+            CrashRepairMessage = $"Could not repair the unfinished recording: {ex.Message}";
+        }
+    }
+
+    private void AcceptRecoveryConversion()
+    {
+        if (_recoveryConversionPaths.Count == 0)
+            return;
+        string[] paths = _recoveryConversionPaths.ToArray();
+        RecordingFormat format = _recoveryConversionFormat;
+        int bitrate = _recoveryConversionBitrate;
+        DismissRecoveryConversion();
+        OpenConverterWithFiles(paths);
+        Choice<RecordingFormat>? formatChoice = Converter.TargetFormatChoices.FirstOrDefault(c => c.Value == format);
+        if (formatChoice is not null)
+            Converter.SelectedTargetFormat = formatChoice;
+        Choice<int>? bitrateChoice = Converter.BitrateChoices.FirstOrDefault(c => c.Value == bitrate);
+        if (bitrateChoice is not null)
+            Converter.SelectedBitrate = bitrateChoice;
+    }
+
+    private void DismissRecoveryConversion()
+    {
+        RecoveryConversionOfferMessage = null;
+        _recoveryConversionPaths.Clear();
+    }
+
+    private void DismissCrashRepair()
+    {
+        HasCrashRepairPrompt = false;
+    }
+
     // Output device / echo warning (R22)
 
     public string OutputDeviceLabel
@@ -549,6 +1117,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
                 return;
             RaiseTransportStateChanged();
             RaiseInteractionStateChanged();
+            UpdateTrayIndicator();
         }
     }
 
@@ -719,6 +1288,9 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
+        ShowChangeSaveFolderAction = IsSaveFolderMissing;
+        DetectPendingRecordings();
+        RefreshRecordings();
         if (!IsBackendSupported)
             return;
 
@@ -856,6 +1428,13 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             return false;
         }
 
+        if (IsSaveFolderMissing)
+        {
+            ShowChangeSaveFolderAction = true;
+            message = $"The save folder does not exist: {SaveFolder}. Choose another folder, then press Start again.";
+            return false;
+        }
+
         if (IsMicrophoneMode)
             return true;
 
@@ -937,6 +1516,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         catch (RecordingFolderUnavailableException ex)
         {
             ErrorMessage = ex.Message;
+            ShowChangeSaveFolderAction = true;
         }
         catch (OperationCanceledException)
         {
@@ -1116,6 +1696,11 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         if (State != status.State)
             State = status.State;
         Elapsed = status.Elapsed;
+        if (IsActive && status.State != RecordingState.Paused && (int)status.Elapsed.TotalSeconds != _trayElapsedSeconds)
+        {
+            _trayElapsedSeconds = (int)status.Elapsed.TotalSeconds;
+            UpdateTrayIndicator();
+        }
 
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (TrackStatus track in status.Tracks)
@@ -1152,21 +1737,41 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     {
         if (string.IsNullOrWhiteSpace(message.Text))
             return;
+        string text = message.Text;
+        bool resilience = text.Contains("disk space is low", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("exited", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("device", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("stopped cleanly", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("kept", StringComparison.OrdinalIgnoreCase);
+        if (resilience)
+            ResilienceMessage = text;
         if (message.IsWarning)
         {
-            WarningMessage = message.Text;
-            if (IsSystemAudioMode && message.Text.Contains("No audio has been detected", StringComparison.OrdinalIgnoreCase))
+            WarningMessage = text;
+            if (IsSystemAudioMode && text.Contains("No audio has been detected", StringComparison.OrdinalIgnoreCase))
                 ShowSwitchToMicrophoneOffer = true;
         }
         else
         {
-            NoticeMessage = message.Text;
+            NoticeMessage = text;
         }
     }
 
     private void ApplyCompleted(RecordingResult result)
     {
         _lastResult = result;
+        if (!string.IsNullOrWhiteSpace(result.Message))
+        {
+            string stopMessage = result.Message;
+            if (stopMessage.Contains("exited", StringComparison.OrdinalIgnoreCase)
+                || stopMessage.Contains("device", StringComparison.OrdinalIgnoreCase)
+                || stopMessage.Contains("stopped", StringComparison.OrdinalIgnoreCase)
+                || stopMessage.Contains("disk", StringComparison.OrdinalIgnoreCase)
+                || stopMessage.Contains("kept", StringComparison.OrdinalIgnoreCase))
+            {
+                ResilienceMessage = stopMessage;
+            }
+        }
         if (result.OutputPaths.Count > 0 || result.Succeeded)
         {
             List<string> lines = [];
@@ -1259,8 +1864,97 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         RefreshOutputDeviceCommand.NotifyCanExecuteChanged();
     }
 
+    // Recording indicator outside the window (R12)
+
+    public bool CanHideWindowWhileRecording => _tray is { IsAvailable: true };
+
+    public string? TrayUnavailableMessage
+    {
+        get => _trayUnavailableMessage;
+        private set
+        {
+            if (SetProperty(ref _trayUnavailableMessage, value))
+                OnPropertyChanged(nameof(HasTrayUnavailableMessage));
+        }
+    }
+
+    public bool HasTrayUnavailableMessage => !string.IsNullOrWhiteSpace(_trayUnavailableMessage);
+
+    public void NotifyTrayUnavailable()
+    {
+        TrayUnavailableMessage = "This desktop has no tray area, so the window stays open while recording. Stop the recording to close the app.";
+    }
+
+    public void RaiseShowMainWindow() => ShowMainWindowRequested?.Invoke();
+
+    public async Task RequestQuitAsync()
+    {
+        if (IsActive)
+            await StopAsync();
+        QuitRequested?.Invoke();
+    }
+
+    private void UpdateTrayIndicator()
+    {
+        if (!IsActive)
+        {
+            TrayUnavailableMessage = null;
+            _trayElapsedSeconds = 0;
+            if (_trayShown && _tray is not null)
+            {
+                _tray.Hide();
+                _trayShown = false;
+            }
+            return;
+        }
+
+        if (_tray is null)
+            return;
+
+        string statusText = State switch
+        {
+            RecordingState.Paused => "Paused - System Audio Recording",
+            RecordingState.Converting => "Converting - System Audio Recording",
+            _ => $"Recording {ElapsedText} - System Audio Recording",
+        };
+
+        try
+        {
+            if (!_tray.IsAvailable)
+            {
+                TrayUnavailableMessage = "This desktop has no tray area, so the recording indicator stays in the app window and the window stays open while recording.";
+                return;
+            }
+
+            if (!_trayShown)
+            {
+                _tray.ShowRecording(
+                    statusText,
+                    () => _dispatcher.Post(RaiseShowMainWindow),
+                    () => _dispatcher.Post(() => _ = StopAsync()),
+                    () => _dispatcher.Post(() => _ = RequestQuitAsync()));
+                _trayShown = true;
+            }
+            else
+            {
+                _tray.UpdateRecording(statusText);
+            }
+        }
+        catch (Exception)
+        {
+            _trayShown = false;
+            TrayUnavailableMessage = "The tray indicator could not be shown on this desktop. The recording indicator stays in the app window and the window stays open while recording.";
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
+        if (_trayShown && _tray is not null)
+        {
+            _tray.Hide();
+            _trayShown = false;
+        }
+        await Converter.DisposeAsync();
         if (_ownsEngine)
             await _engine.DisposeAsync();
     }
