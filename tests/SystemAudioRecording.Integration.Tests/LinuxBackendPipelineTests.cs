@@ -124,6 +124,17 @@ public class LinuxBackendPipelineTests
     private static RecordingRequest Request(string folder, params RecordingSourceRequest[] sources) =>
         new(folder, OutputMode.Mixed, RecordingFormat.Wav, AppConstants.DefaultMp3BitrateKbps, AppConstants.DefaultOpusBitrateKbps, sources);
 
+    // A source's startup latency (discovery and the parec process launch) is leading silence on
+    // the track (A1); measure the audio from the first non-silent frame onward.
+    private static float[] AfterLeadingSilence(float[] stereo)
+    {
+        int frames = stereo.Length / 2;
+        int start = 0;
+        while (start < frames && Math.Abs(stereo[start * 2]) <= 0.01f && Math.Abs(stereo[start * 2 + 1]) <= 0.01f)
+            start++;
+        return start == 0 ? stereo : stereo.AsSpan(start * 2).ToArray();
+    }
+
     private static double AmplitudeAt(float[] stereo, double frequency)
     {
         int frames = stereo.Length / 2;
@@ -161,7 +172,10 @@ public class LinuxBackendPipelineTests
             var samples = new float[reader.FrameCount * 2];
             int read = reader.ReadFrames(samples, (int)reader.FrameCount);
             Assert.Equal(reader.FrameCount, read);
-            return (result, samples);
+            float[] audio = AfterLeadingSilence(samples);
+            Assert.True(audio.Length / 2 >= 24_000,
+                $"Too little audio after the source's leading silence: {audio.Length / 2 / 48_000.0:F2} s.");
+            return (result, audio);
         }
         finally
         {
@@ -202,7 +216,10 @@ public class LinuxBackendPipelineTests
             Assert.InRange(reader.Duration.TotalSeconds, 0.8, 2.5);
             var samples = new float[reader.FrameCount * 2];
             reader.ReadFrames(samples, (int)reader.FrameCount);
-            Assert.InRange(AmplitudeAt(samples, 440), 0.25, 0.55);
+            float[] audio = AfterLeadingSilence(samples);
+            Assert.True(audio.Length / 2 >= 24_000,
+                $"Too little audio after the source's leading silence: {audio.Length / 2 / 48_000.0:F2} s.");
+            Assert.InRange(AmplitudeAt(audio, 440), 0.25, 0.55);
 
             string calls = File.ReadAllText(tools.LogPath);
             Assert.Contains("load-module module-null-sink", calls);

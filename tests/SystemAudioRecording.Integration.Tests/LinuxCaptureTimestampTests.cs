@@ -139,15 +139,18 @@ public class LinuxCaptureTimestampTests
             double wall = (wallEnd - wallStart) / (double)Stopwatch.Frequency;
             Assert.True(wall > 2.8, $"Wall clock too short: {wall:F2} s");
 
+            // Measure the wall span between the first and the last delivered block, so the fake
+            // parec's process startup and the Stop teardown (leading silence) are not counted.
+            double deliveryWall = (sink.Writes[^1].ArrivalTicks - sink.Writes[0].ArrivalTicks) / (double)Stopwatch.Frequency;
             long deliveredFrames = sink.Writes.Sum(w => (long)w.Frames);
             double deliveredSeconds = deliveredFrames / 48_000.0;
-            Assert.True(deliveredSeconds < wall - 0.5, $"Stall should leave a frame deficit; delivered {deliveredSeconds:F2} s of {wall:F2} s.");
+            Assert.True(deliveredSeconds < deliveryWall - 0.5, $"Stall should leave a frame deficit; delivered {deliveredSeconds:F2} s of {deliveryWall:F2} s.");
 
             long firstTimestamp = sink.Writes[0].TimestampTicks;
             long lastTimestamp = sink.Writes[^1].TimestampTicks;
             double timestampClockSeconds = (lastTimestamp - firstTimestamp) / (double)Stopwatch.Frequency;
-            Assert.True(Math.Abs(timestampClockSeconds - wall) < 0.15,
-                $"Timestamps must span the stall within 150 ms; got {timestampClockSeconds:F3} s vs {wall:F3} s wall.");
+            Assert.True(Math.Abs(timestampClockSeconds - deliveryWall) < 0.15,
+                $"Timestamps must span the stall within 150 ms; got {timestampClockSeconds:F3} s vs {deliveryWall:F3} s wall.");
         }
         finally
         {
@@ -201,13 +204,16 @@ public class LinuxCaptureTimestampTests
             await Task.Delay(2_500, TestContext.Current.CancellationToken);
             source.Stop();
             long wallEnd = Stopwatch.GetTimestamp();
-            double wall = (wallEnd - wallStart) / (double)Stopwatch.Frequency;
+            double totalWall = (wallEnd - wallStart) / (double)Stopwatch.Frequency;
 
+            // Measure between the first and the last delivered block so the fake parec's process
+            // startup and the Stop teardown (leading silence) are not counted.
+            double wall = (sink.Writes[^1].ArrivalTicks - sink.Writes[0].ArrivalTicks) / (double)Stopwatch.Frequency;
             long firstTimestamp = sink.Writes[0].TimestampTicks;
             long lastTimestamp = sink.Writes[^1].TimestampTicks;
             double timestampClockSeconds = (lastTimestamp - firstTimestamp) / (double)Stopwatch.Frequency;
             Assert.True(Math.Abs(timestampClockSeconds - wall) < 0.1,
-                $"Timestamps must track the wall clock within 100 ms at 0.1% clock error; got {timestampClockSeconds:F3} s vs {wall:F3} s wall.");
+                $"Timestamps must track the wall clock within 100 ms at 0.1% clock error; got {timestampClockSeconds:F3} s vs {wall:F3} s delivery wall ({totalWall:F3} s total).");
         }
         finally
         {

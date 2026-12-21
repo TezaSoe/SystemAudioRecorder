@@ -108,15 +108,24 @@ public static class ChannelConverter
 /// <summary>Estimates clock drift between a capture stream and the monotonic recording clock.</summary>
 public sealed class DriftCorrector
 {
+    // A chunk drop, burst or timestamp slip makes one interval's frame/time ratio jump far away
+    // from real time; real clock drift is a fraction of a percent and shows up in every interval.
+    private const double MaxIntervalDeviation = 0.05;
+    private const double MaxWindowDeviation = 0.02;
+    private const double MaxSkew = 0.005;
+    private const double DefaultMinimumSeconds = 5.0;
+
     private readonly double _nominalSampleRate;
     private readonly double _minimumSeconds;
     private readonly double _alpha;
-    private long _firstFrame;
-    private long _firstTimestampTicks;
+    private long _lastFrame;
+    private long _lastTimestampTicks;
+    private long _windowFirstFrame;
+    private long _windowFirstTimestampTicks;
     private bool _hasBaseline;
     private double _smoothedSkew = 1.0;
 
-    public DriftCorrector(double nominalSampleRate, double minimumSeconds = 1.0, double alpha = 0.1)
+    public DriftCorrector(double nominalSampleRate, double minimumSeconds = DefaultMinimumSeconds, double alpha = 0.1)
     {
         _nominalSampleRate = nominalSampleRate;
         _minimumSeconds = minimumSeconds;
@@ -138,38 +147,53 @@ public sealed class DriftCorrector
     {
         if (!_hasBaseline)
         {
-            _firstFrame = framePosition;
-            _firstTimestampTicks = timestampTicks;
             _hasBaseline = true;
+            Anchor(framePosition, timestampTicks);
             return 1.0;
         }
 
-        double seconds = (timestampTicks - _firstTimestampTicks) / (double)stopwatchFrequency;
+        long deltaFrames = framePosition - _lastFrame;
+        long deltaTicks = timestampTicks - _lastTimestampTicks;
+        double intervalFrames = deltaTicks / (double)stopwatchFrequency * _nominalSampleRate;
+        _lastFrame = framePosition;
+        _lastTimestampTicks = timestampTicks;
+
+        // A gap, overlap, burst or timestamp slip is a discontinuity, not clock drift: restart the
+        // measurement window at this block so the jump never accumulates into a skew estimate.
+        if (deltaTicks <= 0 || deltaFrames < 0 || intervalFrames <= 0 ||
+            Math.Abs(deltaFrames - intervalFrames) > intervalFrames * MaxIntervalDeviation + 1)
+        {
+            Anchor(framePosition, timestampTicks);
+            return 1.0 / _smoothedSkew;
+        }
+
+        double seconds = (timestampTicks - _windowFirstTimestampTicks) / (double)stopwatchFrequency;
         if (seconds < _minimumSeconds)
             return 1.0 / _smoothedSkew;
 
-        double actualFrames = framePosition - _firstFrame;
+        double actualFrames = framePosition - _windowFirstFrame;
         double expectedFrames = seconds * _nominalSampleRate;
-        if (expectedFrames <= 0 || actualFrames < 0)
+        double rawSkew = expectedFrames > 0 && actualFrames >= 0 ? actualFrames / expectedFrames : double.NaN;
+        if (double.IsNaN(rawSkew) || Math.Abs(rawSkew - 1.0) > MaxWindowDeviation)
+        {
+            Anchor(framePosition, timestampTicks);
             return 1.0 / _smoothedSkew;
-
-        double rawSkew = actualFrames / expectedFrames;
-        if (double.IsNaN(rawSkew) || Math.Abs(rawSkew - 1.0) > 0.02)
-            return 1.0 / _smoothedSkew; // discontinuity, not clock drift
-
-        rawSkew = Math.Clamp(rawSkew, 0.995, 1.005);
-        if (!HasEstimate)
-        {
-            _smoothedSkew = rawSkew;
-            HasEstimate = true;
         }
-        else
-        {
-            _smoothedSkew += (rawSkew - _smoothedSkew) * _alpha;
-        }
+
+        rawSkew = Math.Clamp(rawSkew, 1.0 - MaxSkew, 1.0 + MaxSkew);
+        _smoothedSkew += (rawSkew - _smoothedSkew) * _alpha;
+        HasEstimate = true;
 
         // A slow source clock produces too few frames; stretch them to stay on the recording clock.
         return 1.0 / _smoothedSkew;
+    }
+
+    private void Anchor(long framePosition, long timestampTicks)
+    {
+        _lastFrame = framePosition;
+        _lastTimestampTicks = timestampTicks;
+        _windowFirstFrame = framePosition;
+        _windowFirstTimestampTicks = timestampTicks;
     }
 }
 
@@ -255,6 +279,13 @@ public sealed class TimelineAligner
     public void Commit(int frames)
     {
         _writtenFrames += frames;
+    }
+
+    /// <summary>Moves the written position forward after silence was written directly to the writer.</summary>
+    public void AdvanceTo(long writtenFrames)
+    {
+        if (writtenFrames > _writtenFrames)
+            _writtenFrames = writtenFrames;
     }
 
     /// <summary>Frame-position helper retained for backends whose timestamps are synthesized from frames.</summary>
