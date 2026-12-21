@@ -542,9 +542,11 @@ public class RecordingEngineTests
         engine.StatusUpdated += s => latest = s;
         try
         {
+            long testStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
                 new RecordingSourceRequest(RecordingSourceKind.System),
                 new RecordingSourceRequest(RecordingSourceKind.Microphone)));
+            FakeAudioSource systemSource = Assert.Single(backend.CreatedSources, s => s.Kind == RecordingSourceKind.System);
 
             // The system source has produced nothing yet, but the clock must already run from Start.
             await Task.Delay(1500);
@@ -553,6 +555,9 @@ public class RecordingEngineTests
             Assert.True(latest!.Elapsed.TotalSeconds >= 1.2, $"Elapsed was only {latest.Elapsed.TotalSeconds:0.00} s while the system source was silent.");
 
             await WaitUntilAsync(() => latest?.Elapsed.TotalSeconds >= silentSeconds + 10, timeoutMilliseconds: 20_000);
+            Assert.True(systemSource.DeliveryStartedTicks > 0, "The system source never started delivering audio.");
+            double systemDeliveryDelayMs = systemSource.DeliveryDelayMilliseconds;
+            double expectedSystemPulseMs = silentSeconds * 1000.0 + systemDeliveryDelayMs + 500.0;
             RecordingResult result = await engine.StopAsync();
 
             Assert.True(result.Succeeded, result.Message);
@@ -586,12 +591,15 @@ public class RecordingEngineTests
             // The system track is silence for the first ten seconds, then carries its pulses from 10.5 s on.
             long systemLeadingOnset = FirstOnsetInFrameRange(system, 0, silentSeconds * 48_000 - 1_000);
             Assert.Equal(-1, systemLeadingOnset);
-            long systemOnsetAtTen = FirstOnsetInFrameRange(system, (int)(10.4 * 48_000), (int)(10.6 * 48_000));
-            long micOnsetAtTen = FirstOnsetInFrameRange(mic, (int)(10.4 * 48_000), (int)(10.6 * 48_000));
-            Assert.True(systemOnsetAtTen >= 0, $"System track had no pulse near 10.5 s (expected at {10500} ms).");
-            Assert.True(micOnsetAtTen >= 0, "Microphone track had no pulse near 10.5 s.");
+            int windowStart = (int)Math.Max(0, (expectedSystemPulseMs - 150) * 48);
+            int windowEnd = (int)Math.Min(Math.Min(system.Length, mic.Length) / 2, (expectedSystemPulseMs + 150) * 48);
+            long systemOnsetAtTen = FirstOnsetInFrameRange(system, windowStart, windowEnd);
+            long micOnsetAtTen = FirstOnsetInFrameRange(mic, windowStart, windowEnd);
+            long diagnosticOnset = FirstOnsetInFrameRange(system, 8 * 48_000, 15 * 48_000);
+            Assert.True(systemOnsetAtTen >= 0, $"System track had no pulse near {expectedSystemPulseMs:0} ms (delivery delay {systemDeliveryDelayMs:0} ms, first onset after 8 s at {diagnosticOnset / 48.0:0} ms).");
+            Assert.True(micOnsetAtTen >= 0, "Microphone track had no pulse near the system pulse.");
             double offsetMs = (micOnsetAtTen - systemOnsetAtTen) / 48.0;
-            Assert.True(Math.Abs(offsetMs) < 50, $"System and microphone pulses at 10.5 s are {offsetMs:0.0} ms apart (system {systemOnsetAtTen / 48.0:0} ms, mic {micOnsetAtTen / 48.0:0} ms).");
+            Assert.True(Math.Abs(offsetMs) < 50, $"System and microphone pulses near {expectedSystemPulseMs:0} ms are {offsetMs:0.0} ms apart (system {systemOnsetAtTen / 48.0:0} ms, mic {micOnsetAtTen / 48.0:0} ms).");
         }
         finally
         {
@@ -671,5 +679,90 @@ public class RecordingEngineTests
             .RecoverPendingAsync(folder.Path, new AudioConversionService());
         Assert.Empty(recovery.Errors);
         Assert.Single(recovery.Recovered);
+    }
+
+    [Fact]
+    public async Task PulsedAudio_KeepsSystemMeterVisibleBetweenPulses()
+    {
+        using var folder = new TempFolder();
+        var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(
+            Amplitude: 0.5,
+            PulseIntervalMilliseconds: 500,
+            PulseMilliseconds: 5));
+        var engine = new RecordingEngine(backend, new AudioConversionService());
+        var statuses = new List<RecordingStatus>();
+        engine.StatusUpdated += status => { lock (statuses) statuses.Add(status); };
+        try
+        {
+            await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
+                new RecordingSourceRequest(RecordingSourceKind.System)));
+            await WaitUntilAsync(() =>
+            {
+                lock (statuses)
+                {
+                    RecordingStatus? last = statuses.LastOrDefault();
+                    return last is not null && last.Tracks.Any(t => !t.IsSilent);
+                }
+            }, 3_000);
+            await Task.Delay(1_200);
+            await engine.StopAsync();
+
+            List<TrackStatus> samples;
+            lock (statuses)
+                samples = statuses.Where(s => s.State == RecordingState.Recording).Select(s => s.Tracks.Single()).ToList();
+            int firstActive = samples.FindIndex(t => !t.IsSilent);
+            Assert.True(firstActive >= 0, "No active status was published for the pulsed source.");
+            List<TrackStatus> afterActive = samples.Skip(firstActive).ToList();
+            Assert.True(afterActive.Count >= 5, $"Only {afterActive.Count} statuses after activation.");
+            Assert.All(afterActive, t => Assert.False(t.IsSilent, $"Meter reported Silent at level {t.Level.Peak:0.0000}."));
+            Assert.All(afterActive, t => Assert.True(t.Level.Peak > 0.001f, $"Peak {t.Level.Peak:0.0000} fell to zero between pulses."));
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task MicrophoneStartsBeforeSystemTapStart()
+    {
+        using var folder = new TempFolder();
+        var order = new System.Collections.Concurrent.ConcurrentQueue<RecordingSourceKind>();
+        bool microphoneStartFinished = false;
+        bool systemEnteredAfterMicrophone = false;
+        var options = new FakeBackendOptions(
+            SystemStartBlocksMilliseconds: 100,
+            OnStartEntered: kind =>
+            {
+                if (kind == RecordingSourceKind.Microphone)
+                {
+                    Thread.Sleep(100);
+                    microphoneStartFinished = true;
+                }
+                else if (kind == RecordingSourceKind.System)
+                {
+                    systemEnteredAfterMicrophone = microphoneStartFinished;
+                }
+            },
+            StartOrder: order);
+        var backend = new FakeAudioCaptureBackend(options);
+        var engine = new RecordingEngine(backend, new AudioConversionService());
+        try
+        {
+            await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
+                new RecordingSourceRequest(RecordingSourceKind.System),
+                new RecordingSourceRequest(RecordingSourceKind.Microphone)));
+            await WaitUntilAsync(() => order.Count >= 2);
+            await engine.StopAsync();
+
+            Assert.Equal(2, order.Count);
+            Assert.Equal(RecordingSourceKind.Microphone, order.First());
+            Assert.True(systemEnteredAfterMicrophone,
+                "The system tap start was entered before the microphone start returned.");
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
     }
 }

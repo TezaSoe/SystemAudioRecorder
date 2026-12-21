@@ -565,15 +565,24 @@ public sealed class RecordingEngine : IAsyncDisposable
             track.LastArrivalLagFrames = -1;
             track.HasReceivedBlock = false;
             track.IdlePaddedFrames = 0;
+            track.MeterPeak = 0;
+            track.MeterPeakTicks = 0;
             track.Resampler.Reset();
             track.Drift.Reset();
             track.Aligner.Rebase(track.Writer.FrameCount, anchorTicks);
         }
 
-        // Every source starts on its own thread so a slow or blocking Start delays only that source.
-        // Its blocks are placed by their own capture timestamps relative to the anchor above, so the
-        // time its Start took becomes leading silence on that track alone.
-        foreach (TrackSession track in session.Tracks)
+        // Start the microphone first and let its Start return before launching loopback sources. On
+        // Intel Macs the system tap's AudioDeviceStart reconfigures Core Audio's aggregate device and,
+        // when raced concurrently, delays the microphone's unit start by about a second, losing the
+        // first second of the meeting (the microphone's Start itself returns quickly).
+        foreach (TrackSession track in session.Tracks.Where(t => t.Kind == RecordingSourceKind.Microphone))
+            StartSource(session, track);
+
+        // Every remaining source starts on its own thread so a slow or blocking Start delays only that
+        // source. Its blocks are placed by their own capture timestamps relative to the anchor above,
+        // so the time its Start took becomes leading silence on that track alone.
+        foreach (TrackSession track in session.Tracks.Where(t => t.Kind != RecordingSourceKind.Microphone))
         {
             track.StartTask = Task.Factory.StartNew(
                 () => StartSource(session, track),
@@ -830,6 +839,9 @@ public sealed class RecordingEngine : IAsyncDisposable
 
             LevelReading level = LevelMeter.Measure(track.ResampleScratch.AsSpan(trimFrames * 2, Math.Max(0, resampledFrames - trimFrames) * 2));
             track.LastLevel = level;
+            long meterNow = Stopwatch.GetTimestamp();
+            track.MeterPeak = Math.Max(DecayPeak(track.MeterPeak, track.MeterPeakTicks, meterNow), level.Peak);
+            track.MeterPeakTicks = meterNow;
             if (level.Rms > 0.0005f)
                 track.SilenceWarningIssued = false;
             if (!track.SilenceWarningIssued && track.Silence.Update(level, Stopwatch.GetTimestamp()))
@@ -903,10 +915,22 @@ public sealed class RecordingEngine : IAsyncDisposable
             long dropped = track.Ring.DroppedFrames;
             if (track.Source is IDroppedFrameSource sourceDrops)
                 dropped += sourceDrops.DroppedFrames;
-            tracks.Add(new TrackStatus(track.Key, track.DisplayName, track.LastLevel, track.LastLevel.Rms <= 0.0005f, dropped, ZeroSignal: track.IsZeroSignal));
+            float peak = DecayPeak(track.MeterPeak, track.MeterPeakTicks, now);
+            tracks.Add(new TrackStatus(track.Key, track.DisplayName, new LevelReading(peak, Math.Max(track.LastLevel.Rms, peak)), peak <= 0.0005f, dropped, ZeroSignal: track.IsZeroSignal));
         }
 
         StatusUpdated?.Invoke(new RecordingStatus(session.Clock.Elapsed, tracks, tracks.Sum(t => t.DroppedFrames), State));
+    }
+
+    private const double MeterPeakDecayDbPerSecond = 24;
+
+    private static float DecayPeak(float peak, long peakTicks, long nowTicks)
+    {
+        if (peak <= 0f || peakTicks <= 0)
+            return 0f;
+        double seconds = Math.Max(0, (nowTicks - peakTicks) / (double)Stopwatch.Frequency);
+        float decayed = (float)(peak * Math.Pow(10, -MeterPeakDecayDbPerSecond * seconds / 20));
+        return decayed <= 0.0005f ? 0f : decayed;
     }
 
     private static void ValidateRequest(RecordingRequest request)
@@ -1016,8 +1040,18 @@ public sealed class RecordingEngine : IAsyncDisposable
         return result;
     }
 
-    private static string CombineMessages(string first, string? second) =>
-        string.IsNullOrWhiteSpace(second) ? first.TrimEnd('.') + "." : first.TrimEnd('.') + ". " + second;
+    private static string CombineMessages(string first, string? second)
+    {
+        string head = first.Trim().TrimEnd('.') + ".";
+        if (string.IsNullOrWhiteSpace(second))
+            return head;
+        string tail = second.Trim();
+        if (string.IsNullOrWhiteSpace(tail.TrimEnd('.'))
+            || head.Contains(tail.TrimEnd('.'), StringComparison.OrdinalIgnoreCase)
+            || tail.Contains(head.TrimEnd('.'), StringComparison.OrdinalIgnoreCase))
+            return head;
+        return head + " " + tail;
+    }
 
     private static void TryDelete(string? path)
     {
@@ -1145,6 +1179,8 @@ public sealed class RecordingEngine : IAsyncDisposable
         public bool HasReceivedBlock { get; set; }
         public long IdlePaddedFrames { get; set; }
         public LevelReading LastLevel { get; set; }
+        public float MeterPeak { get; set; }
+        public long MeterPeakTicks { get; set; }
         public object StartGate { get; } = new();
         public Task? StartTask { get; set; }
         public bool StopRequestedWhileStarting { get; set; }

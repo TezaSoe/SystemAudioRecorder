@@ -13,11 +13,83 @@ namespace SystemAudioRecording.Audio.Linux;
 /// null sink with a loopback to the original output and recording that sink's monitor; those modules are
 /// recorded in a state file and cleaned up at the next launch if the app crashed before removing them.
 /// </summary>
-public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend
+public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend, IAppChangeNotifier
 {
     private readonly PulseClient _pulse;
     private readonly string _parecPath;
     private readonly CaptureModuleState _moduleState;
+    private readonly object _subscribeGate = new();
+    private readonly string _pactlPath;
+    private System.Diagnostics.Process? _subscriber;
+    private Action? _appsChanged;
+    private int _pending;
+
+    public event Action? AppsChanged
+    {
+        add
+        {
+            lock (_subscribeGate)
+            {
+                _appsChanged += value;
+                if (_subscriber is null && IsSupported)
+                    StartPactlSubscriber();
+            }
+        }
+        remove
+        {
+            lock (_subscribeGate)
+            {
+                _appsChanged -= value;
+                if (_appsChanged is null)
+                {
+                    _subscriber?.Kill();
+                    _subscriber?.Dispose();
+                    _subscriber = null;
+                }
+            }
+        }
+    }
+
+    private void StartPactlSubscriber()
+    {
+        try
+        {
+            var info = new System.Diagnostics.ProcessStartInfo(_pactlPath, "subscribe")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            var process = System.Diagnostics.Process.Start(info);
+            if (process is null)
+                return;
+            _subscriber = process;
+            process.ErrorDataReceived += (_, _) => { };
+            process.BeginErrorReadLine();
+            process.OutputDataReceived += (_, e) =>
+            {
+                string? line = e.Data;
+                if (line is null || !(line.Contains("sink-input", StringComparison.Ordinal) || line.Contains("'change' on client", StringComparison.Ordinal)))
+                    return;
+                if (Interlocked.Exchange(ref _pending, 1) == 1)
+                    return;
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(250).ConfigureAwait(false);
+                    Interlocked.Exchange(ref _pending, 0);
+                    Action? handlers;
+                    lock (_subscribeGate)
+                        handlers = _appsChanged;
+                    handlers?.Invoke();
+                });
+            };
+            process.BeginOutputReadLine();
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+        {
+        }
+    }
 
     public LinuxAudioCaptureBackend(string? pactlPath = null, string? parecPath = null, string? captureStatePath = null)
     {
@@ -25,6 +97,7 @@ public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend
         parecPath ??= Environment.GetEnvironmentVariable("SAR_PAREC_PATH");
         pactlPath = string.IsNullOrWhiteSpace(pactlPath) ? "pactl" : pactlPath;
         _parecPath = string.IsNullOrWhiteSpace(parecPath) ? "parec" : parecPath;
+        _pactlPath = pactlPath;
         _pulse = new PulseClient(pactlPath);
         _moduleState = new CaptureModuleState(captureStatePath);
         var probe = _pulse.RunPactlAsync(["info"], 4_000).GetAwaiter().GetResult();
@@ -234,6 +307,17 @@ public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend
     {
         const string prefix = "pulse:";
         return appId.StartsWith(prefix, StringComparison.Ordinal) ? Uri.UnescapeDataString(appId[prefix.Length..]) : appId;
+    }
+
+    public void Dispose()
+    {
+        lock (_subscribeGate)
+        {
+            _appsChanged = null;
+            _subscriber?.Kill();
+            _subscriber?.Dispose();
+            _subscriber = null;
+        }
     }
 }
 

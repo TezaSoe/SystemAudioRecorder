@@ -53,6 +53,10 @@ public sealed class ConverterViewModel : ObservableObject
         UpdateBitrateChoices();
     }
 
+    public event Action<string>? OutputCreated;
+
+    public event Action<string>? SourceDeleted;
+
     public ObservableCollection<ConversionItemViewModel> Items { get; } = [];
 
     public IReadOnlyList<Choice<RecordingFormat>> TargetFormatChoices { get; }
@@ -264,7 +268,13 @@ public sealed class ConverterViewModel : ObservableObject
 
                 _dispatcher.Post(() => item.Complete(result));
                 if (result.Succeeded)
+                {
                     succeeded++;
+                    if (!string.IsNullOrEmpty(result.OutputPath))
+                        OutputCreated?.Invoke(result.OutputPath);
+                    if (DeleteOriginalAfterSuccess && !File.Exists(item.SourcePath))
+                        SourceDeleted?.Invoke(item.SourcePath);
+                }
                 else if (result.Cancelled)
                     cancelled++;
                 else

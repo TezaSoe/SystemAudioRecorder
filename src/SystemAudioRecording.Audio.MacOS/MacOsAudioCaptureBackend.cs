@@ -8,8 +8,71 @@ namespace SystemAudioRecording.Audio.MacOS;
 /// (macOS 14.2+), and a HAL input AudioUnit for microphones. On older macOS versions the backend
 /// reports itself unsupported with a clear reason instead of crashing.
 /// </summary>
-public sealed class MacOsAudioCaptureBackend : IAudioCaptureBackend
+public sealed class MacOsAudioCaptureBackend : IAudioCaptureBackend, IAppChangeNotifier
 {
+    private readonly object _watchGate = new();
+    private Timer? _processWatcher;
+    private string? _lastSignature;
+
+    public event Action? AppsChanged
+    {
+        add
+        {
+            lock (_watchGate)
+            {
+                _handlers += value;
+                StartWatcherIfNeeded();
+            }
+        }
+        remove
+        {
+            lock (_watchGate)
+            {
+                _handlers -= value;
+                if (_handlers is null)
+                {
+                    _processWatcher?.Dispose();
+                    _processWatcher = null;
+                }
+            }
+        }
+    }
+
+    private Action? _handlers;
+
+    private void StartWatcherIfNeeded()
+    {
+        if (_processWatcher is not null || !CheckAvailability().IsSupported)
+            return;
+        _lastSignature = ReadProcessSignature();
+        _processWatcher = new Timer(_ =>
+        {
+            string signature = ReadProcessSignature();
+            Action? handlers;
+            lock (_watchGate)
+            {
+                if (signature == _lastSignature)
+                    return;
+                _lastSignature = signature;
+                handlers = _handlers;
+            }
+            handlers?.Invoke();
+        }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
+    }
+
+    private static string ReadProcessSignature()
+    {
+        try
+        {
+            var groups = AudioProcessGrouper.Group(MacAudioNative.ListAudioProcesses(), MacAudioNative.ListRunningApps());
+            return string.Join("|", groups.Where(g => g.IsPlaying).Select(g => $"{g.Id}:{g.Name}:{g.IsPlaying}").OrderBy(s => s, StringComparer.Ordinal));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or InvalidOperationException)
+        {
+            return string.Empty;
+        }
+    }
+
     public const string BackendName = "Core Audio";
     public const string SystemSourceId = "macos-system-audio";
 
