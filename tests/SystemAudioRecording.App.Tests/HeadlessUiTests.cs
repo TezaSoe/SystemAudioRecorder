@@ -26,10 +26,10 @@ public static class HeadlessTestAppBuilder
 
 public class HeadlessUiTests
 {
-    private static (MainWindow Window, MainWindowViewModel ViewModel, VmHarness Harness) ShowWindow(AppSettings? settings = null)
+    private static (MainWindow Window, MainWindowViewModel ViewModel, VmHarness Harness) ShowWindow(AppSettings? settings = null, ITrayIndicator? withTray = null)
     {
-        var harness = new VmHarness(settings: new InMemorySettingsService(settings ?? new AppSettings { ConsentAcknowledged = true }));
-        var vm = new MainWindowViewModel(harness.Backend, harness.Settings, harness.Shell, harness.Probe, new AvaloniaUiDispatcher());
+        var harness = new VmHarness(settings: new InMemorySettingsService(settings ?? new AppSettings { ConsentAcknowledged = true }), tray: withTray);
+        var vm = new MainWindowViewModel(harness.Backend, harness.Settings, harness.Shell, harness.Probe, new AvaloniaUiDispatcher(), tray: withTray);
         var window = new MainWindow(vm);
         window.Show();
         Dispatcher.UIThread.RunJobs();

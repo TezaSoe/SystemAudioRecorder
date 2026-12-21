@@ -46,10 +46,20 @@ internal sealed class RecordingShell : IAppShell
     public bool SupportsSystemSettings { get; set; } = true;
     public List<string> OpenedFolders { get; } = [];
     public List<bool> OpenedSettings { get; } = [];
+    public List<string> OpenedFiles { get; } = [];
+    public string? FolderToPick { get; set; }
+    public List<string> FilesToPick { get; } = [];
 
     public void OpenFolder(string path) => OpenedFolders.Add(path);
 
     public void OpenSystemSettings(bool microphone) => OpenedSettings.Add(microphone);
+
+    public void OpenFile(string path) => OpenedFiles.Add(path);
+
+    public Task<string?> PickFolderAsync(string? startFolder) => Task.FromResult(FolderToPick);
+
+    public Task<IReadOnlyList<string>> PickFilesAsync(string? startFolder) =>
+        Task.FromResult<IReadOnlyList<string>>(FilesToPick.ToArray());
 }
 
 internal sealed class FakeOutputDeviceProbe : IOutputDeviceProbe
@@ -77,6 +87,75 @@ internal sealed class TestFolder : IDisposable
     }
 }
 
+internal sealed class FakeTrayIndicator : ITrayIndicator
+{
+    public bool IsAvailable { get; set; } = true;
+    public bool IsVisible { get; private set; }
+    public int ShowCount { get; private set; }
+    public int HideCount { get; private set; }
+    public string? LastStatusText { get; private set; }
+    public Action? OnShowWindow { get; private set; }
+    public Action? OnStopRecording { get; private set; }
+    public Action? OnQuit { get; private set; }
+
+    public void ShowRecording(string statusText, Action onShowWindow, Action onStopRecording, Action onQuit)
+    {
+        if (!IsAvailable)
+            throw new InvalidOperationException("Tray is not available.");
+        ShowCount++;
+        LastStatusText = statusText;
+        OnShowWindow = onShowWindow;
+        OnStopRecording = onStopRecording;
+        OnQuit = onQuit;
+        IsVisible = true;
+    }
+
+    public void UpdateRecording(string statusText)
+    {
+        LastStatusText = statusText;
+        IsVisible = true;
+    }
+
+    public void Hide()
+    {
+        HideCount++;
+        IsVisible = false;
+    }
+}
+
+internal sealed class FakeConversionService : IAudioConversionService
+{
+    public List<ConversionRequest> Requests { get; } = [];
+
+    public Func<ConversionRequest, IProgress<double>?, CancellationToken, Task<ConversionResult>>? Handler { get; set; }
+
+    public async Task<ConversionResult> ConvertAsync(ConversionRequest request, IProgress<double>? progress = null, CancellationToken cancellationToken = default)
+    {
+        Requests.Add(request);
+        if (Handler is not null)
+            return await Handler(request, progress, cancellationToken);
+        progress?.Report(0.5);
+        string extension = request.TargetFormat.ToString().ToLowerInvariant();
+        string output = System.IO.Path.Combine(request.OutputDirectory, System.IO.Path.GetFileNameWithoutExtension(request.SourcePath) + "." + extension);
+        await System.IO.File.WriteAllTextAsync(output, "converted", cancellationToken);
+        bool originalDeleted = false;
+        if (request.DeleteOriginalAfterSuccess && System.IO.File.Exists(request.SourcePath))
+        {
+            System.IO.File.Delete(request.SourcePath);
+            originalDeleted = true;
+        }
+        progress?.Report(1);
+        return new ConversionResult(request.SourcePath, output, true, false, null, originalDeleted);
+    }
+}
+
+internal sealed class FakeDiskSpaceProvider : IDiskSpaceProvider
+{
+    public long AvailableBytes { get; set; } = 50L * 1024 * 1024 * 1024;
+
+    public long GetAvailableBytes(string folder) => AvailableBytes;
+}
+
 internal static class Wait
 {
     public static async Task UntilAsync(Func<bool> condition, int timeoutMilliseconds = 8_000, string? what = null)
@@ -100,13 +179,21 @@ internal sealed class VmHarness : IAsyncDisposable
         FakeOutputDeviceProbe? probe = null,
         TestFolder? folder = null,
         double silenceSeconds = 10,
-        double zeroSignalSeconds = 2)
+        double zeroSignalSeconds = 2,
+        ITrayIndicator? tray = null,
+        IAudioConversionService? conversionService = null,
+        IDiskSpaceProvider? diskSpace = null,
+        long lowDiskWarnBytes = RecordingEngine.DefaultLowDiskWarnBytes,
+        long lowDiskStopBytes = RecordingEngine.DefaultLowDiskStopBytes,
+        TimeSpan? diskCheckInterval = null)
     {
         Backend = backend ?? new FakeAudioCaptureBackend();
         Settings = settings ?? new InMemorySettingsService();
         Shell = shell ?? new RecordingShell();
         Probe = probe ?? new FakeOutputDeviceProbe();
         Folder = folder ?? new TestFolder();
+        Tray = tray;
+        ConversionService = conversionService;
         AppSettings loaded = Settings.Load();
         if (string.IsNullOrWhiteSpace(loaded.SaveFolder))
         {
@@ -114,9 +201,17 @@ internal sealed class VmHarness : IAsyncDisposable
             Settings.Save(loaded);
         }
 
-        Engine = new RecordingEngine(Backend, new AudioConversionService(), silenceSeconds: silenceSeconds, zeroSignalSeconds: zeroSignalSeconds);
+        Engine = new RecordingEngine(
+            Backend,
+            new AudioConversionService(),
+            silenceSeconds: silenceSeconds,
+            zeroSignalSeconds: zeroSignalSeconds,
+            diskSpace: diskSpace,
+            lowDiskWarnBytes: lowDiskWarnBytes,
+            lowDiskStopBytes: lowDiskStopBytes,
+            diskCheckInterval: diskCheckInterval);
         ViewModel = new SystemAudioRecording.App.ViewModels.MainWindowViewModel(
-            Backend, Settings, Shell, Probe, new InlineDispatcher(), Engine);
+            Backend, Settings, Shell, Probe, new InlineDispatcher(), Engine, tray, conversionService);
     }
 
     public FakeAudioCaptureBackend Backend { get; }
@@ -125,6 +220,8 @@ internal sealed class VmHarness : IAsyncDisposable
     public FakeOutputDeviceProbe Probe { get; }
     public TestFolder Folder { get; }
     public RecordingEngine Engine { get; }
+    public ITrayIndicator? Tray { get; }
+    public IAudioConversionService? ConversionService { get; }
     public SystemAudioRecording.App.ViewModels.MainWindowViewModel ViewModel { get; }
 
     public async ValueTask DisposeAsync()

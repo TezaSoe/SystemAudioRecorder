@@ -63,6 +63,8 @@ Expected: no crash when the permission is denied or not yet granted. If the perm
 
 ## 5. Main app: microphone
 
+Note: on a MacBook used with an external display and the lid closed (clamshell mode), the built-in microphone is turned off and records only digital silence. Open the lid or choose another microphone for microphone tests.
+
 1. Choose the microphone source (optionally pick an input device), start recording, speak, stop.
 2. Expected: level meter moves with your voice; saved file contains your voice.
 
@@ -97,6 +99,16 @@ Expected: no crash when the permission is denied or not yet granted. If the perm
 9. On a MacBook with the lid closed (built-in microphone disabled), record in **Microphone (acoustic)** mode with only the built-in microphone selected. Expected: after about 2 seconds a warning says the microphone is sending only zeros and explains the clamshell cause; open the lid or pick an external microphone and the warning clears while recording continues.
 10. Record to MP3 and Opus. Expected: on Stop the app shows "Converting…" briefly, then the result lists the converted file(s); the WAV is removed only when conversion succeeded, and any conversion failure is listed in the saved card without losing the other files.
 
-## 10. What to report
+## 10. Settings, recordings, converter, tray and crash repair (UI milestone 2)
+
+1. **Settings** (nav: Settings). Change the save folder with **Browse** / **Reset to default**, pick a format and bitrate, output mode and default sources, then quit and relaunch. Expected: every value is remembered and the main window header shows the current save folder and format. While recording, change the format: expected — the running recording keeps its original format and only the next one uses the new value. See the approximate size per hour beside each format; MP3/Opus shows a bitrate list.
+2. **Save folder missing at Start**. Delete or make read-only the save folder, then press **Start**. Expected: a clear message names the problem and lets you pick another folder; no partial or lost recording.
+3. **Recordings** (nav: Recordings). Record two files, return to the list. Expected: newest first, with name, date, duration, size. Use **Play**, **Open folder**, **Rename** (renaming onto an existing name is refused, never overwrites) and **Delete** (asks for confirmation first). Delete a file in Finder behind the app and refresh: the list notices it is gone without crashing.
+4. **Converter** (nav: Convert, or select recordings and **Convert selected**, or drag audio files onto the window, or **Add files…**). Choose MP3 or Opus with a bitrate and an output folder. Expected: per-file progress, **Cancel** stops cleanly and leaves no partial file, a failing file is reported while the rest continue, **Delete the original after a successful conversion** is off by default, existing files are never overwritten, and the note about MP3/Opus → WAV not restoring quality is shown. Start a recording and convert several large files at once: expected — the recording does not drop audio.
+5. **Tray / menu-bar indicator**. Start a recording. Expected: the menu-bar icon (macOS) or tray icon (Windows/Linux) shows recording with **Stop recording**, **Show window** and **Quit**. Close or minimise the main window while recording: expected — the indicator stays visible and the window can be reopened from **Show window**; it must not be possible to hide the indicator while recording. If the Linux desktop has no tray, the window stays open with a message saying tray is unavailable.
+6. **Crash repair**. Force-quit the app during a recording (Activity Monitor > Force Quit), then relaunch. Expected: a banner reports the unfinished recording that was repaired and where the file was saved; **Dismiss** closes it. If the chosen format was MP3 or Opus, a second banner offers **Convert now** / **Not now**.
+7. **Resilience messages**. During a recording, change the output device: expected — a persistent notice says the tap was recreated and the file is kept. Quit the recorded app mid-recording: expected — a persistent notice says the app exited and the file was kept. With a nearly full disk (or a small test volume), expected — an early warning "Disk space is low" appears while recording continues, then the recording stops cleanly and a persistent message says it was stopped before the disk filled and the file was kept. **Dismiss** closes each notice.
+
+## 11. What to report
 
 For each step that fails, note: Mac model and macOS version, which artifact (arm64/x64, app or diagnostic), the exact step number, the text of any error or the Terminal output, and whether other audio kept playing. Attach the diagnostic Terminal output if the capture was silent.
