@@ -19,6 +19,10 @@ public sealed class RecordingEngine : IAsyncDisposable
     private readonly Func<DateTimeOffset> _now;
     public const long DefaultLowDiskWarnBytes = 200L * 1024 * 1024;
     public const long DefaultLowDiskStopBytes = 20L * 1024 * 1024;
+    private const int IdlePaddingLagMilliseconds = 400;
+    private const int StreamingPaddingLagMilliseconds = 400;
+    private const int ArrivalLagMarginFrames = 2400;
+    private const long MaxArrivalLagFrames = 2 * AppConstants.SampleRate;
 
     private readonly double _silenceSeconds;
     private readonly double _zeroSignalSeconds;
@@ -287,9 +291,7 @@ public sealed class RecordingEngine : IAsyncDisposable
     {
         WorkerOutcome outcome = await session.WorkerTask.ConfigureAwait(false);
         foreach (TrackSession track in session.Tracks)
-        {
-            try { track.Source.Dispose(); } catch { }
-        }
+            DisposeSource(track);
 
         FinalizationOutcome? finalization = null;
         Exception? failure = outcome.Error;
@@ -416,7 +418,6 @@ public sealed class RecordingEngine : IAsyncDisposable
         {
             StartSources(session);
             anyStarted = true;
-            session.Clock.Start();
 
             while (true)
             {
@@ -461,7 +462,6 @@ public sealed class RecordingEngine : IAsyncDisposable
                     session.IsPaused = false;
                     session.ResumeRequested = false;
                     StartSources(session);
-                    session.Clock.Start();
                     session.ResumeAck?.TrySetResult();
                 }
 
@@ -475,6 +475,7 @@ public sealed class RecordingEngine : IAsyncDisposable
                 {
                     foreach (TrackSession track in session.Tracks)
                         ProcessAvailable(track, session);
+                    PadTracksAlongClock(session);
                 }
 
                 PublishStatusIfDue(session, force: false);
@@ -527,25 +528,91 @@ public sealed class RecordingEngine : IAsyncDisposable
 
     private void StartSources(Session session)
     {
-        var started = new List<TrackSession>();
-        try
+        // Anchor the segment and start the clock before any source is asked to start. A source's
+        // Start can block until audio flows (the macOS tap's AudioDeviceStart does), so neither the
+        // clock nor the other sources may wait for it.
+        long anchorTicks = Stopwatch.GetTimestamp();
+        session.Clock.Start();
+        session.SegmentAnchorTicks = anchorTicks;
+        session.SegmentStartElapsed = session.Clock.Elapsed;
+
+        foreach (TrackSession track in session.Tracks)
         {
-            foreach (TrackSession track in session.Tracks)
+            lock (track.StartGate)
             {
-                track.SegmentStartFrame = track.Writer.FrameCount;
-                track.NeedRebase = true;
-                track.Source.Start(track.Ring);
-                started.Add(track);
-            }
-        }
-        catch
-        {
-            foreach (TrackSession track in started)
-            {
-                try { track.Source.Stop(); } catch { }
+                track.StopRequestedWhileStarting = false;
+                track.DisposeRequested = false;
+                track.StartFinished = false;
+                track.StartFailed = false;
             }
 
-            throw;
+            track.SegmentStartFrame = track.Writer.FrameCount;
+            track.NeedRebase = false;
+            track.LastTimestampTicks = long.MinValue;
+            track.LastArrivalLagFrames = -1;
+            track.HasReceivedBlock = false;
+            track.IdlePaddedFrames = 0;
+            track.Resampler.Reset();
+            track.Drift.Reset();
+            track.Aligner.Rebase(track.Writer.FrameCount, anchorTicks);
+        }
+
+        // Every source starts on its own thread so a slow or blocking Start delays only that source.
+        // Its blocks are placed by their own capture timestamps relative to the anchor above, so the
+        // time its Start took becomes leading silence on that track alone.
+        foreach (TrackSession track in session.Tracks)
+        {
+            track.StartTask = Task.Factory.StartNew(
+                () => StartSource(session, track),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+        }
+    }
+
+    private static void StartSource(Session session, TrackSession track)
+    {
+        try
+        {
+            track.Source.Start(track.Ring);
+        }
+        catch (Exception ex)
+        {
+            bool disposeNow;
+            lock (track.StartGate)
+            {
+                track.StartFailed = true;
+                track.StartFinished = true;
+                disposeNow = track.DisposeRequested;
+            }
+
+            session.Faults.Enqueue(new SourceFault(FaultKind.Other, ex.Message, true, ex));
+            if (disposeNow)
+            {
+                try { track.Source.Dispose(); } catch { }
+            }
+
+            return;
+        }
+
+        bool stopNow;
+        lock (track.StartGate)
+            stopNow = track.StopRequestedWhileStarting;
+        if (stopNow)
+        {
+            try { track.Source.Stop(); } catch { }
+        }
+
+        bool dispose;
+        lock (track.StartGate)
+        {
+            track.StartFinished = true;
+            dispose = track.DisposeRequested;
+        }
+
+        if (dispose)
+        {
+            try { track.Source.Dispose(); } catch { }
         }
     }
 
@@ -553,19 +620,58 @@ public sealed class RecordingEngine : IAsyncDisposable
     {
         // Signal every source together: stopping one source can wait for its capture thread, and
         // stopping them one after another lets later tracks keep recording after the stop request.
-        Parallel.ForEach(session.Tracks, track =>
+        Parallel.ForEach(session.Tracks, StopSource);
+    }
+
+    private static void StopSource(TrackSession track)
+    {
+        bool deferred;
+        lock (track.StartGate)
+        {
+            deferred = !track.StartFinished;
+            if (deferred)
+                track.StopRequestedWhileStarting = true;
+            else if (track.StartFailed)
+                return;
+        }
+
+        // A source whose Start has not returned yet is stopped by the start thread as soon as it
+        // does; stopping it here would block on the source's own lock.
+        if (!deferred)
         {
             try { track.Source.Stop(); } catch { }
-        });
+        }
+    }
+
+    private static void DisposeSource(TrackSession track)
+    {
+        bool deferred;
+        lock (track.StartGate)
+        {
+            deferred = !track.StartFinished;
+            if (deferred)
+                track.DisposeRequested = true;
+        }
+
+        if (!deferred)
+        {
+            try { track.Source.Dispose(); } catch { }
+        }
     }
 
     private static void AlignSegmentEnds(Session session)
     {
+        long segmentFrames = (long)Math.Round((session.Clock.Elapsed - session.SegmentStartElapsed).TotalSeconds * AppConstants.SampleRate);
         long targetFrames = 0;
         foreach (TrackSession track in session.Tracks)
         {
             long added = Math.Max(0, track.Writer.FrameCount - track.SegmentStartFrame);
-            targetFrames = Math.Max(targetFrames, added);
+            long endFrames;
+            if (track.LastArrivalLagFrames < 0)
+                endFrames = Math.Max(added, Math.Max(0, segmentFrames));
+            else
+                endFrames = Math.Min(Math.Max(0, segmentFrames), added + track.LastArrivalLagFrames);
+            targetFrames = Math.Max(targetFrames, endFrames);
         }
 
         foreach (TrackSession track in session.Tracks)
@@ -576,6 +682,7 @@ public sealed class RecordingEngine : IAsyncDisposable
             {
                 int chunk = (int)Math.Min(missing, 48_000);
                 track.Writer.WriteSilence(chunk);
+                track.Aligner.AdvanceTo(track.Writer.FrameCount);
                 missing -= chunk;
             }
         }
@@ -624,8 +731,8 @@ public sealed class RecordingEngine : IAsyncDisposable
     {
         foreach (TrackSession track in session.Tracks)
         {
-            try { track.Source.Stop(); } catch { }
-            try { track.Source.Dispose(); } catch { }
+            StopSource(track);
+            DisposeSource(track);
         }
     }
 
@@ -664,7 +771,20 @@ public sealed class RecordingEngine : IAsyncDisposable
             if (session.IsPaused)
                 continue;
 
-            if (track.NeedRebase || block.TimestampTicks < track.LastTimestampTicks)
+            track.IdlePaddedFrames = 0;
+            track.HasReceivedBlock = true;
+            long arrivalTicks = Stopwatch.GetTimestamp() - block.TimestampTicks;
+            if (arrivalTicks > 0)
+            {
+                long arrivalLagFrames = arrivalTicks * AppConstants.SampleRate / Stopwatch.Frequency;
+                track.LastArrivalLagFrames = Math.Min(arrivalLagFrames, MaxArrivalLagFrames);
+            }
+            else
+            {
+                track.LastArrivalLagFrames = 0;
+            }
+
+            if (block.TimestampTicks < track.LastTimestampTicks)
             {
                 track.Aligner.Rebase(track.Writer.FrameCount, block.TimestampTicks);
                 track.Drift.Reset();
@@ -700,12 +820,61 @@ public sealed class RecordingEngine : IAsyncDisposable
             if (level.Rms > 0.0005f)
                 track.SilenceWarningIssued = false;
             if (!track.SilenceWarningIssued && track.Silence.Update(level, Stopwatch.GetTimestamp()))
+                IssueSilenceWarning(track);
+        }
+    }
+
+    private void IssueSilenceWarning(TrackSession track)
+    {
+        if (track.SilenceWarningIssued)
+            return;
+        track.SilenceWarningIssued = true;
+        string text = track.Kind == RecordingSourceKind.Microphone
+            ? $"No audio has been detected from {track.DisplayName} for about {_silenceSeconds:0} seconds. " +
+              "Check that the right microphone is selected and not muted, check microphone permission in System Settings, or choose another microphone in Settings."
+            : $"No audio has been detected from {track.DisplayName} for about {_silenceSeconds:0} seconds. " +
+              "Nothing may be playing, recording permission may have been denied, or the content may be protected (DRM).";
+        Message?.Invoke(new RecordingMessage(text, true, track.Kind));
+    }
+
+    /// <summary>
+    /// Keeps every active track moving along the shared recording clock even when its source delivers
+    /// nothing (for example a macOS tap while nothing is playing). Padding stays behind the clock by
+    /// the observed delivery lag so late, timestamped blocks are still placed at the right position.
+    /// </summary>
+    private void PadTracksAlongClock(Session session)
+    {
+        long now = Stopwatch.GetTimestamp();
+        long elapsedTicks = now - session.SegmentAnchorTicks;
+        long segmentFrames = (long)Math.Round(elapsedTicks / (double)Stopwatch.Frequency * AppConstants.SampleRate);
+        long idleLagFrames = AppConstants.SampleRate * IdlePaddingLagMilliseconds / 1000;
+        long streamingLagFrames = AppConstants.SampleRate * StreamingPaddingLagMilliseconds / 1000;
+        long silenceFramesThreshold = (long)Math.Round(_silenceSeconds * AppConstants.SampleRate);
+        foreach (TrackSession track in session.Tracks)
+        {
+            // A source that already delivered blocks of this segment places its own audio on the
+            // shared anchor; padding ahead of it would swallow delayed audio blocks.
+            if (track.HasReceivedBlock)
+                continue;
+            long lagFrames = track.LastArrivalLagFrames < 0
+                ? idleLagFrames
+                : Math.Max(streamingLagFrames, track.LastArrivalLagFrames + ArrivalLagMarginFrames);
+            long target = track.SegmentStartFrame + Math.Max(0, segmentFrames - lagFrames);
+            long padded = target - track.Writer.FrameCount;
+            if (padded <= 0)
+                continue;
+            long missing = padded;
+            while (missing > 0)
             {
-                track.SilenceWarningIssued = true;
-                Message?.Invoke(new RecordingMessage(
-                    $"No audio has been detected from {track.DisplayName} for about {_silenceSeconds:0} seconds. " +
-                    "Nothing may be playing, recording permission may have been denied, or the content may be protected (DRM).", true));
+                int chunk = (int)Math.Min(missing, AppConstants.SampleRate);
+                track.Writer.WriteSilence(chunk);
+                missing -= chunk;
             }
+
+            track.Aligner.AdvanceTo(track.Writer.FrameCount);
+            track.IdlePaddedFrames += padded;
+            if (!track.SilenceWarningIssued && track.IdlePaddedFrames >= silenceFramesThreshold)
+                IssueSilenceWarning(track);
         }
     }
 
@@ -914,6 +1083,8 @@ public sealed class RecordingEngine : IAsyncDisposable
         public volatile bool StopRequested;
         public volatile bool IsPaused;
         public string? FaultMessage { get; set; }
+        public long SegmentAnchorTicks;
+        public TimeSpan SegmentStartElapsed;
         public long LastStatusTicks;
         public long LastDiskCheckTicks;
         public bool DiskWarningIssued;
@@ -934,6 +1105,7 @@ public sealed class RecordingEngine : IAsyncDisposable
 
         public string Key { get; }
         public string DisplayName { get; }
+        public RecordingSourceKind Kind => Source.Kind;
         public IAudioSource Source { get; }
         public WavWriter Writer { get; }
         public CaptureRingBuffer Ring { get; }
@@ -944,13 +1116,23 @@ public sealed class RecordingEngine : IAsyncDisposable
         public float[] RawScratch { get; init; } = [];
         public float[] StereoScratch { get; init; } = [];
         public float[] ResampleScratch { get; init; } = [];
-        public bool NeedRebase { get; set; } = true;
+        public bool NeedRebase { get; set; }
         public long SegmentStartFrame { get; set; }
         public bool SilenceWarningIssued { get; set; }
         public double ZeroSignalSeconds { get; set; }
         public bool IsZeroSignal { get; set; }
+        public bool ZeroWarningIssued { get; set; }
         public long LastTimestampTicks { get; set; } = long.MinValue;
+        public long LastArrivalLagFrames { get; set; } = -1;
+        public bool HasReceivedBlock { get; set; }
+        public long IdlePaddedFrames { get; set; }
         public LevelReading LastLevel { get; set; }
+        public object StartGate { get; } = new();
+        public Task? StartTask { get; set; }
+        public bool StopRequestedWhileStarting { get; set; }
+        public bool DisposeRequested { get; set; }
+        public bool StartFinished { get; set; }
+        public bool StartFailed { get; set; }
     }
 }
 

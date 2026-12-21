@@ -882,6 +882,29 @@ public class MainWindowViewModelTests
         Assert.False(vm.HasTrayUnavailableMessage);
     }
 
+    [Fact]
+    public async Task Tray_TransientShowFailure_IsRetriedOnNextUpdateAndMessageClears()
+    {
+        var tray = new FakeTrayIndicator { FailShow = true };
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()), tray: tray);
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        Assert.True(vm.HasTrayUnavailableMessage);
+        Assert.False(tray.IsVisible);
+        Assert.Equal(0, tray.ShowCount);
+
+        tray.FailShow = false;
+        await vm.PauseCommand.ExecuteAsync(null);
+        Assert.False(vm.HasTrayUnavailableMessage);
+        Assert.True(tray.IsVisible);
+        Assert.Equal(1, tray.ShowCount);
+        Assert.True(vm.CanHideWindowWhileRecording);
+
+        await StopAndWaitAsync(h);
+        Assert.False(tray.IsVisible);
+    }
+
     // UI milestone 2: crash repair and resilience messages
 
     [Fact]

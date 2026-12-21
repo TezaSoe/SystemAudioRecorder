@@ -1946,6 +1946,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             {
                 _tray.UpdateRecording(statusText);
             }
+
+            TrayUnavailableMessage = null;
         }
         catch (Exception)
         {
