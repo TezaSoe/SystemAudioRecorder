@@ -168,7 +168,8 @@ public sealed class RecoveryService
         string saveFolder,
         IAudioConversionService converter,
         IProgress<double>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? excludeManifestId = null)
     {
         var store = new PendingRecordingStore(saveFolder);
         var recovered = new List<RecoveredRecording>();
@@ -176,6 +177,8 @@ public sealed class RecoveryService
         foreach (var (manifestPath, manifest) in store.LoadAll())
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (excludeManifestId is not null && manifest.Id == excludeManifestId)
+                continue;
             try
             {
                 if (!Directory.Exists(manifest.SaveFolder))

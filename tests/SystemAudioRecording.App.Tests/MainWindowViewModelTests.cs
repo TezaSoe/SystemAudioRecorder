@@ -859,6 +859,9 @@ public class MainWindowViewModelTests
 
         await StartAndWaitForRecordingAsync(h);
         tray.OnQuit!.Invoke();
+        await Wait.UntilAsync(() => vm.HasQuitConfirmation, what: "quit confirmation");
+        Assert.Equal(0, quit);
+        await vm.ConfirmQuitCommand.ExecuteAsync(null);
         await Wait.UntilAsync(() => quit == 1, what: "quit");
         Assert.Equal(RecordingState.Completed, vm.State);
         Assert.False(tray.IsVisible);
@@ -880,6 +883,29 @@ public class MainWindowViewModelTests
 
         await StopAndWaitAsync(h);
         Assert.False(vm.HasTrayUnavailableMessage);
+    }
+
+    [Fact]
+    public async Task Tray_TransientShowFailure_IsRetriedOnNextUpdateAndMessageClears()
+    {
+        var tray = new FakeTrayIndicator { FailShow = true };
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()), tray: tray);
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        Assert.True(vm.HasTrayUnavailableMessage);
+        Assert.False(tray.IsVisible);
+        Assert.Equal(0, tray.ShowCount);
+
+        tray.FailShow = false;
+        await vm.PauseCommand.ExecuteAsync(null);
+        Assert.False(vm.HasTrayUnavailableMessage);
+        Assert.True(tray.IsVisible);
+        Assert.Equal(1, tray.ShowCount);
+        Assert.True(vm.CanHideWindowWhileRecording);
+
+        await StopAndWaitAsync(h);
+        Assert.False(tray.IsVisible);
     }
 
     // UI milestone 2: crash repair and resilience messages
@@ -1011,5 +1037,169 @@ public class MainWindowViewModelTests
         writer.Write(dataBytes);
         writer.Write(new byte[dataBytes]);
         return path;
+    }
+
+    // Mac v1 fix item 5: crash repair runs only once at startup and never offers the recording in progress
+
+    private static void SaveCrashedRecording(string folder, string id)
+    {
+        string baseName = "2026-12-17_10-00-00_system";
+        string tempFile = "." + baseName + ".system.track.wav.part";
+        var writer = new WavWriter(Path.Combine(folder, tempFile));
+        writer.WriteFrames(new float[24_000 * 2], 24_000);
+        writer.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        var manifest = new SystemAudioRecording.Core.Recovery.RecordingManifest
+        {
+            Id = id,
+            StartedAt = DateTimeOffset.Now,
+            SaveFolder = folder,
+            BaseName = baseName,
+            OutputMode = OutputMode.Separate,
+            Format = RecordingFormat.Wav,
+            BitrateKbps = 96,
+            Tracks =
+            [
+                new SystemAudioRecording.Core.Recovery.TrackManifest
+                {
+                    SourceKey = "system",
+                    Kind = RecordingSourceKind.System,
+                    DisplayName = "System",
+                    TempFileName = tempFile,
+                },
+            ],
+        };
+        new SystemAudioRecording.Core.Recovery.PendingRecordingStore(folder).Save(manifest);
+    }
+
+    [Fact]
+    public async Task CrashRepair_PromptIsOfferedOnlyOnceAtStartup_NotAgainWhenWindowShows()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        SaveCrashedRecording(h.Folder.Path, "recover-me");
+
+        await vm.InitializeAsync();
+        Assert.True(vm.HasCrashRepairPrompt);
+        vm.DismissCrashRepairCommand.Execute(null);
+        Assert.False(vm.HasCrashRepairPrompt);
+
+        // Tray "Show window" can re-fire the window's startup hook; the prompt must not come back.
+        await vm.InitializeAsync();
+        Assert.False(vm.HasCrashRepairPrompt);
+    }
+
+    [Fact]
+    public async Task CrashRepair_NeverOffersTheRecordingInProgress()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        var pending = new SystemAudioRecording.Core.Recovery.PendingRecordingStore(h.Folder.Path).LoadAll();
+        Assert.Single(pending);
+
+        await vm.InitializeAsync();
+        Assert.False(vm.HasCrashRepairPrompt);
+        Assert.Null(vm.CrashRepairMessage);
+
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task CrashRepair_RepairLeavesTheRecordingInProgressAlone()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        SaveCrashedRecording(h.Folder.Path, "crashed-before");
+
+        await vm.InitializeAsync();
+        Assert.True(vm.HasCrashRepairPrompt);
+
+        await StartAndWaitForRecordingAsync(h);
+        string activeManifestId = Assert.Single(
+            new SystemAudioRecording.Core.Recovery.PendingRecordingStore(h.Folder.Path).LoadAll(),
+            p => p.Manifest.Id != "crashed-before").Manifest.Id;
+
+        await vm.RecoverPendingCommand.ExecuteAsync(null);
+
+        var remaining = new SystemAudioRecording.Core.Recovery.PendingRecordingStore(h.Folder.Path).LoadAll();
+        Assert.Contains(remaining, p => p.Manifest.Id == activeManifestId);
+        Assert.DoesNotContain(remaining, p => p.Manifest.Id == "crashed-before");
+        Assert.Equal(RecordingState.Recording, vm.State);
+        Assert.NotNull(vm.ResilienceMessage);
+        Assert.DoesNotContain("Some steps reported", vm.ResilienceMessage);
+
+        await StopAndWaitAsync(h);
+    }
+
+    // Mac v1 fix item 6: quitting during a recording asks "Stop and save" / "Cancel"
+
+    [Fact]
+    public async Task Quit_DuringRecording_AsksToStopAndSaveOrCancel_AndCancelKeepsRecording()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        await StartAndWaitForRecordingAsync(h);
+        int quit = 0;
+        int shown = 0;
+        vm.QuitRequested += () => quit++;
+        vm.ShowMainWindowRequested += () => shown++;
+
+        await vm.RequestQuitAsync();
+        Assert.Equal(0, quit);
+        Assert.True(vm.HasQuitConfirmation);
+        Assert.Equal(1, shown);
+        Assert.Equal(RecordingState.Recording, vm.State);
+
+        vm.CancelQuitCommand.Execute(null);
+        Assert.False(vm.HasQuitConfirmation);
+        Assert.Equal(0, quit);
+        Assert.Equal(RecordingState.Recording, vm.State);
+
+        await vm.RequestQuitAsync();
+        Assert.True(vm.HasQuitConfirmation);
+        await vm.ConfirmQuitCommand.ExecuteAsync(null);
+        await Wait.UntilAsync(() => quit == 1, what: "quit after stop and save");
+        Assert.False(vm.HasQuitConfirmation);
+        Assert.Equal(RecordingState.Completed, vm.State);
+    }
+
+    [Fact]
+    public async Task Quit_StopAndSave_FinishesLikeStop_WithMp3Conversion()
+    {
+        AppSettings settings = BaseSettings();
+        settings.Format = RecordingFormat.Mp3;
+        settings.Mp3BitrateKbps = 192;
+        await using var h = new VmHarness(settings: new InMemorySettingsService(settings));
+        MainWindowViewModel vm = h.ViewModel;
+        await StartAndWaitForRecordingAsync(h);
+        await Task.Delay(400);
+        int quit = 0;
+        vm.QuitRequested += () => quit++;
+
+        await vm.RequestQuitAsync();
+        Assert.True(vm.HasQuitConfirmation);
+        Assert.Equal(0, quit);
+
+        await vm.ConfirmQuitCommand.ExecuteAsync(null);
+        await Wait.UntilAsync(() => quit == 1, what: "quit after stop and save");
+
+        Assert.NotNull(vm.LastResult);
+        Assert.True(vm.LastResult!.Succeeded, vm.LastResult.Error?.Message ?? vm.LastResult.Message);
+        Assert.Contains(vm.LastResult.OutputPaths, p => p.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase));
+        Assert.All(vm.LastResult.OutputPaths, p => Assert.True(File.Exists(p)));
+        Assert.Equal(RecordingState.Completed, vm.State);
+    }
+
+    [Fact]
+    public async Task Quit_WhenNotRecording_QuitsImmediatelyWithoutPrompt()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        int quit = 0;
+        vm.QuitRequested += () => quit++;
+        await vm.RequestQuitAsync();
+        Assert.Equal(1, quit);
+        Assert.False(vm.HasQuitConfirmation);
     }
 }

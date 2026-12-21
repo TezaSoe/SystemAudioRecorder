@@ -58,7 +58,9 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     private readonly List<string> _recoveryConversionPaths = [];
     private RecordingFormat _recoveryConversionFormat;
     private int _recoveryConversionBitrate;
+    private bool _pendingRecordingsChecked;
     private bool _hasCrashRepairPrompt;
+    private bool _hasQuitConfirmation;
     private string? _crashRepairMessage;
     private bool _showChangeSaveFolderAction;
     private RecordingItemViewModel? _selectedRecording;
@@ -165,6 +167,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         ResetSaveFolderCommand = new RelayCommand(ResetSaveFolder, () => CanEditSettings);
         RecoverPendingCommand = new AsyncRelayCommand(RecoverPendingAsync, () => HasCrashRepairPrompt);
         DismissCrashRepairCommand = new RelayCommand(DismissCrashRepair);
+        ConfirmQuitCommand = new AsyncRelayCommand(ConfirmQuitAsync, () => HasQuitConfirmation);
+        CancelQuitCommand = new RelayCommand(CancelQuit);
         AcceptRecoveryConversionCommand = new RelayCommand(AcceptRecoveryConversion);
         DismissRecoveryConversionCommand = new RelayCommand(DismissRecoveryConversion);
 
@@ -231,6 +235,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public IRelayCommand ResetSaveFolderCommand { get; }
     public IAsyncRelayCommand RecoverPendingCommand { get; }
     public IRelayCommand DismissCrashRepairCommand { get; }
+    public IAsyncRelayCommand ConfirmQuitCommand { get; }
+    public IRelayCommand CancelQuitCommand { get; }
     public IRelayCommand AcceptRecoveryConversionCommand { get; }
     public IRelayCommand DismissRecoveryConversionCommand { get; }
 
@@ -996,10 +1002,18 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     private void DetectPendingRecordings()
     {
+        // Crash repair is a startup question only: showing the window again or re-running
+        // initialization must not reopen a prompt the user already dismissed or repaired.
+        if (_pendingRecordingsChecked)
+            return;
+        _pendingRecordingsChecked = true;
         try
         {
             var store = new PendingRecordingStore(SaveFolder);
-            IReadOnlyList<(string Path, RecordingManifest Manifest)> pending = store.LoadAll();
+            string? activeManifestId = _engine.ActiveManifestId;
+            IReadOnlyList<(string Path, RecordingManifest Manifest)> pending = store.LoadAll()
+                .Where(p => activeManifestId is null || p.Manifest.Id != activeManifestId)
+                .ToList();
             if (pending.Count == 0)
                 return;
             HasCrashRepairPrompt = true;
@@ -1016,7 +1030,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     {
         try
         {
-            RecoverySummary summary = await _recovery.RecoverPendingAsync(SaveFolder, _conversionService).ConfigureAwait(true);
+            RecoverySummary summary = await _recovery.RecoverPendingAsync(
+                SaveFolder, _conversionService, excludeManifestId: _engine.ActiveManifestId).ConfigureAwait(true);
             HasCrashRepairPrompt = false;
             CrashRepairMessage = null;
             if (summary.Recovered.Count > 0)
@@ -1670,6 +1685,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     private void ApplyState(RecordingState state)
     {
         State = state;
+        if (!IsActive)
+            HasQuitConfirmation = false;
         if (state is RecordingState.Completed or RecordingState.Faulted or RecordingState.Idle)
         {
             if (_switchToMicrophoneAfterStop)
@@ -1694,7 +1711,11 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     private void ApplyStatus(RecordingStatus status)
     {
         if (State != status.State)
+        {
             State = status.State;
+            if (!IsActive)
+                HasQuitConfirmation = false;
+        }
         Elapsed = status.Elapsed;
         if (IsActive && status.State != RecordingState.Paused && (int)status.Elapsed.TotalSeconds != _trayElapsedSeconds)
         {
@@ -1894,12 +1915,45 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     public void RaiseShowMainWindow() => ShowMainWindowRequested?.Invoke();
 
-    public async Task RequestQuitAsync()
+    public bool HasQuitConfirmation
     {
+        get => _hasQuitConfirmation;
+        private set
+        {
+            if (SetProperty(ref _hasQuitConfirmation, value))
+                ConfirmQuitCommand.NotifyCanExecuteChanged();
+        }
+    }
+
+    public Task RequestQuitAsync()
+    {
+        if (!IsActive)
+        {
+            HasQuitConfirmation = false;
+            QuitRequested?.Invoke();
+            return Task.CompletedTask;
+        }
+
+        // Quitting mid-recording asks first: "Stop and save" stops exactly like the Stop button
+        // (files saved and converted), "Cancel" keeps the recording running.
+        HasQuitConfirmation = true;
+        ShowMainWindowRequested?.Invoke();
+        return Task.CompletedTask;
+    }
+
+    private async Task ConfirmQuitAsync()
+    {
+        if (!HasQuitConfirmation)
+            return;
+        HasQuitConfirmation = false;
         if (IsActive)
             await StopAsync();
+        if (IsActive)
+            return;
         QuitRequested?.Invoke();
     }
+
+    private void CancelQuit() => HasQuitConfirmation = false;
 
     private void UpdateTrayIndicator()
     {
@@ -1946,6 +2000,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             {
                 _tray.UpdateRecording(statusText);
             }
+
+            TrayUnavailableMessage = null;
         }
         catch (Exception)
         {

@@ -207,8 +207,6 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
             {
                 int sampleRate = _format.SampleRate;
                 ReadOnlySpan<float> samples = buffer.AsSpan(0, frames * OutputChannels);
-                bool allZero = ZeroBufferTracker.IsAllZero(samples);
-                policy.ObserveBlock(allZero, frames, sampleRate, now);
 
                 long timestamp = (flags & HostTimeInvalidFlag) != 0
                     ? now

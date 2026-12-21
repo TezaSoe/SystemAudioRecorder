@@ -63,6 +63,9 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
 
     public void Start(IAudioSink sink)
     {
+        // The engine anchors the recording at Start, before any source start; stamping the first
+        // chunk from the same moment keeps discovery time from shifting this track later.
+        long startEntryTicks = Stopwatch.GetTimestamp();
         CancellationTokenSource cancellation;
         lock (_gate)
         {
@@ -98,10 +101,9 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
 
         lock (_gate)
         {
-            // The capture start for an initial stream is the end of discovery, just before pacing
-            // starts. Discovery itself spawns several pactl processes, so anchoring earlier would
-            // stamp every chunk that much before it was actually captured.
-            _startTicks = Stopwatch.GetTimestamp();
+            // The timeline origin is the start of Start, shared with the engine's segment anchor;
+            // discovery spawns several pactl processes before pacing starts and is not part of it.
+            _startTicks = startEntryTicks;
             foreach (MonitoredStream stream in _streams.Values)
                 stream.TimelineStartTicks = _startTicks;
             _running = true;
@@ -171,10 +173,12 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
     {
         float[] mix = new float[ChunkFrames * Channels];
         long framePosition = 0;
+        long pacingStartTicks = Stopwatch.GetTimestamp();
         long prebufferTicks = (long)Math.Round(_jitterPolicy.PrebufferMs * Stopwatch.Frequency / 1000);
-        // Playout starts one prebuffer after capture starts, so the first chunk plays only after
-        // the target 100 ms of audio has queued up.
-        long playoutAnchorTicks = _startTicks + prebufferTicks;
+        // Playout starts one prebuffer after pacing starts (the end of discovery), so the first
+        // chunk plays only after the target 100 ms of audio has queued up. The capture timeline
+        // itself starts at Start, before discovery, and is not affected by this warm-up window.
+        long playoutAnchorTicks = pacingStartTicks + prebufferTicks;
         long nextDue = playoutAnchorTicks;
         long chunkTicks = (long)Math.Round(ChunkFrames * (double)Stopwatch.Frequency / SampleRate);
         long? lastCaptureTicks = null;
@@ -182,7 +186,7 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
         // Jitter prebuffer: wait for every active stream to accumulate the target 100 ms of audio.
         // A stream that has started producing audio gets the 200 ms maximum delay to fill the
         // prebuffer; with no audio at all playout starts after a bounded wait rather than hanging.
-        long warmUpDeadlineTicks = _startTicks + (long)Math.Round(_jitterPolicy.MaxDelayMs * Stopwatch.Frequency / 1000);
+        long warmUpDeadlineTicks = pacingStartTicks + (long)Math.Round(_jitterPolicy.MaxDelayMs * Stopwatch.Frequency / 1000);
         long warmUpDeadlineForStreams = warmUpDeadlineTicks;
         while (!token.IsCancellationRequested)
         {
@@ -209,7 +213,7 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
             // Before any stream has produced audio, allow up to a second for the capture processes
             // to start so a burst arriving just after the prebuffer window is not split by playout.
             if (!anyData)
-                warmUpDeadlineForStreams = Math.Max(warmUpDeadlineForStreams, _startTicks + Stopwatch.Frequency);
+                warmUpDeadlineForStreams = Math.Max(warmUpDeadlineForStreams, pacingStartTicks + Stopwatch.Frequency);
             long warmNow = Stopwatch.GetTimestamp();
             if (warmNow >= warmUpDeadlineForStreams)
                 break;
@@ -268,8 +272,17 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
                 plays.Add((play, false));
             }
 
+            long timelineOriginTicks = long.MaxValue;
+            foreach (MonitoredStream stream in streams)
+            {
+                if (stream.TimelineStartTicks != long.MinValue)
+                    timelineOriginTicks = Math.Min(timelineOriginTicks, stream.TimelineStartTicks);
+            }
+
             long liveCaptureTicks = captureTimestamp
-                ?? (lastCaptureTicks is { } last ? last + chunkTicks : scheduledPlayoutTicks - prebufferTicks);
+                ?? (lastCaptureTicks is { } last
+                    ? last + chunkTicks
+                    : timelineOriginTicks != long.MaxValue ? timelineOriginTicks : scheduledPlayoutTicks - prebufferTicks);
             bool anyLive = false;
             foreach ((StampedChunk play, bool live) in plays)
             {

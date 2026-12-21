@@ -15,7 +15,17 @@ public sealed record FakeBackendOptions(
     double Amplitude = 0.3,
     bool Silent = false,
     bool Paced = true,
-    double ClockSkew = 1.0);
+    double ClockSkew = 1.0,
+    int SystemPrebufferMilliseconds = 0,
+    int ApplicationPrebufferMilliseconds = 0,
+    int MicrophonePrebufferMilliseconds = 0,
+    int InitialDelayMilliseconds = 0,
+    int? SystemInitialDelayMilliseconds = null,
+    int? MicrophoneInitialDelayMilliseconds = null,
+    int SystemStartBlocksMilliseconds = 0,
+    int MicrophoneStartBlocksMilliseconds = 0,
+    int PulseIntervalMilliseconds = 0,
+    int PulseMilliseconds = 5);
 
 /// <summary>Deterministic tone generator used by automated tests; it is never selected by the desktop app.</summary>
 public sealed class FakeAudioCaptureBackend : IAudioCaptureBackend
@@ -115,6 +125,8 @@ public sealed class FakeAudioSource : IAudioSource
     public RecordingSourceKind Kind { get; }
     public AudioStreamFormat Format => new(_options.SampleRate, _options.Channels);
     public bool IsRunning { get; private set; }
+    public int StopCount { get; private set; }
+    public int DisposeCount { get; private set; }
     public event Action<SourceFault>? Faulted;
 
     public void Start(IAudioSink sink)
@@ -123,10 +135,19 @@ public sealed class FakeAudioSource : IAudioSource
         {
             if (IsRunning)
                 return;
+            // Models the macOS process tap, whose AudioDeviceStart blocks until audio flows.
+            int startBlockMs = Kind switch
+            {
+                RecordingSourceKind.System => _options.SystemStartBlocksMilliseconds,
+                RecordingSourceKind.Microphone => _options.MicrophoneStartBlocksMilliseconds,
+                _ => 0,
+            };
+            if (startBlockMs > 0)
+                Thread.Sleep(startBlockMs);
             var cancellation = new CancellationTokenSource();
             _cancellation = cancellation;
             IsRunning = true;
-            _loop = Task.Factory.StartNew(() => Produce(sink, cancellation.Token), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            _loop = Task.Factory.StartNew(() => Produce(sink, cancellation.Token, startBlockMs), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }
     }
 
@@ -135,6 +156,7 @@ public sealed class FakeAudioSource : IAudioSource
         Task? loop;
         lock (_gate)
         {
+            StopCount++;
             if (!IsRunning)
                 return;
             IsRunning = false;
@@ -158,7 +180,7 @@ public sealed class FakeAudioSource : IAudioSource
     public void SimulateFault(FaultKind kind, string message, bool terminal) =>
         Faulted?.Invoke(new SourceFault(kind, message, terminal));
 
-    private void Produce(IAudioSink sink, CancellationToken cancellationToken)
+    private void Produce(IAudioSink sink, CancellationToken cancellationToken, int startBlockMs = 0)
     {
         int frames = _options.BlockFrames;
         var buffer = new float[frames * _options.Channels];
@@ -167,14 +189,42 @@ public sealed class FakeAudioSource : IAudioSource
         long startTicks = Stopwatch.GetTimestamp();
         long intervalTicks = (long)(Stopwatch.Frequency * _options.IntervalMilliseconds / 1000.0);
         long nextTick = startTicks;
+        double prebufferMs = PrebufferMillisecondsFor(Kind);
+        long prebufferTicks = (long)(Stopwatch.Frequency * prebufferMs / 1000.0);
+        long captureStartTicks = startTicks - prebufferTicks;
+        bool usePulse = _options.PulseIntervalMilliseconds > 0;
+        int initialDelayMs = Kind switch
+        {
+            RecordingSourceKind.System => _options.SystemInitialDelayMilliseconds ?? _options.InitialDelayMilliseconds,
+            RecordingSourceKind.Microphone => _options.MicrophoneInitialDelayMilliseconds ?? _options.InitialDelayMilliseconds,
+            _ => _options.InitialDelayMilliseconds,
+        };
 
         try
         {
+            if (startBlockMs > 0)
+            {
+                // Audio began flowing while Start was blocked; the first block carries that capture time.
+                firstFrame = (long)Math.Round(startBlockMs / 1000.0 * _options.SampleRate * _options.ClockSkew);
+                captureStartTicks = startTicks - (long)(Stopwatch.Frequency * startBlockMs / 1000.0);
+            }
+            else if (initialDelayMs > 0)
+            {
+                firstFrame = (long)Math.Round(initialDelayMs / 1000.0 * _options.SampleRate * _options.ClockSkew);
+                long delayTicks = startTicks + (long)(Stopwatch.Frequency * initialDelayMs / 1000.0) - Stopwatch.GetTimestamp();
+                if (delayTicks > 0)
+                    cancellationToken.WaitHandle.WaitOne((int)(delayTicks * 1000 / Stopwatch.Frequency));
+                nextTick = Stopwatch.GetTimestamp();
+            }
+
             while (!cancellationToken.IsCancellationRequested)
             {
                 for (int i = 0; i < frames; i++)
                 {
-                    float sample = frequency <= 0 ? 0 : (float)(Math.Sin(_phase) * _options.Amplitude);
+                    bool pulseActive = !usePulse ||
+                        ((((firstFrame + i) / (_options.SampleRate * _options.ClockSkew) * 1000.0) - prebufferMs - 500.0) is var elapsed && elapsed >= 0 &&
+                         elapsed % _options.PulseIntervalMilliseconds < _options.PulseMilliseconds);
+                    float sample = frequency <= 0 || !pulseActive ? 0 : (float)(Math.Sin(_phase) * _options.Amplitude);
                     _phase += 2 * Math.PI * frequency / _options.SampleRate;
                     if (_phase > 2 * Math.PI)
                         _phase -= 2 * Math.PI;
@@ -182,7 +232,7 @@ public sealed class FakeAudioSource : IAudioSource
                         buffer[i * _options.Channels + c] = sample;
                 }
 
-                long timestamp = startTicks + (long)(firstFrame / (_options.SampleRate * _options.ClockSkew) * Stopwatch.Frequency);
+                long timestamp = captureStartTicks + (long)(firstFrame / (_options.SampleRate * _options.ClockSkew) * Stopwatch.Frequency);
                 sink.Write(buffer, firstFrame, timestamp, _options.SampleRate, _options.Channels);
                 firstFrame += frames;
 
@@ -204,5 +254,17 @@ public sealed class FakeAudioSource : IAudioSource
         }
     }
 
-    public void Dispose() => Stop();
+    private double PrebufferMillisecondsFor(RecordingSourceKind kind) => kind switch
+    {
+        RecordingSourceKind.System => _options.SystemPrebufferMilliseconds,
+        RecordingSourceKind.Application => _options.ApplicationPrebufferMilliseconds,
+        RecordingSourceKind.Microphone => _options.MicrophonePrebufferMilliseconds,
+        _ => 0,
+    };
+
+    public void Dispose()
+    {
+        DisposeCount++;
+        Stop();
+    }
 }

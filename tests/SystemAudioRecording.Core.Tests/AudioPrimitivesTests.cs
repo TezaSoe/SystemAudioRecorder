@@ -118,6 +118,155 @@ public class AudioPrimitivesTests
     }
 
     [Fact]
+    public void DriftCorrector_BurstyDeliveryDropsAndTimestampSlips_KeepTonePitchExact()
+    {
+        long frequency = Stopwatch.Frequency;
+        const int sampleRate = 48_000;
+        var corrector = new DriftCorrector(sampleRate);
+        var resampler = new StreamingResampler();
+        long startTicks = 3_000_000_000;
+        const int blockFrames = 480; // 10 ms
+        const int totalBlocks = 800; // 8 s
+        long framePosition = 0;
+        long timestampTicks = startTicks;
+        long inputFrame = 0;
+        var input = new float[blockFrames * 2];
+        var output = new float[blockFrames * 2];
+        var resampled = new float[(blockFrames + 8) * 2];
+        var producedSamples = new List<float>(totalBlocks * blockFrames * 2);
+
+        for (int block = 0; block < totalBlocks; block++)
+        {
+            int frames = blockFrames;
+            long timestampAdvanceTicks = (long)(0.01 * frequency);
+            long frameAdvance = blockFrames;
+
+            // A 5 ms timestamp slip at 0.4 s makes the cumulative frame/timestamp ratio 1.005 at
+            // 1 s, which used to latch as a 0.5% clock skew and detune the tone to 995 Hz.
+            if (block == 40)
+                timestampAdvanceTicks -= (long)(0.005 * frequency);
+            // A dropped chunk shows up as a timestamp gap over one delivered block.
+            if (block == 150)
+                timestampAdvanceTicks += (long)(0.02 * frequency);
+            // A dropped block shows up as a frame-position skip for the same timestamp span.
+            if (block == 250)
+                frameAdvance += blockFrames;
+            // A burst delivers two blocks 2 ms apart, then the next one 18 ms later.
+            if (block == 320)
+                timestampAdvanceTicks = (long)(0.002 * frequency);
+            if (block == 321)
+                timestampAdvanceTicks = (long)(0.018 * frequency);
+            // A repeated timestamp (slip to zero interval) followed by a catch-up interval.
+            if (block == 450)
+                timestampAdvanceTicks = 0;
+            if (block == 451)
+                timestampAdvanceTicks = (long)(0.02 * frequency);
+
+            timestampTicks += timestampAdvanceTicks;
+            framePosition += frameAdvance;
+
+            for (int i = 0; i < frames; i++, inputFrame++)
+            {
+                float value = (float)(Math.Sin(2 * Math.PI * 1000 * inputFrame / sampleRate) * 0.4);
+                input[i * 2] = value;
+                input[i * 2 + 1] = value;
+            }
+
+            double correction = corrector.Update(framePosition, timestampTicks, frequency);
+            int produced = resampler.Process(input, frames, correction, resampled);
+            producedSamples.AddRange(resampled.AsSpan(0, produced * 2).ToArray());
+        }
+
+        double measured = MeasurePitch(producedSamples.ToArray(), 2.0, 7.0, sampleRate);
+        Assert.InRange(measured, 999.5, 1000.5); // 0.05% of 1000 Hz
+        Assert.InRange(corrector.EstimatedSkew, 0.9995, 1.0005);
+    }
+
+    [Theory]
+    [InlineData(1.001)]
+    [InlineData(0.999)]
+    public void DriftCorrector_RealClockDifference_IsCorrectedOverTime(double sourceSkew)
+    {
+        long frequency = Stopwatch.Frequency;
+        const int sampleRate = 48_000;
+        var corrector = new DriftCorrector(sampleRate);
+        var resampler = new StreamingResampler();
+        long startTicks = 7_000_000_000;
+        const int nominalBlockFrames = 480; // 10 ms
+        const int totalBlocks = 2000; // 20 s
+        long framePosition = 0;
+        long inputFrame = 0;
+        var input = new float[(nominalBlockFrames + 8) * 2];
+        var resampled = new float[(nominalBlockFrames + 16) * 2];
+        var producedSamples = new List<float>(totalBlocks * nominalBlockFrames * 2);
+        double previousSkew = 1.0;
+
+        for (int block = 0; block < totalBlocks; block++)
+        {
+            long targetFrame = (long)Math.Round((block + 1) * (double)nominalBlockFrames * sourceSkew);
+            int frames = (int)(targetFrame - framePosition);
+            framePosition = targetFrame;
+            long timestampTicks = startTicks + (long)((block + 1) * 0.01 * frequency);
+
+            // A 1000 Hz tone in real time; the source's sample clock runs at sampleRate * sourceSkew.
+            for (int i = 0; i < frames; i++, inputFrame++)
+            {
+                float value = (float)(Math.Sin(2 * Math.PI * 1000 * inputFrame / (sampleRate * sourceSkew)) * 0.4);
+                input[i * 2] = value;
+                input[i * 2 + 1] = value;
+            }
+
+            double correction = corrector.Update(framePosition, timestampTicks, frequency);
+            double skew = corrector.EstimatedSkew;
+            if (block < 498)
+                Assert.Equal(1.0, skew); // no correction before the minimum measurement window
+            // The correction must approach the real skew gradually, never overshoot it.
+            Assert.True(skew >= Math.Min(1.0, sourceSkew) - 0.0001 && skew <= Math.Max(1.0, sourceSkew) + 0.0001,
+                $"Bogus estimate {skew} for real skew {sourceSkew} at block {block}.");
+            Assert.True(Math.Abs(skew - previousSkew) <= 0.0002,
+                $"Skew jumped from {previousSkew} to {skew} in one update at block {block}; correction must change gradually.");
+            previousSkew = skew;
+
+            int produced = resampler.Process(input, frames, correction, resampled);
+            producedSamples.AddRange(resampled.AsSpan(0, produced * 2).ToArray());
+        }
+
+        Assert.True(corrector.HasEstimate);
+        Assert.InRange(corrector.EstimatedSkew, sourceSkew - 0.0002, sourceSkew + 0.0002);
+        double measured = MeasurePitch(producedSamples.ToArray(), 12.0, 19.0, sampleRate);
+        Assert.InRange(measured, 999.5, 1000.5); // 0.05% of 1000 Hz
+        double expectedFrames = 20.0 * sampleRate;
+        double producedFrames = producedSamples.Count / 2;
+        Assert.True(Math.Abs(producedFrames - expectedFrames) < sampleRate * 0.02,
+            $"Output had {producedFrames} frames over 20 s instead of {expectedFrames}.");
+    }
+
+    private static double MeasurePitch(float[] stereoInterleaved, double fromSeconds, double toSeconds, int sampleRate)
+    {
+        int start = (int)(fromSeconds * sampleRate);
+        int end = Math.Min(stereoInterleaved.Length / 2, (int)(toSeconds * sampleRate));
+        double firstCrossing = double.NaN;
+        double lastCrossing = double.NaN;
+        int crossings = 0;
+        for (int i = start + 1; i < end; i++)
+        {
+            float previous = stereoInterleaved[(i - 1) * 2];
+            float current = stereoInterleaved[i * 2];
+            if (previous <= 0 && current > 0)
+            {
+                double crossing = (i - 1) + (double)(-previous) / (current - previous);
+                if (double.IsNaN(firstCrossing))
+                    firstCrossing = crossing;
+                lastCrossing = crossing;
+                crossings++;
+            }
+        }
+
+        Assert.True(crossings > 10, $"Too few zero crossings ({crossings}).");
+        return (crossings - 1) * sampleRate / (lastCrossing - firstCrossing);
+    }
+
+    [Fact]
     public void TimelineAligner_InsertsSilenceForGapsAndTrimsWhenAhead()
     {
         const long frequency = 1_000; // simplify: 1 tick = 1 ms, 48 frames/ms
