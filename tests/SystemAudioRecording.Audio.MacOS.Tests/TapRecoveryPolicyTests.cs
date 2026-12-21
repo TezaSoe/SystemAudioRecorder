@@ -5,121 +5,83 @@ namespace SystemAudioRecording.Audio.MacOS.Tests;
 
 public class TapRecoveryPolicyTests
 {
-    private const long Frequency = 1000; // 1 tick = 1 ms, keeps the arithmetic readable
+    // Stopwatch frequency 1000 Hz: 1 tick = 1 ms, keeps the arithmetic readable.
+    private const long Frequency = 1000;
 
     private static TapRecoveryPolicy Create() => new(
-        zeroAfterDeviceChangeSeconds: 0.75,
-        noAudioAfterDeviceChangeSeconds: 2.0,
-        stallSeconds: 5.0,
+        settleAfterDeviceChangeSeconds: 0.75,
         minRecreateIntervalSeconds: 1.5,
-        maxRecreatesPerMinute: 5,
+        maxRecreatesPerMinute: 3,
         stopwatchFrequency: Frequency);
 
     [Fact]
-    public void FirstOutputObservation_IsNotAChange()
+    public void First_observed_output_uid_only_sets_the_baseline()
     {
         TapRecoveryPolicy policy = Create();
         Assert.False(policy.ObserveDefaultOutput("BuiltInSpeaker", 0));
         Assert.False(policy.ObserveDefaultOutput("BuiltInSpeaker", 500));
         Assert.False(policy.HasPendingDeviceChange);
-        Assert.True(policy.ObserveDefaultOutput("AirPods", 1000));
+        Assert.Equal(RecoveryAction.None, policy.Evaluate(10_000));
+    }
+
+    [Fact]
+    public void Real_output_device_change_recreates_the_tap_once()
+    {
+        TapRecoveryPolicy policy = Create();
+        policy.ObserveDefaultOutput("BuiltInSpeaker", 0);
+        Assert.True(policy.ObserveDefaultOutput("Headphones", 100));
         Assert.True(policy.HasPendingDeviceChange);
-    }
+        Assert.Equal(RecoveryAction.None, policy.Evaluate(100));
+        Assert.Equal(RecoveryAction.None, policy.Evaluate(500));
+        Assert.Equal(RecoveryAction.Recreate, policy.Evaluate(900));
 
-    [Fact]
-    public void ZeroTapAfterDeviceChange_IsRecreatedOnceZerosLastLongEnough()
-    {
-        TapRecoveryPolicy policy = Create();
-        policy.ObserveDefaultOutput("Speakers", 0);
-        policy.ObserveBlock(allZero: false, frames: 480, sampleRate: 48000, nowTicks: 100);
-        policy.ObserveDefaultOutput("Headphones", 1000);
-
-        policy.ObserveBlock(allZero: true, frames: 24000, sampleRate: 48000, nowTicks: 1500); // 0.5 s zeros
-        Assert.Equal(RecoveryAction.None, policy.Evaluate(1500));
-
-        policy.ObserveBlock(allZero: true, frames: 14400, sampleRate: 48000, nowTicks: 1800); // +0.3 s = 0.8 s
-        Assert.Equal(RecoveryAction.Recreate, policy.Evaluate(1800));
+        policy.NotifyRecreated(900);
         Assert.False(policy.HasPendingDeviceChange);
-        Assert.Equal(RecoveryAction.None, policy.Evaluate(1900));
+        Assert.Equal(RecoveryAction.None, policy.Evaluate(1200));
+        Assert.Equal(RecoveryAction.None, policy.Evaluate(60_000));
     }
 
     [Fact]
-    public void AudibleAudioAfterDeviceChange_DoesNotRecreate()
+    public void Silence_and_zero_buffers_never_trigger_recovery()
     {
         TapRecoveryPolicy policy = Create();
-        policy.ObserveDefaultOutput("Speakers", 0);
-        policy.ObserveDefaultOutput("Headphones", 1000);
-        for (long t = 1100; t <= 5000; t += 100)
-        {
-            policy.ObserveBlock(allZero: false, frames: 4800, sampleRate: 48000, nowTicks: t);
+        policy.ObserveDefaultOutput("BuiltInSpeaker", 0);
+        for (long t = 100; t <= 120_000; t += 250)
             Assert.Equal(RecoveryAction.None, policy.Evaluate(t));
-        }
     }
 
     [Fact]
-    public void NoBlocksAfterDeviceChange_TriggersRecreateAfterNoAudioTimeout()
+    public void Repeated_device_changes_are_rate_limited_and_then_give_up()
     {
         TapRecoveryPolicy policy = Create();
-        policy.ObserveDefaultOutput("Speakers", 0);
-        for (long t = 0; t <= 9000; t += 1000)
-        {
-            policy.ObserveBlock(allZero: false, frames: 4800, sampleRate: 48000, nowTicks: t);
-            Assert.Equal(RecoveryAction.None, policy.Evaluate(t));
-        }
-        // The output device changes and the tap goes completely quiet (not even zero buffers arrive).
-        policy.ObserveDefaultOutput("Headphones", 10_000);
-        Assert.Equal(RecoveryAction.None, policy.Evaluate(11_500));
-        Assert.Equal(RecoveryAction.Recreate, policy.Evaluate(12_100));
-    }
-
-    [Fact]
-    public void TapThatStopsDeliveringBlocks_IsRecreated()
-    {
-        TapRecoveryPolicy policy = Create();
-        policy.ObserveDefaultOutput("Speakers", 0);
-        policy.ObserveBlock(allZero: true, frames: 4800, sampleRate: 48000, nowTicks: 1000);
-        Assert.Equal(RecoveryAction.None, policy.Evaluate(5000));
-        Assert.Equal(RecoveryAction.Recreate, policy.Evaluate(6001));
-    }
-
-    [Fact]
-    public void RecreateIsThrottled_AndGivesUpAfterTooManyInAMinute()
-    {
-        TapRecoveryPolicy policy = Create();
+        policy.ObserveDefaultOutput("A", 0);
         long t = 0;
-        policy.ObserveDefaultOutput("A", t);
-        policy.ObserveBlock(allZero: false, frames: 480, sampleRate: 48000, nowTicks: t);
-
-        // First recreate at t = 10 s after zeros.
-        policy.ObserveDefaultOutput("B", 1000);
-        policy.ObserveBlock(allZero: true, frames: 48000, sampleRate: 48000, nowTicks: 2000);
-        Assert.Equal(RecoveryAction.Recreate, policy.Evaluate(2000));
-        policy.NotifyRecreated(2000);
-
-        // A second device change 0.5 s later with zeros is throttled...
-        policy.ObserveDefaultOutput("C", 2500);
-        policy.ObserveBlock(allZero: true, frames: 48000, sampleRate: 48000, nowTicks: 2600);
-        Assert.Equal(RecoveryAction.None, policy.Evaluate(2600));
-        // ...until the minimum interval has passed; the pending zeros still count.
-        Assert.Equal(RecoveryAction.Recreate, policy.Evaluate(3600));
-        policy.NotifyRecreated(3600);
-
-        // Three more recreates within the minute are allowed, the sixth is refused.
-        int successful = 0;
-        RecoveryAction last = RecoveryAction.Recreate;
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < 3; i++)
         {
-            t = 5200 + i * 2000;
-            policy.ObserveDefaultOutput($"D{i}", t - 1500);
-            policy.ObserveBlock(allZero: true, frames: 96000, sampleRate: 48000, nowTicks: t);
-            last = policy.Evaluate(t);
-            if (last == RecoveryAction.Recreate)
-            {
-                successful++;
-                policy.NotifyRecreated(t);
-            }
+            t += 1000;
+            Assert.True(policy.ObserveDefaultOutput($"Device{i}", t));
+            long recreateAt = t + 800;
+            Assert.Equal(RecoveryAction.Recreate, policy.Evaluate(recreateAt));
+            policy.NotifyRecreated(recreateAt);
+            t = recreateAt;
         }
-        Assert.Equal(3, successful);
-        Assert.Equal(RecoveryAction.GiveUp, last);
+
+        t += 1000;
+        Assert.True(policy.ObserveDefaultOutput("DeviceFinal", t));
+        Assert.Equal(RecoveryAction.GiveUp, policy.Evaluate(t + 800));
+    }
+
+    [Fact]
+    public void Device_change_within_min_interval_waits_instead_of_recreating_twice()
+    {
+        TapRecoveryPolicy policy = Create();
+        policy.ObserveDefaultOutput("A", 0);
+        Assert.True(policy.ObserveDefaultOutput("B", 100));
+        Assert.Equal(RecoveryAction.Recreate, policy.Evaluate(900));
+        policy.NotifyRecreated(900);
+
+        Assert.True(policy.ObserveDefaultOutput("C", 1000));
+        Assert.Equal(RecoveryAction.None, policy.Evaluate(1800));
+        Assert.Equal(RecoveryAction.Recreate, policy.Evaluate(2500));
     }
 }

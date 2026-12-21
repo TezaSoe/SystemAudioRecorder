@@ -387,4 +387,142 @@ public class RecordingEngineTests
             await engine.DisposeAsync();
         }
     }
+
+    [Fact]
+    public async Task MacA1_SourceWithNoCallbacksForSeveralSeconds_ThenRealAudio_KeepsFullLengthAndPlacesAudioAtCaptureTime()
+    {
+        using var folder = new TempFolder();
+        const int delayMs = 1500;
+        var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(
+            SystemToneHz: 440, MicrophoneToneHz: 220, Amplitude: 0.4,
+            InitialDelayMilliseconds: delayMs));
+        var engine = new RecordingEngine(backend, new AudioConversionService(), silenceSeconds: 10);
+        var messages = new List<RecordingMessage>();
+        engine.Message += messages.Add;
+        RecordingStatus? latest = null;
+        engine.StatusUpdated += s => latest = s;
+        try
+        {
+            await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
+                new RecordingSourceRequest(RecordingSourceKind.System),
+                new RecordingSourceRequest(RecordingSourceKind.Microphone)));
+
+            // No audio block has arrived yet, but the recording is already running and its clock advances.
+            await Task.Delay(1000);
+            Assert.Equal(RecordingState.Recording, engine.State);
+            Assert.NotNull(latest);
+            Assert.True(latest!.Elapsed.TotalSeconds >= 0.8, $"Elapsed was only {latest.Elapsed.TotalSeconds:0.00} s before any callbacks arrived.");
+
+            await Task.Delay(delayMs + 1100);
+            Assert.Equal(RecordingState.Recording, engine.State);
+            RecordingResult result = await engine.StopAsync();
+
+            Assert.True(result.Succeeded, result.Message);
+            Assert.DoesNotContain(messages, m => m.Text.Contains("stopped", StringComparison.OrdinalIgnoreCase) || m.Text.Contains("recovered", StringComparison.OrdinalIgnoreCase));
+            string systemPath = Assert.Single(result.OutputPaths, p => p.Contains("_system"));
+            string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
+            using var systemReader = new WavReader(systemPath);
+            using var micReader = new WavReader(micPath);
+
+            Assert.InRange(systemReader.Duration.TotalSeconds, 3.2, 3.9);
+            Assert.InRange(micReader.Duration.TotalSeconds, 3.2, 3.9);
+            Assert.True(Math.Abs(systemReader.FrameCount - micReader.FrameCount) / 48.0 < 50,
+                "System and microphone tracks must have the same length.");
+
+            float[] system = systemReader.ReadAllForTests();
+            float[] mic = micReader.ReadAllForTests();
+            // Before the delayed audio arrives the file must be silence, and the real audio must stay at its capture time.
+            Assert.True(TestAudio.AmplitudeAt(system.AsSpan(0, 48_000 * 2), 440) < 0.02, "System track had audio before the source produced anything.");
+            Assert.True(TestAudio.AmplitudeAt(mic.AsSpan(0, 48_000 * 2), 220) < 0.02, "Microphone track had audio before the source produced anything.");
+            ReadOnlySpan<float> systemAudio = system.AsSpan((int)(1.9 * 48_000) * 2, (int)(0.4 * 48_000) * 2);
+            ReadOnlySpan<float> micAudio = mic.AsSpan((int)(1.9 * 48_000) * 2, (int)(0.4 * 48_000) * 2);
+            Assert.InRange(TestAudio.AmplitudeAt(systemAudio, 440), 0.3, 0.5);
+            Assert.InRange(TestAudio.AmplitudeAt(micAudio, 220), 0.3, 0.5);
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task MacA1_AllZeroBuffers_AreRecordedAsSilenceWithoutStoppingOrWarningOfLostAudio()
+    {
+        using var folder = new TempFolder();
+        var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(Silent: true));
+        var engine = new RecordingEngine(backend, new AudioConversionService(), silenceSeconds: 10, zeroSignalSeconds: 10);
+        var messages = new List<RecordingMessage>();
+        engine.Message += messages.Add;
+        try
+        {
+            await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
+                new RecordingSourceRequest(RecordingSourceKind.System),
+                new RecordingSourceRequest(RecordingSourceKind.Microphone)));
+            await Task.Delay(1200);
+            Assert.Equal(RecordingState.Recording, engine.State);
+            RecordingResult result = await engine.StopAsync();
+
+            Assert.True(result.Succeeded, result.Message);
+            Assert.DoesNotContain(messages, m => m.Text.Contains("stopped", StringComparison.OrdinalIgnoreCase) || m.Text.Contains("recovered", StringComparison.OrdinalIgnoreCase));
+            foreach (string path in result.OutputPaths)
+            {
+                using var reader = new WavReader(path);
+                Assert.InRange(reader.Duration.TotalSeconds, 1.0, 1.8);
+                float[] samples = reader.ReadAllForTests();
+                Assert.All(samples, s => Assert.Equal(0f, s));
+            }
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task MacA2_TapAndMicrophoneWithDifferentCaptureLatencies_AlignWithin50MsWithMicrophoneNotEarlier()
+    {
+        using var folder = new TempFolder();
+        var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(
+            SystemToneHz: 440, MicrophoneToneHz: 220, Amplitude: 0.5,
+            SystemPrebufferMilliseconds: 300, MicrophonePrebufferMilliseconds: 10,
+            PulseIntervalMilliseconds: 500, PulseMilliseconds: 5));
+        var engine = new RecordingEngine(backend, new AudioConversionService(), silenceSeconds: 10);
+        try
+        {
+            await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
+                new RecordingSourceRequest(RecordingSourceKind.System),
+                new RecordingSourceRequest(RecordingSourceKind.Microphone)));
+            await Task.Delay(2300);
+            RecordingResult result = await engine.StopAsync();
+
+            Assert.True(result.Succeeded, result.Message);
+            string systemPath = Assert.Single(result.OutputPaths, p => p.Contains("_system"));
+            string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
+
+            static long FirstPulseFrame(string path)
+            {
+                using var reader = new WavReader(path);
+                float[] samples = reader.ReadAllForTests();
+                for (int frame = 0; frame < samples.Length / 2; frame++)
+                {
+                    if (Math.Abs(samples[frame * 2]) > 0.1f)
+                        return frame;
+                }
+                return -1;
+            }
+
+            long systemOnset = FirstPulseFrame(systemPath);
+            long micOnset = FirstPulseFrame(micPath);
+            Assert.True(systemOnset >= 0, "System track has no pulse.");
+            Assert.True(micOnset >= 0, "Microphone track has no pulse.");
+
+            double offsetMs = (micOnset - systemOnset) / 48.0;
+            Assert.True(Math.Abs(offsetMs) < 50, $"System and microphone pulses are {offsetMs:0.0} ms apart (system {systemOnset / 48.0:0} ms, mic {micOnset / 48.0:0} ms).");
+            Assert.True(offsetMs >= -2, $"Microphone pulse ({micOnset / 48.0:0} ms) is earlier than the system pulse ({systemOnset / 48.0:0} ms).");
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+    }
 }
