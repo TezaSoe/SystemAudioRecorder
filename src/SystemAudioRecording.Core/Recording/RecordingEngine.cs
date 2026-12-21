@@ -19,6 +19,9 @@ public sealed class RecordingEngine : IAsyncDisposable
     private readonly Func<DateTimeOffset> _now;
     public const long DefaultLowDiskWarnBytes = 200L * 1024 * 1024;
     public const long DefaultLowDiskStopBytes = 20L * 1024 * 1024;
+    private const int IdlePaddingLagMilliseconds = 400;
+    private const int ArrivalLagMarginFrames = 2400;
+    private const long MaxArrivalLagFrames = 2 * AppConstants.SampleRate;
 
     private readonly double _silenceSeconds;
     private readonly double _zeroSignalSeconds;
@@ -475,6 +478,7 @@ public sealed class RecordingEngine : IAsyncDisposable
                 {
                     foreach (TrackSession track in session.Tracks)
                         ProcessAvailable(track, session);
+                    PadTracksAlongClock(session);
                 }
 
                 PublishStatusIfDue(session, force: false);
@@ -530,10 +534,22 @@ public sealed class RecordingEngine : IAsyncDisposable
         var started = new List<TrackSession>();
         try
         {
+            // All tracks share one anchor on the recording clock. A block is placed by its capture
+            // timestamp relative to that anchor, so sources with different delivery latencies (the
+            // macOS tap buffers ~0.3 s, the microphone ~0.01 s) still line up.
+            long anchorTicks = Stopwatch.GetTimestamp();
+            session.SegmentAnchorTicks = anchorTicks;
+            session.SegmentStartElapsed = session.Clock.Elapsed;
             foreach (TrackSession track in session.Tracks)
             {
                 track.SegmentStartFrame = track.Writer.FrameCount;
-                track.NeedRebase = true;
+                track.NeedRebase = false;
+                track.LastTimestampTicks = long.MinValue;
+                track.SegmentArrivalLagFrames = 0;
+                track.IdlePaddedFrames = 0;
+                track.Resampler.Reset();
+                track.Drift.Reset();
+                track.Aligner.Rebase(track.Writer.FrameCount, anchorTicks);
                 track.Source.Start(track.Ring);
                 started.Add(track);
             }
@@ -561,7 +577,8 @@ public sealed class RecordingEngine : IAsyncDisposable
 
     private static void AlignSegmentEnds(Session session)
     {
-        long targetFrames = 0;
+        long segmentFrames = (long)Math.Round((session.Clock.Elapsed - session.SegmentStartElapsed).TotalSeconds * AppConstants.SampleRate);
+        long targetFrames = Math.Max(0, segmentFrames);
         foreach (TrackSession track in session.Tracks)
         {
             long added = Math.Max(0, track.Writer.FrameCount - track.SegmentStartFrame);
@@ -576,6 +593,7 @@ public sealed class RecordingEngine : IAsyncDisposable
             {
                 int chunk = (int)Math.Min(missing, 48_000);
                 track.Writer.WriteSilence(chunk);
+                track.Aligner.AdvanceTo(track.Writer.FrameCount);
                 missing -= chunk;
             }
         }
@@ -664,7 +682,17 @@ public sealed class RecordingEngine : IAsyncDisposable
             if (session.IsPaused)
                 continue;
 
-            if (track.NeedRebase || block.TimestampTicks < track.LastTimestampTicks)
+            track.IdlePaddedFrames = 0;
+            long arrivalTicks = Stopwatch.GetTimestamp() - block.TimestampTicks;
+            if (arrivalTicks > 0)
+            {
+                long arrivalLagFrames = arrivalTicks * AppConstants.SampleRate / Stopwatch.Frequency;
+                arrivalLagFrames = Math.Min(arrivalLagFrames, MaxArrivalLagFrames);
+                if (arrivalLagFrames > track.SegmentArrivalLagFrames)
+                    track.SegmentArrivalLagFrames = arrivalLagFrames;
+            }
+
+            if (block.TimestampTicks < track.LastTimestampTicks)
             {
                 track.Aligner.Rebase(track.Writer.FrameCount, block.TimestampTicks);
                 track.Drift.Reset();
@@ -700,12 +728,54 @@ public sealed class RecordingEngine : IAsyncDisposable
             if (level.Rms > 0.0005f)
                 track.SilenceWarningIssued = false;
             if (!track.SilenceWarningIssued && track.Silence.Update(level, Stopwatch.GetTimestamp()))
+                IssueSilenceWarning(track);
+        }
+    }
+
+    private void IssueSilenceWarning(TrackSession track)
+    {
+        if (track.SilenceWarningIssued)
+            return;
+        track.SilenceWarningIssued = true;
+        string text = track.Kind == RecordingSourceKind.Microphone
+            ? $"No audio has been detected from {track.DisplayName} for about {_silenceSeconds:0} seconds. " +
+              "Check that the right microphone is selected and not muted, check microphone permission in System Settings, or choose another microphone in Settings."
+            : $"No audio has been detected from {track.DisplayName} for about {_silenceSeconds:0} seconds. " +
+              "Nothing may be playing, recording permission may have been denied, or the content may be protected (DRM).";
+        Message?.Invoke(new RecordingMessage(text, true, track.Kind));
+    }
+
+    /// <summary>
+    /// Keeps every active track moving along the shared recording clock even when its source delivers
+    /// nothing (for example a macOS tap while nothing is playing). Padding stays behind the clock by
+    /// the observed delivery lag so late, timestamped blocks are still placed at the right position.
+    /// </summary>
+    private void PadTracksAlongClock(Session session)
+    {
+        long now = Stopwatch.GetTimestamp();
+        long elapsedTicks = now - session.SegmentAnchorTicks;
+        long segmentFrames = (long)Math.Round(elapsedTicks / (double)Stopwatch.Frequency * AppConstants.SampleRate);
+        long idleLagFrames = AppConstants.SampleRate * IdlePaddingLagMilliseconds / 1000;
+        long silenceFramesThreshold = (long)Math.Round(_silenceSeconds * AppConstants.SampleRate);
+        foreach (TrackSession track in session.Tracks)
+        {
+            long lagFrames = Math.Max(idleLagFrames, track.SegmentArrivalLagFrames + ArrivalLagMarginFrames);
+            long target = track.SegmentStartFrame + Math.Max(0, segmentFrames - lagFrames);
+            long padded = target - track.Writer.FrameCount;
+            if (padded <= 0)
+                continue;
+            long missing = padded;
+            while (missing > 0)
             {
-                track.SilenceWarningIssued = true;
-                Message?.Invoke(new RecordingMessage(
-                    $"No audio has been detected from {track.DisplayName} for about {_silenceSeconds:0} seconds. " +
-                    "Nothing may be playing, recording permission may have been denied, or the content may be protected (DRM).", true));
+                int chunk = (int)Math.Min(missing, AppConstants.SampleRate);
+                track.Writer.WriteSilence(chunk);
+                missing -= chunk;
             }
+
+            track.Aligner.AdvanceTo(track.Writer.FrameCount);
+            track.IdlePaddedFrames += padded;
+            if (!track.SilenceWarningIssued && track.IdlePaddedFrames >= silenceFramesThreshold)
+                IssueSilenceWarning(track);
         }
     }
 
@@ -914,6 +984,8 @@ public sealed class RecordingEngine : IAsyncDisposable
         public volatile bool StopRequested;
         public volatile bool IsPaused;
         public string? FaultMessage { get; set; }
+        public long SegmentAnchorTicks;
+        public TimeSpan SegmentStartElapsed;
         public long LastStatusTicks;
         public long LastDiskCheckTicks;
         public bool DiskWarningIssued;
@@ -934,6 +1006,7 @@ public sealed class RecordingEngine : IAsyncDisposable
 
         public string Key { get; }
         public string DisplayName { get; }
+        public RecordingSourceKind Kind => Source.Kind;
         public IAudioSource Source { get; }
         public WavWriter Writer { get; }
         public CaptureRingBuffer Ring { get; }
@@ -944,12 +1017,15 @@ public sealed class RecordingEngine : IAsyncDisposable
         public float[] RawScratch { get; init; } = [];
         public float[] StereoScratch { get; init; } = [];
         public float[] ResampleScratch { get; init; } = [];
-        public bool NeedRebase { get; set; } = true;
+        public bool NeedRebase { get; set; }
         public long SegmentStartFrame { get; set; }
         public bool SilenceWarningIssued { get; set; }
         public double ZeroSignalSeconds { get; set; }
         public bool IsZeroSignal { get; set; }
+        public bool ZeroWarningIssued { get; set; }
         public long LastTimestampTicks { get; set; } = long.MinValue;
+        public long SegmentArrivalLagFrames { get; set; }
+        public long IdlePaddedFrames { get; set; }
         public LevelReading LastLevel { get; set; }
     }
 }
