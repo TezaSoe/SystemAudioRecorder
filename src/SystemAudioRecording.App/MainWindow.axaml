@@ -34,7 +34,7 @@
         </Border>
 
         <ScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Disabled">
-            <StackPanel MaxWidth="940" Margin="20,16,20,28" Spacing="14">
+            <StackPanel MaxWidth="940" Margin="20,16,20,96" Spacing="14">
 
                 <Border Classes="banner info" IsVisible="{Binding !IsBackendSupported}">
                     <StackPanel Spacing="3">
@@ -187,6 +187,7 @@
                             </StackPanel>
 
                             <StackPanel Spacing="6" IsVisible="{Binding IsMicrophoneMode}">
+                                <TextBlock Classes="muted" TextWrapping="Wrap" Text="{Binding MicrophoneModeNotice}" FontWeight="Medium" />
                                 <TextBlock Classes="muted" Text="The microphone records speakers and your voice in one track. The system/app source and separate tracks are turned off in this mode." />
                                 <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8">
                                     <TextBlock Classes="label" Text="Microphone" />
@@ -256,14 +257,6 @@
                     <Border Classes="card">
                         <StackPanel Spacing="12">
                             <TextBlock Classes="section-title" Text="RECORDING" />
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Button Classes="transport primary" Content="Start" Command="{Binding StartCommand}" />
-                                <Button Classes="transport" Content="Pause" Command="{Binding PauseCommand}" />
-                                <Button Classes="transport" Content="Resume" Command="{Binding ResumeCommand}" />
-                                <Button Classes="transport danger" Content="Stop" Command="{Binding StopCommand}" />
-                                <TextBlock Text="{Binding StateText}" VerticalAlignment="Center" FontWeight="SemiBold" Margin="8,0,0,0" />
-                                <TextBlock Text="{Binding ElapsedText}" VerticalAlignment="Center" FontSize="16" FontWeight="SemiBold" IsVisible="{Binding IsIndicatorVisible}" Margin="4,0,0,0" />
-                            </StackPanel>
                             <TextBlock Classes="muted" Text="Get the consent of everyone being recorded before you press Start." IsVisible="{Binding IsConsentReminderVisible}" />
 
                             <ItemsControl ItemsSource="{Binding Tracks}" IsVisible="{Binding HasTracks}">
@@ -324,7 +317,7 @@
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
                                         <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12" Margin="0,4">
-                                            <CheckBox IsChecked="{Binding IsSelected}" VerticalAlignment="Center" ToolTip.Tip="Select for conversion" />
+                                            <CheckBox IsChecked="{Binding IsSelected}" VerticalAlignment="Center" ToolTip.Tip="Check to convert or delete. Play and Rename use the highlighted row." />
                                             <StackPanel Grid.Column="1" Spacing="1">
                                                 <TextBlock Text="{Binding FileName}" FontWeight="Medium" TextTrimming="CharacterEllipsis" />
                                                 <TextBlock Classes="muted" Text="{Binding DateText}" />
@@ -528,6 +521,63 @@
                     </Border>
 
                     <Border Classes="card">
+                        <StackPanel Spacing="10">
+                            <TextBlock Classes="section-title" Text="DEFAULT SOURCES" />
+                            <TextBlock Classes="muted" TextWrapping="Wrap" Text="These choices are remembered and used the next time you press Start." />
+                            <StackPanel Spacing="4">
+                                <TextBlock Classes="label" Text="Speaker capture mode" />
+                                <RadioButton GroupName="SettingsSpeakerMode" IsChecked="{Binding IsSystemAudioModeSelected}">
+                                    <TextBlock Text="System audio (loopback)" />
+                                </RadioButton>
+                                <RadioButton GroupName="SettingsSpeakerMode" IsChecked="{Binding IsMicrophoneModeSelected}">
+                                    <TextBlock Text="Microphone (acoustic)" />
+                                </RadioButton>
+                                <TextBlock Classes="muted" TextWrapping="Wrap" Text="{Binding MicrophoneModeNotice}" IsVisible="{Binding IsMicrophoneMode}" />
+                            </StackPanel>
+                            <StackPanel Spacing="4" IsVisible="{Binding IsSystemAudioMode}">
+                                <TextBlock Classes="label" Text="Default source" />
+                                <StackPanel Orientation="Horizontal" Spacing="18">
+                                    <RadioButton GroupName="SettingsSource" Content="Whole system" IsChecked="{Binding IsScopeSystemSelected}" />
+                                    <RadioButton GroupName="SettingsSource" Content="One app" IsChecked="{Binding IsScopeApplicationSelected}" />
+                                    <RadioButton GroupName="SettingsSource" Content="None (microphone only)" IsChecked="{Binding IsScopeNoneSelected}" />
+                                </StackPanel>
+                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8" IsVisible="{Binding IsScopeApplicationSelected}">
+                                    <TextBlock Classes="label" Text="Default app" />
+                                    <ComboBox Grid.Column="1" HorizontalAlignment="Stretch"
+                                              ItemsSource="{Binding Apps}"
+                                              SelectedItem="{Binding SelectedApp}"
+                                              IsEnabled="{Binding IsAppsEnabled}"
+                                              PlaceholderText="Choose an app">
+                                        <ComboBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <TextBlock Text="{Binding Name}" />
+                                            </DataTemplate>
+                                        </ComboBox.ItemTemplate>
+                                    </ComboBox>
+                                    <Button Grid.Column="2" Content="Refresh" Command="{Binding RefreshAppsCommand}" IsEnabled="{Binding IsRefreshAppsEnabled}" />
+                                </Grid>
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <CheckBox Content="Record microphone by default" IsChecked="{Binding MicrophoneEnabled}" IsEnabled="{Binding IsMicrophoneToggleEnabled}" />
+                                </StackPanel>
+                            </StackPanel>
+                            <StackPanel Spacing="4">
+                                <TextBlock Classes="label" Text="Default microphone" />
+                                <ComboBox HorizontalAlignment="Stretch"
+                                          ItemsSource="{Binding Microphones}"
+                                          SelectedItem="{Binding SelectedMicrophone}"
+                                          IsEnabled="{Binding IsMicrophoneSelectionEnabled}"
+                                          PlaceholderText="System default microphone">
+                                    <ComboBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding Name}" />
+                                        </DataTemplate>
+                                    </ComboBox.ItemTemplate>
+                                </ComboBox>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Classes="card">
                         <StackPanel Spacing="8">
                             <TextBlock Classes="section-title" Text="ABOUT" />
                             <TextBlock Classes="muted" TextWrapping="Wrap" Text="Everything stays on this computer. The app does not use the network. While a recording is running, a red indicator stays visible in the app, in the window title and in the system tray where the desktop has one." />
@@ -538,7 +588,35 @@
             </StackPanel>
         </ScrollViewer>
 
-        <Border Grid.RowSpan="3" Background="#99000000" IsVisible="{Binding IsConsentRequired}" Padding="24">
+        <Border Grid.Row="2" VerticalAlignment="Bottom" IsVisible="{Binding IsRecordPage}" Background="{DynamicResource CardBackground}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="0,1,0,0" Padding="20,10" ZIndex="5">
+            <StackPanel MaxWidth="940" HorizontalAlignment="Center" Spacing="4">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button Classes="transport primary" Content="Start" Command="{Binding StartCommand}" />
+                    <Button Classes="transport" Content="Pause" Command="{Binding PauseCommand}" />
+                    <Button Classes="transport" Content="Resume" Command="{Binding ResumeCommand}" />
+                    <Button Classes="transport danger" Content="Stop" Command="{Binding StopCommand}" />
+                    <Button Classes="transport danger" Content="Discard" Command="{Binding RequestDiscardCommand}" IsVisible="{Binding IsDiscardAvailable}" />
+                    <TextBlock Text="{Binding StateText}" VerticalAlignment="Center" FontWeight="SemiBold" Margin="8,0,0,0" />
+                    <TextBlock Text="{Binding ElapsedText}" VerticalAlignment="Center" FontSize="16" FontWeight="SemiBold" IsVisible="{Binding IsIndicatorVisible}" Margin="4,0,0,0" />
+                </StackPanel>
+                <TextBlock Classes="muted" Text="Get the consent of everyone being recorded before you press Start." IsVisible="{Binding IsConsentReminderVisible}" />
+            </StackPanel>
+        </Border>
+
+        <Border Grid.RowSpan="3" Background="#99000000" IsVisible="{Binding IsDiscardConfirmationVisible}" Padding="24" ZIndex="20">
+            <Border Classes="card" MaxWidth="520" VerticalAlignment="Center" HorizontalAlignment="Center" Padding="26,22">
+                <StackPanel Spacing="12">
+                    <TextBlock FontSize="18" FontWeight="SemiBold" Text="Discard this recording?" />
+                    <TextBlock TextWrapping="Wrap" Text="This cannot be undone. The recording stops now and its files are deleted." />
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button Classes="danger" Content="Stop and delete recording" Command="{Binding ConfirmDiscardCommand}" />
+                        <Button Content="Cancel" Command="{Binding CancelDiscardCommand}" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+        </Border>
+
+        <Border Grid.RowSpan="3" Background="#99000000" IsVisible="{Binding IsConsentRequired}" Padding="24" ZIndex="20">
             <Border Classes="card" MaxWidth="520" VerticalAlignment="Center" HorizontalAlignment="Center" Padding="26,22">
                 <StackPanel Spacing="12">
                     <TextBlock FontSize="18" FontWeight="SemiBold" Text="Before you record" />

@@ -24,15 +24,27 @@ public sealed record FakeBackendOptions(
     int? MicrophoneInitialDelayMilliseconds = null,
     int SystemStartBlocksMilliseconds = 0,
     int MicrophoneStartBlocksMilliseconds = 0,
+    int SystemFirstDeliveryDelayMilliseconds = 0,
     int PulseIntervalMilliseconds = 0,
-    int PulseMilliseconds = 5);
+    int PulseMilliseconds = 5,
+    bool? SystemSilent = null,
+    bool? MicrophoneSilent = null,
+    Action<RecordingSourceKind>? OnStartEntered = null,
+    System.Collections.Concurrent.ConcurrentQueue<RecordingSourceKind>? StartOrder = null);
 
 /// <summary>Deterministic tone generator used by automated tests; it is never selected by the desktop app.</summary>
-public sealed class FakeAudioCaptureBackend : IAudioCaptureBackend
+public sealed class FakeAudioCaptureBackend : IAudioCaptureBackend, IAppChangeNotifier
 {
     private readonly FakeBackendOptions _options;
+    private readonly FakePulseClock _pulseClock = new();
 
     public FakeAudioCaptureBackend(FakeBackendOptions? options = null) => _options = options ?? new FakeBackendOptions();
+
+    public event Action? AppsChanged;
+
+    public void RaiseAppsChanged() => AppsChanged?.Invoke();
+
+    public IReadOnlyList<AudioAppInfo>? AppsOverride { get; set; }
 
     public string Name => "Fake audio backend";
     public BackendAvailability Availability => new(true, null);
@@ -44,9 +56,10 @@ public sealed class FakeAudioCaptureBackend : IAudioCaptureBackend
 
     public Task<IReadOnlyList<AudioAppInfo>> GetActiveAppsAsync(CancellationToken cancellationToken = default)
     {
-        IReadOnlyList<AudioAppInfo> apps = ApplicationAvailable
-            ? [new AudioAppInfo("fake-a", "Fake Player A", "fake-player-a", 101, true), new AudioAppInfo("fake-b", "Fake Player B", "fake-player-b", 102, true)]
-            : [];
+        IReadOnlyList<AudioAppInfo> apps = AppsOverride
+            ?? (ApplicationAvailable
+                ? [new AudioAppInfo("fake-a", "Fake Player A", "fake-player-a", 101, true), new AudioAppInfo("fake-b", "Fake Player B", "fake-player-b", 102, true)]
+                : []);
         return Task.FromResult(apps);
     }
 
@@ -81,7 +94,7 @@ public sealed class FakeAudioCaptureBackend : IAudioCaptureBackend
 
     private FakeAudioSource CreateSource(RecordingSourceKind kind, string id, double tone)
     {
-        var source = new FakeAudioSource(kind, id, tone, _options);
+        var source = new FakeAudioSource(kind, id, tone, _options, _pulseClock);
         CreatedSources.Add(source);
         return source;
     }
@@ -97,20 +110,43 @@ public sealed class FakeAudioCaptureBackend : IAudioCaptureBackend
     }
 }
 
+internal sealed class FakePulseClock
+{
+    private long _epochTicks;
+
+    public long EpochTicks => Interlocked.Read(ref _epochTicks);
+
+    public long StartIfNeeded()
+    {
+        long now = Stopwatch.GetTimestamp();
+        Interlocked.CompareExchange(ref _epochTicks, now, 0);
+        return EpochTicks;
+    }
+}
+
 public sealed class FakeAudioSource : IAudioSource
 {
     private readonly double _toneHz;
     private readonly FakeBackendOptions _options;
+    private readonly FakePulseClock _pulseClock;
     private readonly object _gate = new();
+    private long StartEnteredTicks;
     private CancellationTokenSource? _cancellation;
     private Task? _loop;
     private double _phase;
 
-    public FakeAudioSource(RecordingSourceKind kind, string id, double toneHz, FakeBackendOptions options)
+    internal FakeAudioSource(RecordingSourceKind kind, string id, double toneHz, FakeBackendOptions options, FakePulseClock pulseClock)
     {
         Kind = kind;
         Id = id;
-        _toneHz = options.Silent ? 0 : toneHz;
+        _pulseClock = pulseClock;
+        bool silent = kind switch
+        {
+            RecordingSourceKind.System => options.SystemSilent ?? options.Silent,
+            RecordingSourceKind.Microphone => options.MicrophoneSilent ?? options.Silent,
+            _ => options.Silent,
+        };
+        _toneHz = silent ? 0 : toneHz;
         _options = options;
         DisplayName = kind switch
         {
@@ -135,6 +171,9 @@ public sealed class FakeAudioSource : IAudioSource
         {
             if (IsRunning)
                 return;
+            StartEnteredTicks = Stopwatch.GetTimestamp();
+            _options.StartOrder?.Enqueue(Kind);
+            _options.OnStartEntered?.Invoke(Kind);
             // Models the macOS process tap, whose AudioDeviceStart blocks until audio flows.
             int startBlockMs = Kind switch
             {
@@ -177,6 +216,12 @@ public sealed class FakeAudioSource : IAudioSource
         _cancellation?.Dispose();
     }
 
+    /// <summary>Stopwatch timestamp when this source actually began delivering audio (after a blocked Start returned).</summary>
+    public long DeliveryStartedTicks { get; private set; }
+
+    /// <summary>Extra wall-clock milliseconds between the blocked Start's scheduled end and actual delivery.</summary>
+    public double DeliveryDelayMilliseconds { get; private set; }
+
     public void SimulateFault(FaultKind kind, string message, bool terminal) =>
         Faulted?.Invoke(new SourceFault(kind, message, terminal));
 
@@ -186,7 +231,14 @@ public sealed class FakeAudioSource : IAudioSource
         var buffer = new float[frames * _options.Channels];
         long firstFrame = 0;
         double frequency = _toneHz;
+        int firstDeliveryDelayMs = Kind == RecordingSourceKind.System ? _options.SystemFirstDeliveryDelayMilliseconds : 0;
+        if (firstDeliveryDelayMs > 0 && cancellationToken.WaitHandle.WaitOne(firstDeliveryDelayMs))
+            return;
+        long pulseEpochTicks = _pulseClock.StartIfNeeded();
         long startTicks = Stopwatch.GetTimestamp();
+        DeliveryStartedTicks = startTicks;
+        double elapsedSinceStartMs = (startTicks - StartEnteredTicks) * 1000.0 / Stopwatch.Frequency;
+        DeliveryDelayMilliseconds = Math.Max(0, elapsedSinceStartMs - startBlockMs);
         long intervalTicks = (long)(Stopwatch.Frequency * _options.IntervalMilliseconds / 1000.0);
         long nextTick = startTicks;
         double prebufferMs = PrebufferMillisecondsFor(Kind);
@@ -219,10 +271,11 @@ public sealed class FakeAudioSource : IAudioSource
 
             while (!cancellationToken.IsCancellationRequested)
             {
+                double epochOffsetMs = (captureStartTicks - pulseEpochTicks) * 1000.0 / Stopwatch.Frequency;
                 for (int i = 0; i < frames; i++)
                 {
                     bool pulseActive = !usePulse ||
-                        ((((firstFrame + i) / (_options.SampleRate * _options.ClockSkew) * 1000.0) - prebufferMs - 500.0) is var elapsed && elapsed >= 0 &&
+                        ((epochOffsetMs + (firstFrame + i) / (_options.SampleRate * _options.ClockSkew) * 1000.0 - 500.0) is var elapsed && elapsed >= 0 &&
                          elapsed % _options.PulseIntervalMilliseconds < _options.PulseMilliseconds);
                     float sample = frequency <= 0 || !pulseActive ? 0 : (float)(Math.Sin(_phase) * _options.Amplitude);
                     _phase += 2 * Math.PI * frequency / _options.SampleRate;

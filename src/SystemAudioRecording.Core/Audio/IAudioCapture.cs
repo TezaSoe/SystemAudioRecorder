@@ -44,6 +44,12 @@ public interface IAudioCaptureBackend
     Task<IAudioSource> CreateMicrophoneSourceAsync(string? deviceId, AudioCaptureRequest request, CancellationToken cancellationToken = default);
 }
 
+/// <summary>Backends that can tell when the set of apps playing audio changes.</summary>
+public interface IAppChangeNotifier
+{
+    event Action? AppsChanged;
+}
+
 public sealed class CaptureUnavailableException : Exception
 {
     public CaptureUnavailableException(string message) : base(message) { }
