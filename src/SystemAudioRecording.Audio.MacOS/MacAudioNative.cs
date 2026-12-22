@@ -244,6 +244,15 @@ public static unsafe class MacAudioNative
     [DllImport(LibraryName, EntryPoint = "sar_mic_dropped_frames", CallingConvention = CallingConvention.Cdecl)]
     private static extern ulong SarMicDroppedFrames(IntPtr session);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void NativeDeviceObserverCallback(IntPtr context);
+
+    [DllImport(LibraryName, EntryPoint = "sar_device_observer_start", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int SarDeviceObserverStart(NativeDeviceObserverCallback callback, IntPtr context);
+
+    [DllImport(LibraryName, EntryPoint = "sar_device_observer_stop", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void SarDeviceObserverStop();
+
     // ---------------------------------------------------------------------------------------
     // Managed-friendly wrappers
     // ---------------------------------------------------------------------------------------
@@ -434,6 +443,11 @@ public static unsafe class MacAudioNative
     }
 
     internal static void MicStop(IntPtr session) => SarMicStop(session);
+
+    internal static bool StartDeviceObserver(NativeDeviceObserverCallback callback, IntPtr context) =>
+        SarDeviceObserverStart(callback, context) == 0;
+
+    internal static void StopDeviceObserver() => SarDeviceObserverStop();
 
     internal static void MicDestroy(IntPtr session) => SarMicDestroy(session);
 

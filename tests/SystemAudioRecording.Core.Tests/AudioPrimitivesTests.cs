@@ -291,6 +291,32 @@ public class AudioPrimitivesTests
     }
 
     [Fact]
+    public async Task TimelineMixer_WritesExactlyTheLongestInputFrameCount()
+    {
+        using var folder = new TempFolder();
+        int shortFrames = 60_123;
+        int longFrames = 93_457;
+
+        async Task WriteTrack(string path, int frames, float frequency)
+        {
+            await using var writer = new WavWriter(path);
+            writer.WriteFrames(TestAudio.Tone(frequency, frames / 48_000.0, 0.3f), frames);
+            await writer.FinishAsync();
+        }
+
+        string a = folder.File("a.wav");
+        string b = folder.File("b.wav");
+        string mixed = folder.File("mixed.wav");
+        await WriteTrack(a, shortFrames, 440);
+        await WriteTrack(b, longFrames, 880);
+
+        await TimelineMixer.MixFilesAsync(new[] { a, b }, mixed);
+
+        using var reader = new WavReader(mixed);
+        Assert.Equal(longFrames, reader.FrameCount);
+    }
+
+    [Fact]
     public void CaptureRingBuffer_DropsFramesWhenFullAndCountsThem()
     {
         var ring = new CaptureRingBuffer(256, 4);

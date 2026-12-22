@@ -8,8 +8,84 @@ namespace SystemAudioRecording.Audio.MacOS;
 /// (macOS 14.2+), and a HAL input AudioUnit for microphones. On older macOS versions the backend
 /// reports itself unsupported with a clear reason instead of crashing.
 /// </summary>
-public sealed class MacOsAudioCaptureBackend : IAudioCaptureBackend
+public sealed class MacOsAudioCaptureBackend : IAudioCaptureBackend, IAppChangeNotifier, IDeviceChangeNotifier
 {
+    private readonly object _watchGate = new();
+    private Timer? _processWatcher;
+    private string? _lastSignature;
+    private MacDeviceChangeNotifier? _deviceNotifier;
+
+    public event Action? DevicesChanged
+    {
+        add => EnsureDeviceNotifier().DevicesChanged += value;
+        remove => _deviceNotifier?.DevicesChanged -= value;
+    }
+
+    private MacDeviceChangeNotifier EnsureDeviceNotifier()
+    {
+        lock (_watchGate)
+            return _deviceNotifier ??= new MacDeviceChangeNotifier();
+    }
+
+    public event Action? AppsChanged
+    {
+        add
+        {
+            lock (_watchGate)
+            {
+                _handlers += value;
+                StartWatcherIfNeeded();
+            }
+        }
+        remove
+        {
+            lock (_watchGate)
+            {
+                _handlers -= value;
+                if (_handlers is null)
+                {
+                    _processWatcher?.Dispose();
+                    _processWatcher = null;
+                }
+            }
+        }
+    }
+
+    private Action? _handlers;
+
+    private void StartWatcherIfNeeded()
+    {
+        if (_processWatcher is not null || !CheckAvailability().IsSupported)
+            return;
+        _lastSignature = ReadProcessSignature();
+        _processWatcher = new Timer(_ =>
+        {
+            string signature = ReadProcessSignature();
+            Action? handlers;
+            lock (_watchGate)
+            {
+                if (signature == _lastSignature)
+                    return;
+                _lastSignature = signature;
+                handlers = _handlers;
+            }
+            handlers?.Invoke();
+        }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
+    }
+
+    private static string ReadProcessSignature()
+    {
+        try
+        {
+            var groups = AudioProcessGrouper.Group(MacAudioNative.ListAudioProcesses(), MacAudioNative.ListRunningApps());
+            return string.Join("|", groups.Where(g => g.IsPlaying).Select(g => $"{g.Id}:{g.Name}:{g.IsPlaying}").OrderBy(s => s, StringComparer.Ordinal));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or InvalidOperationException)
+        {
+            return string.Empty;
+        }
+    }
+
     public const string BackendName = "Core Audio";
     public const string SystemSourceId = "macos-system-audio";
 
@@ -122,6 +198,7 @@ public sealed class MacOsAudioCaptureBackend : IAudioCaptureBackend
         IReadOnlyList<InputDeviceInfo> devices = MacAudioNative.ListInputDevices();
         uint nativeDeviceId = 0;
         string displayName = "Microphone";
+        string? preferredUid = null;
         if (!string.IsNullOrWhiteSpace(deviceId))
         {
             InputDeviceInfo? match = null;
@@ -139,6 +216,8 @@ public sealed class MacOsAudioCaptureBackend : IAudioCaptureBackend
             nativeDeviceId = match.Value.DeviceId;
             if (!string.IsNullOrEmpty(match.Value.Name))
                 displayName = match.Value.Name;
+            if (!string.IsNullOrEmpty(match.Value.Uid))
+                preferredUid = match.Value.Uid;
         }
         else
         {
@@ -153,7 +232,12 @@ public sealed class MacOsAudioCaptureBackend : IAudioCaptureBackend
             }
         }
 
-        IAudioSource source = CoreAudioMicrophoneSource.Create("macos-microphone", displayName, nativeDeviceId);
+        IAudioSource source = CoreAudioMicrophoneSource.Create(
+            "macos-microphone",
+            displayName,
+            nativeDeviceId,
+            preferredUid,
+            EnsureDeviceNotifier());
         return Task.FromResult(source);
     }
 }

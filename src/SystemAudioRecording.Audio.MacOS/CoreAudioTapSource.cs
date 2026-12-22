@@ -8,7 +8,10 @@ namespace SystemAudioRecording.Audio.MacOS;
 /// Whole-system or single-app capture through a Core Audio process tap (macOS 14.2+).
 /// The native audio callback fills a lock-free ring; a managed worker thread drains it into the
 /// core IAudioSink with host-time derived timestamps. When the output device changes and the tap
-/// keeps returning zeros (or nothing), the tap and its aggregate device are destroyed and recreated.
+/// keeps returning zeros (or nothing), or the tap fails, the tap and its aggregate device are
+/// recreated and restarted with a short backoff for as long as the recording runs. A failed or
+/// disconnected tap never raises a terminal fault; the recording keeps its clock and the engine
+/// fills the gap with silence.
 /// </summary>
 public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
 {
@@ -16,12 +19,17 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
     public const int MixdownMode = 1;
     private const uint HostTimeInvalidFlag = 0x1;
     private const int OutputChannels = 2;
+    private const int InitialBackoffMilliseconds = 100;
+    private const int MaxBackoffMilliseconds = 1_000;
 
     private readonly object _gate = new();
+    private readonly IMacAudioNative _native;
     private readonly int _mode;
     private readonly uint[] _objectIds;
     private readonly HostTimeConverter _hostTime;
     private readonly ZeroBufferTracker _zeroTracker = new();
+    // The worker thread owns the live native session while it runs. _session mirrors it for
+    // Status/Dispose, and is set to IntPtr.Zero under _gate before any native destroy.
     private IntPtr _session;
     private AudioStreamFormat _format;
     private Thread? _worker;
@@ -40,11 +48,13 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
         uint[] objectIds,
         IntPtr session,
         AudioStreamFormat format,
-        HostTimeConverter hostTime)
+        HostTimeConverter hostTime,
+        IMacAudioNative native)
     {
         Id = id;
         DisplayName = displayName;
         Kind = kind;
+        _native = native;
         _mode = mode;
         _objectIds = objectIds;
         _session = session;
@@ -76,54 +86,78 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
         if (!MacAudioNative.TapSupported())
             throw new CaptureUnavailableException("System audio capture needs macOS 14.2 or later.");
 
+        return CreateCore(id, displayName, kind, mode, objectIds, DefaultMacAudioNative.Instance);
+    }
+
+    internal static CoreAudioTapSource CreateForTesting(
+        string id,
+        string displayName,
+        RecordingSourceKind kind,
+        int mode,
+        IReadOnlyList<uint> objectIds,
+        IMacAudioNative native) =>
+        CreateCore(id, displayName, kind, mode, objectIds, native);
+
+    private static CoreAudioTapSource CreateCore(
+        string id,
+        string displayName,
+        RecordingSourceKind kind,
+        int mode,
+        IReadOnlyList<uint> objectIds,
+        IMacAudioNative native)
+    {
         string sourceName = kind == RecordingSourceKind.Application ? $"\"{displayName}\"" : "system audio";
-        MacCapturePermission permission = MacAudioNative.AudioCapturePreflight();
+        MacCapturePermission permission = native.AudioCapturePreflight();
         if (permission == MacCapturePermission.Denied)
             throw new CaptureUnavailableException(MacPermissionLinks.AudioCapturePermissionDeniedMessage(sourceName));
 
         uint[] ids = objectIds.Distinct().ToArray();
-        IntPtr session = MacAudioNative.TapCreate(mode, ids, out string createError);
+        IntPtr session = native.TapCreate(mode, ids, out string createError);
         if (session == IntPtr.Zero)
             throw new CaptureUnavailableException(string.IsNullOrWhiteSpace(createError) ? "macOS could not start system audio capture." : createError);
 
         try
         {
-            (int sampleRate, _) = MacAudioNative.TapFormat(session);
+            (int sampleRate, _) = native.TapFormat(session);
             if (sampleRate <= 0)
                 throw new CaptureUnavailableException("The system audio tap reported an invalid sample rate.");
-            (uint numer, uint denom) = MacAudioNative.GetMachTimebase();
+            (uint numer, uint denom) = native.GetMachTimebase();
             var format = new AudioStreamFormat(sampleRate, OutputChannels);
             return new CoreAudioTapSource(id, displayName, kind, mode, ids, session, format,
-                new HostTimeConverter(numer, denom, Stopwatch.Frequency));
+                new HostTimeConverter(numer, denom, Stopwatch.Frequency), native);
         }
         catch
         {
-            MacAudioNative.TapDestroy(session);
+            native.TapDestroy(session);
             throw;
         }
     }
 
     public void Start(IAudioSink sink)
     {
-        ArgumentNullException.ThrowIfNull(sink);
-        lock (_gate)
+        MacDiagnostics.Log("tap", $"Start enter id={Id}");
+        try
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_running)
-                throw new InvalidOperationException("The capture source is already running.");
-            if (_session == IntPtr.Zero)
-                throw new CaptureUnavailableException("The system audio tap is no longer available.");
-            if (!MacAudioNative.TapStart(_session, out string error))
-                throw new CaptureUnavailableException(string.IsNullOrWhiteSpace(error) ? "Could not start system audio capture." : error);
-            _sink = sink;
-            _stopRequested = false;
-            _running = true;
-            _worker = new Thread(Run)
+            ArgumentNullException.ThrowIfNull(sink);
+            lock (_gate)
             {
-                IsBackground = true,
-                Name = $"macos-tap-{Id}",
-            };
-            _worker.Start();
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_running)
+                    throw new InvalidOperationException("The capture source is already running.");
+                _sink = sink;
+                _stopRequested = false;
+                _running = true;
+                _worker = new Thread(Run)
+                {
+                    IsBackground = true,
+                    Name = $"macos-tap-{Id}",
+                };
+                _worker.Start();
+            }
+        }
+        finally
+        {
+            MacDiagnostics.Log("tap", $"Start return id={Id}");
         }
     }
 
@@ -132,8 +166,6 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
         Thread? worker;
         lock (_gate)
         {
-            if (!_running && _worker is null)
-                return;
             _stopRequested = true;
             _running = false;
             worker = _worker;
@@ -141,11 +173,22 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
         }
         if (worker is not null && worker != Thread.CurrentThread)
             worker.Join(TimeSpan.FromSeconds(3));
-        lock (_gate)
+        // The worker owns the native session and clears _session before destroying it. Only
+        // destroy a pointer left behind after the worker has actually exited.
+        if (worker is null || !worker.IsAlive)
         {
-            if (_session != IntPtr.Zero)
-                MacAudioNative.TapStop(_session);
-            _sink = null;
+            IntPtr leftover;
+            lock (_gate)
+            {
+                leftover = _session;
+                _session = IntPtr.Zero;
+                _sink = null;
+            }
+            if (leftover != IntPtr.Zero)
+            {
+                _native.TapStop(leftover);
+                _native.TapDestroy(leftover);
+            }
         }
     }
 
@@ -157,11 +200,6 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
             if (_disposed)
                 return;
             _disposed = true;
-            if (_session != IntPtr.Zero)
-            {
-                MacAudioNative.TapDestroy(_session);
-                _session = IntPtr.Zero;
-            }
         }
     }
 
@@ -171,17 +209,92 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
         // Give the policy its own time base so tests and the worker share the same rules.
         var policy = new TapRecoveryPolicy(stopwatchFrequency: Stopwatch.Frequency);
         long nextDevicePoll = 0;
+        IntPtr session;
+        lock (_gate)
+        {
+            session = _session;
+            _session = IntPtr.Zero;
+        }
+        bool sessionStarted = false;
+        bool outageReported = false;
+        bool firstCallbackLogged = false;
+        int backoffMilliseconds = InitialBackoffMilliseconds;
 
         while (!_stopRequested)
         {
-            IntPtr session = _session;
             if (session == IntPtr.Zero)
-                break;
+            {
+                IntPtr fresh = _native.TapCreate(_mode, _objectIds, out string createError);
+                if (fresh == IntPtr.Zero)
+                {
+                    MacDiagnostics.Log("tap", $"TapCreate failed id={Id}: {createError}");
+                    ReportOutageOnce(ref outageReported, $"System audio capture is reconnecting while the output device changes: {createError} The recording continues.");
+                    if (!Backoff(ref backoffMilliseconds))
+                        break;
+                    continue;
+                }
+                MacDiagnostics.Log("tap", $"TapCreate ok id={Id} session=0x{fresh:X}");
+                session = fresh;
+                sessionStarted = false;
+                firstCallbackLogged = false;
+            }
+
+            if (!sessionStarted)
+            {
+                bool started;
+                string startError;
+                try
+                {
+                    started = _native.TapStart(session, out startError);
+                }
+                catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+                {
+                    RaiseFault(new SourceFault(FaultKind.BackendUnavailable, $"System audio capture stopped: {ex.Message}", true, ex));
+                    break;
+                }
+                MacDiagnostics.Log("tap", started ? $"TapStart ok id={Id}" : $"TapStart failed id={Id}: {startError}");
+                if (!started)
+                {
+                    _native.TapDestroy(session);
+                    session = IntPtr.Zero;
+                    ReportOutageOnce(ref outageReported, $"System audio capture is reconnecting while the output device changes: {startError} The recording continues.");
+                    if (!Backoff(ref backoffMilliseconds))
+                        break;
+                    continue;
+                }
+
+                sessionStarted = true;
+                (int sampleRate, _) = _native.TapFormat(session);
+                if (sampleRate > 0)
+                {
+                    lock (_gate)
+                        _format = new AudioStreamFormat(sampleRate, OutputChannels);
+                }
+                lock (_gate)
+                {
+                    if (_stopRequested)
+                    {
+                        sessionStarted = false;
+                        break;
+                    }
+                    _session = session;
+                }
+                backoffMilliseconds = InitialBackoffMilliseconds;
+                if (outageReported)
+                {
+                    outageReported = false;
+                    RaiseFault(new SourceFault(
+                        FaultKind.DeviceChanged,
+                        "The output device changed, so the system audio tap was recreated. Recording continues.",
+                        false));
+                }
+            }
+
             long now = Stopwatch.GetTimestamp();
             if (now >= nextDevicePoll)
             {
                 nextDevicePoll = now + SecondsToTicks(0.5);
-                policy.ObserveDefaultOutput(MacAudioNative.DefaultOutputUid(), now);
+                policy.ObserveDefaultOutput(_native.DefaultOutputUid(), now);
             }
 
             int frames;
@@ -189,7 +302,7 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
             uint flags = 0;
             try
             {
-                frames = MacAudioNative.TapRead(session, buffer, MacAudioNative.MaxBlockFrames, out hostTime, out flags);
+                frames = _native.TapRead(session, buffer, MacAudioNative.MaxBlockFrames, out hostTime, out flags);
             }
             catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
             {
@@ -198,14 +311,23 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
             }
             if (frames < 0)
             {
-                if (!_stopRequested)
-                    RaiseFault(new SourceFault(FaultKind.Other, "System audio capture stopped unexpectedly.", true));
-                break;
+                // A stopped or invalid tap is not terminal: detach and destroy it, then recreate with backoff.
+                DetachAndDestroy(ref session);
+                sessionStarted = false;
+                ReportOutageOnce(ref outageReported, "System audio capture stopped unexpectedly and is reconnecting. The recording continues.");
+                if (!_stopRequested && !Backoff(ref backoffMilliseconds))
+                    break;
+                continue;
             }
 
             if (frames > 0)
             {
-                int sampleRate = _format.SampleRate;
+                if (!firstCallbackLogged)
+                {
+                    firstCallbackLogged = true;
+                    MacDiagnostics.Log("tap", $"first callback id={Id} frames={frames}");
+                }
+                int sampleRate = Format.SampleRate;
                 ReadOnlySpan<float> samples = buffer.AsSpan(0, frames * OutputChannels);
 
                 long timestamp = (flags & HostTimeInvalidFlag) != 0
@@ -224,7 +346,7 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
                     break;
                 }
                 _framePosition += frames;
-                Interlocked.Exchange(ref _droppedFrames, (long)MacAudioNative.TapDroppedFrames(session));
+                Interlocked.Exchange(ref _droppedFrames, (long)_native.TapDroppedFrames(session));
 
                 if (_zeroTracker.Observe(samples, sampleRate))
                     ReportSustainedSilence();
@@ -237,60 +359,66 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
             RecoveryAction action = policy.Evaluate(Stopwatch.GetTimestamp());
             if (action == RecoveryAction.None)
                 continue;
-            if (action == RecoveryAction.GiveUp)
-            {
-                RaiseFault(new SourceFault(
-                    FaultKind.DeviceChanged,
-                    "System audio capture stopped receiving audio after the output device changed and could not be recovered. Stop and start the recording again.",
-                    true));
-                break;
-            }
 
-            if (!TryRecreate(ref session, out string recreateError))
-            {
-                RaiseFault(new SourceFault(
-                    FaultKind.DeviceChanged,
-                    $"The output device changed and system audio capture could not be restarted: {recreateError}",
-                    true));
-                break;
-            }
-            _session = session;
-            policy.NotifyRecreated(Stopwatch.GetTimestamp());
+            // Recreate on Recreate, and also on GiveUp: the owner's rule is that a failed tap or a
+            // disconnected device never ends a recording that has started. Keep retrying with backoff
+            // instead of raising a terminal fault.
+            MacDiagnostics.Log("tap", $"tap recreate id={Id} reason={action}");
+            ReportOutageOnce(ref outageReported, "The output device changed; reconnecting system audio capture. The recording continues.");
+            DetachAndDestroy(ref session);
+            sessionStarted = false;
             _zeroTracker.Reset();
-            RaiseFault(new SourceFault(
-                FaultKind.DeviceChanged,
-                "The output device changed, so the system audio tap was recreated. Recording continues.",
-                false));
+            policy.NotifyRecreated(Stopwatch.GetTimestamp());
+            nextDevicePoll = 0;
+            if (!_stopRequested && !Backoff(ref backoffMilliseconds))
+                break;
         }
+
+        DetachAndDestroy(ref session);
+        lock (_gate)
+            _sink = null;
     }
 
-    private bool TryRecreate(ref IntPtr session, out string error)
+    private void DetachAndDestroy(ref IntPtr session)
     {
-        MacAudioNative.TapStop(session);
-        MacAudioNative.TapDestroy(session);
+        if (session == IntPtr.Zero)
+            return;
+        lock (_gate)
+        {
+            if (_session == session)
+                _session = IntPtr.Zero;
+        }
+        _native.TapStop(session);
+        _native.TapDestroy(session);
         session = IntPtr.Zero;
+    }
 
-        IntPtr fresh = MacAudioNative.TapCreate(_mode, _objectIds, out error);
-        if (fresh == IntPtr.Zero)
-            return false;
-        if (!MacAudioNative.TapStart(fresh, out error))
+    private void ReportOutageOnce(ref bool outageReported, string message)
+    {
+        if (outageReported)
+            return;
+        outageReported = true;
+        RaiseFault(new SourceFault(FaultKind.DeviceChanged, message, false));
+    }
+
+    private bool Backoff(ref int backoffMilliseconds)
+    {
+        int remaining = backoffMilliseconds;
+        while (remaining > 0)
         {
-            MacAudioNative.TapDestroy(fresh);
-            return false;
+            if (_stopRequested)
+                return false;
+            int slice = Math.Min(remaining, 20);
+            Thread.Sleep(slice);
+            remaining -= slice;
         }
-        (int sampleRate, _) = MacAudioNative.TapFormat(fresh);
-        if (sampleRate > 0)
-        {
-            lock (_gate)
-                _format = new AudioStreamFormat(sampleRate, OutputChannels);
-        }
-        session = fresh;
-        return true;
+        backoffMilliseconds = Math.Min(backoffMilliseconds * 2, MaxBackoffMilliseconds);
+        return !_stopRequested;
     }
 
     private void ReportSustainedSilence()
     {
-        MacCapturePermission permission = MacAudioNative.AudioCapturePreflight();
+        MacCapturePermission permission = _native.AudioCapturePreflight();
         if (permission == MacCapturePermission.Denied)
         {
             RaiseFault(new SourceFault(

@@ -10,6 +10,8 @@ public sealed class TrackManifest
     public RecordingSourceKind Kind { get; set; }
     public string DisplayName { get; set; } = "";
     public string TempFileName { get; set; } = "";
+    /// <summary>Final WAV path planned for this track before files are renamed.</summary>
+    public string? FinalPath { get; set; }
 }
 
 public sealed class RecordingManifest
@@ -23,6 +25,8 @@ public sealed class RecordingManifest
     public int BitrateKbps { get; set; }
     public List<TrackManifest> Tracks { get; set; } = [];
     public bool WasPaused { get; set; }
+    /// <summary>Final mixed WAV path planned before mixing.</summary>
+    public string? MixedFinalPath { get; set; }
 }
 
 public sealed record PendingPaths(string Folder, string FilePath);
@@ -78,5 +82,32 @@ public sealed class PendingRecordingStore
     {
         if (File.Exists(manifestPath))
             File.Delete(manifestPath);
+    }
+
+    /// <summary>Marks pending manifests as dismissed for good without deleting the manifest or any audio.</summary>
+    public IReadOnlyList<string> DismissAll(string? excludeManifestId = null)
+    {
+        var dismissed = new List<string>();
+        if (!Directory.Exists(Folder))
+            return dismissed;
+        foreach (string path in Directory.EnumerateFiles(Folder, "*.json"))
+        {
+            try
+            {
+                if (excludeManifestId is not null)
+                {
+                    RecordingManifest? manifest = JsonSerializer.Deserialize<RecordingManifest>(File.ReadAllText(path), JsonOptions);
+                    if (manifest?.Id == excludeManifestId)
+                        continue;
+                }
+                string dismissedPath = path + ".dismissed";
+                File.Move(path, dismissedPath, overwrite: true);
+                dismissed.Add(path);
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+            {
+            }
+        }
+        return dismissed;
     }
 }
