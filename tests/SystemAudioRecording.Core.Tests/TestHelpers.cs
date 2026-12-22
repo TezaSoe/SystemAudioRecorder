@@ -65,6 +65,18 @@ internal static class TestAudio
         return 2 * Math.Sqrt(real * real + imaginary * imaginary) / weightSum;
     }
 
+    public static double MaxAbs(ReadOnlySpan<float> stereoInterleaved)
+    {
+        double max = 0;
+        for (int i = 0; i < stereoInterleaved.Length; i++)
+        {
+            double value = Math.Abs(stereoInterleaved[i]);
+            if (value > max)
+                max = value;
+        }
+        return max;
+    }
+
     public static float[] ReadAll(string path)
     {
         using IAudioDecoder decoder = AudioCodecFactory.OpenDecoder(path);

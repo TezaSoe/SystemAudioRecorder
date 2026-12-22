@@ -701,6 +701,80 @@ public class MainWindowViewModelTests
         Assert.Contains(h.Folder.Path, h.Shell.OpenedFolders);
     }
 
+    [Fact]
+    public async Task RecordingsList_ExcludesUnrelatedAudioFilesInSaveFolder()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        File.WriteAllBytes(Path.Combine(h.Folder.Path, "自己紹介_ゆっくり.mp3"), [1, 2, 3]);
+        File.WriteAllBytes(Path.Combine(h.Folder.Path, "my-download.wav"), [1, 2, 3]);
+        WriteWav(h.Folder.Path, "2026-12-02_10-00-00_system.wav");
+
+        await vm.InitializeAsync();
+        vm.ShowRecordingsPageCommand.Execute(null);
+
+        Assert.Equal("2026-12-02_10-00-00_system.wav", Assert.Single(vm.Recordings).FileName);
+    }
+
+    [Fact]
+    public async Task RecordingLibrary_RefusesToDeleteUnrelatedFile()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "sar-library-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            string indexPath = Path.Combine(folder, ".index.json");
+            string unrelated = Path.Combine(folder, "downloads_song.mp3");
+            File.WriteAllBytes(unrelated, [1, 2, 3]);
+            var library = new SystemAudioRecording.App.Services.RecordingLibrary(indexPath);
+
+            Assert.False(library.Delete(unrelated, out string? error));
+            Assert.NotNull(error);
+            Assert.True(File.Exists(unrelated));
+
+            string recording = Path.Combine(folder, "2026-12-02_10-00-00_system.wav");
+            File.WriteAllBytes(recording, [1, 2, 3]);
+            Assert.True(library.Delete(recording, out _));
+            Assert.False(File.Exists(recording));
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Delete_ActsOnCheckedItems_AndConfirmationNamesCountAndFiles()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        WriteWav(h.Folder.Path, "2026-12-01_10-00-00_system.wav");
+        WriteWav(h.Folder.Path, "2026-12-02_10-00-00_system.wav");
+        WriteWav(h.Folder.Path, "2026-12-03_10-00-00_system.wav");
+
+        await vm.InitializeAsync();
+        vm.ShowRecordingsPageCommand.Execute(null);
+        vm.SelectedRecording = vm.Recordings[0];
+        vm.Recordings[1].IsSelected = true;
+        vm.Recordings[2].IsSelected = true;
+
+        Assert.False(vm.PlayRecordingCommand.CanExecute(null));
+        Assert.False(vm.StartRenameCommand.CanExecute(null));
+
+        vm.RequestDeleteCommand.Execute(null);
+        Assert.True(vm.IsDeleteConfirmationVisible);
+        Assert.Contains("2 recordings", vm.PendingDeleteFileName);
+        Assert.Contains("2026-12-02_10-00-00_system.wav", vm.PendingDeleteFileName);
+        Assert.Contains("2026-12-01_10-00-00_system.wav", vm.PendingDeleteFileName);
+        Assert.DoesNotContain("2026-12-03_10-00-00_system.wav", vm.PendingDeleteFileName);
+        vm.ConfirmDelete();
+
+        Assert.False(File.Exists(Path.Combine(h.Folder.Path, "2026-12-02_10-00-00_system.wav")));
+        Assert.False(File.Exists(Path.Combine(h.Folder.Path, "2026-12-01_10-00-00_system.wav")));
+        Assert.True(File.Exists(Path.Combine(h.Folder.Path, "2026-12-03_10-00-00_system.wav")));
+        Assert.Equal("2026-12-03_10-00-00_system.wav", Assert.Single(vm.Recordings).FileName);
+    }
+
     // UI milestone 2: converter
 
     [Fact]
@@ -1016,6 +1090,28 @@ public class MainWindowViewModelTests
         Assert.Contains(vm.LastResult!.OutputPaths, p => File.Exists(p));
     }
 
+    [Fact]
+    public async Task CompletionState_IsNotPublishedBeforeResultIsApplied()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        bool completedPublishedDuringEngineStateChange = false;
+        h.Engine.StateChanged += state =>
+        {
+            if (state == RecordingState.Completed)
+                completedPublishedDuringEngineStateChange = vm.State == RecordingState.Completed;
+        };
+
+        await StartAndWaitForRecordingAsync(h);
+        await StopAndWaitAsync(h);
+
+        Assert.False(completedPublishedDuringEngineStateChange,
+            "The view model published Completed while the engine was still raising StateChanged, before the result was applied.");
+        Assert.Equal(RecordingState.Completed, vm.State);
+        Assert.NotNull(vm.LastResult);
+        Assert.False(string.IsNullOrWhiteSpace(vm.ResultMessage));
+    }
+
     private static string WriteWav(string folder, string fileName, int seconds = 1, int sampleRate = 48_000, int channels = 1)
     {
         string path = Path.Combine(folder, fileName);
@@ -1086,6 +1182,50 @@ public class MainWindowViewModelTests
         // Tray "Show window" can re-fire the window's startup hook; the prompt must not come back.
         await vm.InitializeAsync();
         Assert.False(vm.HasCrashRepairPrompt);
+    }
+
+    [Fact]
+    public async Task CrashRepair_UnrecoverableManifest_IsDismissedForGood()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        string baseName = "2026-12-17_11-00-00_lost";
+        var manifest = new SystemAudioRecording.Core.Recovery.RecordingManifest
+        {
+            Id = "unrecoverable",
+            StartedAt = DateTimeOffset.Now,
+            SaveFolder = h.Folder.Path,
+            BaseName = baseName,
+            OutputMode = OutputMode.Separate,
+            Format = RecordingFormat.Wav,
+            Tracks =
+            [
+                new SystemAudioRecording.Core.Recovery.TrackManifest
+                {
+                    SourceKey = "system",
+                    Kind = RecordingSourceKind.System,
+                    DisplayName = "System",
+                    TempFileName = "." + baseName + ".system.track.wav.part",
+                    FinalPath = Path.Combine(h.Folder.Path, baseName + "_system.wav"),
+                },
+            ],
+        };
+        var store = new SystemAudioRecording.Core.Recovery.PendingRecordingStore(h.Folder.Path);
+        store.Save(manifest);
+
+        await vm.InitializeAsync();
+        Assert.True(vm.HasCrashRepairPrompt);
+        await vm.RecoverPendingCommand.ExecuteAsync(null);
+
+        Assert.True(vm.HasCrashRepairPrompt);
+        Assert.Contains("Nothing could be recovered", vm.CrashRepairMessage);
+        Assert.Contains("Dismiss", vm.CrashRepairMessage);
+        Assert.Single(store.LoadAll());
+
+        vm.DismissCrashRepairCommand.Execute(null);
+        Assert.False(vm.HasCrashRepairPrompt);
+        Assert.Empty(store.LoadAll());
+        Assert.True(File.Exists(Path.Combine(store.Folder, "unrecoverable.json.dismissed")) || Directory.GetFiles(store.Folder, "*.dismissed").Length == 1);
     }
 
     [Fact]
@@ -1201,5 +1341,224 @@ public class MainWindowViewModelTests
         await vm.RequestQuitAsync();
         Assert.Equal(1, quit);
         Assert.False(vm.HasQuitConfirmation);
+    }
+
+    [Fact]
+    public async Task ChangingSelectedApp_UpdatesOutputSummaryImmediately()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+        vm.IsScopeApplicationSelected = true;
+        await Wait.UntilAsync(() => vm.Apps.Count == 2, what: "apps loaded");
+
+        vm.SelectedApp = vm.Apps[0];
+        string first = vm.OutputSummary;
+        vm.SelectedApp = vm.Apps[1];
+        string second = vm.OutputSummary;
+
+        Assert.Contains("Fake Player A", first);
+        Assert.Contains("Fake Player B", second);
+        Assert.NotEqual(first, second);
+    }
+
+    [Fact]
+    public async Task SwitchingToMicrophoneMode_SelectsMixedTrackAndShowsNotice()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+
+        vm.IsMicrophoneModeSelected = true;
+
+        Assert.NotNull(vm.SelectedOutputModeChoice);
+        Assert.Equal(OutputMode.Mixed, vm.SelectedOutputModeChoice!.Value);
+        Assert.Contains("Mixed track", vm.SelectedOutputModeChoice.Label);
+        Assert.Contains("headphones", vm.MicrophoneModeNotice, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("room noise", vm.MicrophoneModeNotice, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Microphone (acoustic)", vm.OutputSummary);
+    }
+
+    [Fact]
+    public async Task Stop_ResetsTrackMeters_AndOldTracksDoNotRemain()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => vm.Tracks.Count == 2 && vm.Tracks.All(t => t.Level > 0), what: "two live tracks");
+
+        await StopAndWaitAsync(h);
+
+        Assert.False(vm.IsActive);
+        Assert.Empty(vm.Tracks);
+        Assert.All(vm.Tracks, t => Assert.Equal(0, t.Level));
+    }
+
+    [Fact]
+    public async Task FormatChoices_ShowApproximateSizePerHour()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+
+        Assert.All(vm.FormatOptions, c => Assert.Contains("MB per hour", c.Label));
+        Assert.All(vm.BitrateChoices, c => Assert.Contains("MB per hour", c.Label));
+    }
+
+    [Fact]
+    public async Task SaveFolder_TrimsTrailingSlashInDisplay()
+    {
+        AppSettings settings = BaseSettings();
+        settings.SaveFolder = h_FolderWithSlash();
+        await using var h = new VmHarness(settings: new InMemorySettingsService(settings));
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+
+        Assert.DoesNotContain("//", vm.SaveFolderLabel);
+        Assert.False(vm.SaveFolder.EndsWith('/'));
+        Assert.False(vm.SaveFolder.EndsWith('\\'));
+
+        static string h_FolderWithSlash() => Path.Combine(Path.GetTempPath(), "sar-folder").TrimEnd('/') + "/";
+    }
+
+    [Fact]
+    public async Task Discard_RequiresConfirmation_ThenStopsAndDeletesFiles()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => vm.Tracks.Count > 0 && vm.Tracks.All(t => t.Level > 0), what: "live tracks");
+
+        vm.RequestDiscardCommand.Execute(null);
+        Assert.True(vm.IsDiscardConfirmationVisible);
+        Assert.True(vm.IsActive);
+        Assert.NotEmpty(Directory.GetFiles(h.Folder.Path));
+
+        vm.CancelDiscardCommand.Execute(null);
+        Assert.False(vm.IsDiscardConfirmationVisible);
+        Assert.True(vm.IsActive);
+
+        vm.RequestDiscardCommand.Execute(null);
+        await vm.ConfirmDiscardCommand.ExecuteAsync(null);
+
+        Assert.False(vm.IsActive);
+        Assert.Empty(Directory.GetFiles(h.Folder.Path, "*.wav"));
+        Assert.Null(vm.LastResult);
+        Assert.Contains("discarded", vm.ResultMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(vm.ErrorMessage);
+    }
+
+    [Fact]
+    public async Task AppsChanged_RefreshesAppList_ButNotDuringRecording()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+        h.Backend.AppsOverride =
+        [
+            new AudioAppInfo("fake-c", "Video Call", "video-call", 201, true),
+        ];
+
+        h.Backend.RaiseAppsChanged();
+        await Wait.UntilAsync(() => vm.Apps.Count == 1 && vm.Apps[0].Name == "Video Call", what: "app list refresh");
+
+        vm.IsScopeApplicationSelected = true;
+        vm.MicrophoneEnabled = false;
+        await StartAndWaitForRecordingAsync(h);
+        h.Backend.AppsOverride =
+        [
+            new AudioAppInfo("fake-d", "Music Player", "music-player", 202, true),
+        ];
+        h.Backend.RaiseAppsChanged();
+        await Task.Delay(250);
+
+        Assert.DoesNotContain(vm.Apps, a => a.Name == "Music Player");
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task TerminalFault_DoesNotDuplicateMessageInBothBanners()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+        await StartAndWaitForRecordingAsync(h);
+
+        const string text = "The recording could not be recovered";
+        h.Backend.CreatedSources[0].SimulateFault(FaultKind.Other, text, terminal: true);
+        await Wait.UntilAsync(() => !vm.IsActive, what: "recording stops after terminal fault");
+
+        string combined = $"{vm.ErrorMessage}|{vm.ResilienceMessage}";
+        int occurrences = combined.Split(text, StringSplitOptions.None).Length - 1;
+        Assert.True(occurrences >= 1, $"Expected the fault text in one banner, got: {combined}");
+        Assert.False(vm.ErrorMessage is not null && vm.ResilienceMessage is not null
+            && vm.ResilienceMessage.Contains(text, StringComparison.Ordinal)
+            && vm.ErrorMessage.Contains(text, StringComparison.Ordinal),
+            $"Same message shown in both banners: error={vm.ErrorMessage} resilience={vm.ResilienceMessage}");
+        if (vm.ResilienceMessage is not null)
+            Assert.DoesNotContain(text + ". " + text, vm.ResilienceMessage);
+    }
+
+    [Fact]
+    public async Task SystemSilentWhileMicrophoneHasAudio_ShowsSystemSilenceWarning_WithSwitchOffer()
+    {
+        await using var h = new VmHarness(
+            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(SystemSilent: true, MicrophoneSilent: false)),
+            settings: new InMemorySettingsService(BaseSettings()),
+            silenceSeconds: 0.25,
+            zeroSignalSeconds: 10);
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "system silence warning");
+        await Task.Delay(300);
+
+        Assert.Contains("No audio has been detected", vm.WarningMessage);
+        Assert.Contains("Nothing may be playing", vm.WarningMessage);
+        Assert.True(vm.ShowSwitchToMicrophoneOffer);
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task MicrophoneSilentWhileSystemHasAudio_ShowsMicrophoneWarning_WithoutSwitchOffer()
+    {
+        await using var h = new VmHarness(
+            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(SystemSilent: false, MicrophoneSilent: true)),
+            settings: new InMemorySettingsService(BaseSettings()),
+            silenceSeconds: 0.25,
+            zeroSignalSeconds: 10);
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "microphone silence warning");
+        await Task.Delay(300);
+
+        Assert.Contains("No audio has been detected", vm.WarningMessage);
+        Assert.Contains("right microphone", vm.WarningMessage);
+        Assert.False(vm.ShowSwitchToMicrophoneOffer);
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task BothSourcesSilent_ShowsBothWarnings()
+    {
+        await using var h = new VmHarness(
+            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(Silent: true)),
+            settings: new InMemorySettingsService(BaseSettings()),
+            silenceSeconds: 0.25,
+            zeroSignalSeconds: 10);
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(
+            () => vm.WarningMessage is not null
+                && vm.WarningMessage.Contains("Nothing may be playing", StringComparison.Ordinal)
+                && vm.WarningMessage.Contains("right microphone", StringComparison.Ordinal),
+            what: "both silence warnings");
+
+        Assert.True(vm.ShowSwitchToMicrophoneOffer);
+        await StopAndWaitAsync(h);
     }
 }

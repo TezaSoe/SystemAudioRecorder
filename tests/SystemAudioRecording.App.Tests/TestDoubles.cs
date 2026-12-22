@@ -214,7 +214,8 @@ internal sealed class VmHarness : IAsyncDisposable
             lowDiskStopBytes: lowDiskStopBytes,
             diskCheckInterval: diskCheckInterval);
         ViewModel = new SystemAudioRecording.App.ViewModels.MainWindowViewModel(
-            Backend, Settings, Shell, Probe, new InlineDispatcher(), Engine, tray, conversionService);
+            Backend, Settings, Shell, Probe, new InlineDispatcher(), Engine, tray, conversionService,
+            new SystemAudioRecording.App.Services.RecordingLibrary(Path.Combine(Folder.Path, ".recording-index.json")));
     }
 
     public FakeAudioCaptureBackend Backend { get; }

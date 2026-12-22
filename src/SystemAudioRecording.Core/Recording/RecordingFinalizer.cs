@@ -7,102 +7,236 @@ namespace SystemAudioRecording.Core.Recovery;
 
 /// <summary>
 /// Turns continuously written track WAVs into the requested output files. Used for normal stops and crash recovery.
-/// In mixed mode the track WAVs are streamed into one mixed WAV and removed afterwards.
+/// Finalization is restartable: planned final paths are recorded in the manifest before any rename, so a later
+/// repair can recognise finished files, finish a missing conversion and never create duplicates or overwrite audio.
 /// </summary>
 public static class RecordingFinalizer
 {
+    private sealed record AvailableTrack(TrackManifest Track, string Path, bool IsTemp, long Frames);
+
     public static async Task<FinalizationOutcome> FinalizeAsync(
         RecordingManifest manifest,
         IAudioConversionService converter,
         bool convertToTargetFormat,
         IProgress<double>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        PendingRecordingStore? store = null)
     {
         string folder = manifest.SaveFolder;
         if (!Directory.Exists(folder))
             throw new DirectoryNotFoundException($"The save folder is missing: {folder}");
 
-        var availableTracks = new List<(TrackManifest Track, string TempPath, long Frames)>();
+        bool mixedRequested = manifest.OutputMode is OutputMode.Mixed or OutputMode.Both;
+        bool separateRequested = manifest.OutputMode is OutputMode.Separate or OutputMode.Both;
+        string baseName = manifest.BaseName;
+
+        var availableTracks = new List<AvailableTrack>();
+        var alreadyConvertedTracks = new List<(TrackManifest Track, string ConvertedPath)>();
+
         foreach (TrackManifest track in manifest.Tracks)
         {
             string tempPath = Path.Combine(folder, Path.GetFileName(track.TempFileName));
-            if (!File.Exists(tempPath))
-                continue;
-            long frames;
-            try
+            if (File.Exists(tempPath) && TryGetFrames(tempPath, out long tempFrames))
             {
-                frames = WavRepair.RepairInPlace(tempPath);
-            }
-            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
-            {
+                availableTracks.Add(new AvailableTrack(track, tempPath, IsTemp: true, tempFrames));
                 continue;
             }
 
-            if (frames > 0)
-                availableTracks.Add((track, tempPath, frames));
+            string? existingFinal = FindExistingTrackWav(manifest, track, folder);
+            if (existingFinal is not null)
+            {
+                TryGetFrames(existingFinal, out long finalFrames);
+                availableTracks.Add(new AvailableTrack(track, existingFinal, IsTemp: false, finalFrames));
+                continue;
+            }
+
+            if (manifest.Format != RecordingFormat.Wav)
+            {
+                string plannedWav = !string.IsNullOrWhiteSpace(track.FinalPath)
+                    ? track.FinalPath
+                    : LegacyTrackFinalPath(manifest, track, folder);
+                string converted = ConvertedPath(plannedWav, manifest.Format);
+                if (File.Exists(converted) && new FileInfo(converted).Length > 0)
+                    alreadyConvertedTracks.Add((track, converted));
+            }
         }
 
-        if (availableTracks.Count == 0)
+        string? existingMixed = null;
+        if (mixedRequested && manifest.Tracks.Count > 1)
+        {
+            string? plannedMixed = FindExistingMixedWav(manifest, folder);
+            if (plannedMixed is not null)
+                existingMixed = plannedMixed;
+        }
+
+        string? alreadyConvertedMixed = null;
+        if (mixedRequested && manifest.Tracks.Count > 1 && existingMixed is null && manifest.Format != RecordingFormat.Wav)
+        {
+            string mixedBase = !string.IsNullOrWhiteSpace(manifest.MixedFinalPath)
+                ? manifest.MixedFinalPath
+                : LegacyMixedPath(manifest, folder);
+            string convertedMixed = ConvertedPath(mixedBase, manifest.Format);
+            if (File.Exists(convertedMixed) && new FileInfo(convertedMixed).Length > 0)
+                alreadyConvertedMixed = convertedMixed;
+        }
+
+        if (availableTracks.Count == 0 && existingMixed is null && alreadyConvertedTracks.Count == 0 && alreadyConvertedMixed is null)
             throw new InvalidDataException("No repairable track WAV files were found for this recording.");
 
-        var wavOutputs = new List<string>();
-        var finalOutputs = new List<string>();
-        var finalTracks = new List<TrackFinalization>();
-        string baseName = manifest.BaseName;
+        if (availableTracks.Count == 0 && existingMixed is null)
+        {
+            // A previous finalization already converted everything; register those files instead of converting again.
+            var finished = new List<string>();
+            var finishedTracks = new List<TrackFinalization>();
+            foreach (var (track, convertedPath) in alreadyConvertedTracks)
+            {
+                finished.Add(convertedPath);
+                finishedTracks.Add(new TrackFinalization(track.SourceKey, track.Kind, track.DisplayName, convertedPath));
+            }
+            if (alreadyConvertedMixed is not null)
+            {
+                finished.Add(alreadyConvertedMixed);
+                foreach (TrackManifest track in manifest.Tracks)
+                    finishedTracks.Add(new TrackFinalization(track.SourceKey, track.Kind, track.DisplayName, alreadyConvertedMixed));
+            }
+            return new FinalizationOutcome(
+                baseName,
+                [],
+                finished.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+                finishedTracks,
+                [],
+                false,
+                null);
+        }
 
-        bool mixedRequested = manifest.OutputMode is OutputMode.Mixed or OutputMode.Both;
-        bool separateRequested = manifest.OutputMode is OutputMode.Separate or OutputMode.Both;
         bool singleTrack = availableTracks.Count == 1;
+        bool needMix = mixedRequested && !singleTrack && existingMixed is null;
+        bool needSeparate = separateRequested || singleTrack;
+
+        // Record every planned final path in the manifest before any rename or mix happens.
+        if (needSeparate)
+        {
+            foreach (AvailableTrack track in availableTracks)
+            {
+                TrackManifest item = track.Track;
+                if (!track.IsTemp)
+                {
+                    if (string.IsNullOrWhiteSpace(item.FinalPath))
+                        item.FinalPath = track.Path;
+                }
+                else if (string.IsNullOrWhiteSpace(item.FinalPath))
+                {
+                    string desired = manifest.Tracks.Count == 1 ? baseName : $"{baseName}_{item.SourceKey}";
+                    string candidate = Path.Combine(folder, desired + ".wav");
+                    item.FinalPath = !File.Exists(candidate) ? candidate : FileNames.GetUniquePath(folder, desired, ".wav");
+                }
+            }
+        }
+
+        if (needMix && string.IsNullOrWhiteSpace(manifest.MixedFinalPath))
+        {
+            string desired = baseName + "_mixed";
+            string candidate = Path.Combine(folder, desired + ".wav");
+            manifest.MixedFinalPath = !File.Exists(candidate) ? candidate : FileNames.GetUniquePath(folder, desired, ".wav");
+        }
+
+        if (existingMixed is not null && string.IsNullOrWhiteSpace(manifest.MixedFinalPath))
+            manifest.MixedFinalPath = existingMixed;
+
+        store?.Save(manifest);
+
+        var wavOutputs = new List<string>();
+        var finalTracks = new List<TrackFinalization>();
 
         if (!singleTrack && mixedRequested)
         {
-            string mixedPath = FileNames.GetUniquePath(folder, baseName + "_mixed", ".wav");
-            try
+            string mixedPath;
+            if (existingMixed is not null)
             {
-                await TimelineMixer.MixFilesAsync(availableTracks.Select(t => t.TempPath).ToList(), mixedPath, progress, cancellationToken).ConfigureAwait(false);
+                mixedPath = existingMixed;
             }
-            catch
+            else
             {
-                // Leave the intact tracks on disk so a later recovery can retry the mix.
-                throw;
+                mixedPath = manifest.MixedFinalPath!;
+                string tempMixed = Path.Combine(folder, "." + Guid.NewGuid().ToString("N") + ".mixed.wav.tmp");
+                try
+                {
+                    await TimelineMixer.MixFilesAsync(availableTracks.Select(t => t.Path).ToList(), tempMixed, progress, cancellationToken).ConfigureAwait(false);
+                    if (File.Exists(mixedPath))
+                        throw new IOException($"The mixed output already exists: {mixedPath}");
+                    File.Move(tempMixed, mixedPath, overwrite: false);
+                }
+                catch
+                {
+                    TryDelete(tempMixed);
+                    throw;
+                }
             }
 
             wavOutputs.Add(mixedPath);
             if (manifest.OutputMode == OutputMode.Mixed)
             {
-                foreach (var track in availableTracks)
+                foreach (AvailableTrack track in availableTracks)
                 {
                     finalTracks.Add(new TrackFinalization(track.Track.SourceKey, track.Track.Kind, track.Track.DisplayName, mixedPath));
-                    TryDelete(track.TempPath);
+                    if (track.IsTemp)
+                        TryDelete(track.Path);
                 }
             }
         }
 
         if (separateRequested || singleTrack)
         {
-            foreach (var track in availableTracks)
+            foreach (AvailableTrack track in availableTracks)
             {
                 if (mixedRequested && !separateRequested && !singleTrack)
                     break;
-                string desired = manifest.Tracks.Count == 1 ? manifest.BaseName : $"{manifest.BaseName}_{track.Track.SourceKey}";
-                string target = FileNames.GetUniquePath(folder, desired, ".wav");
-                File.Move(track.TempPath, target, overwrite: false);
+                string target = track.Track.FinalPath!;
+                if (track.IsTemp)
+                {
+                    if (File.Exists(target))
+                    {
+                        if (!TryGetFrames(target, out _))
+                        {
+                            string desired = Path.GetFileNameWithoutExtension(target);
+                            target = FileNames.GetUniquePath(folder, desired, ".wav");
+                            track.Track.FinalPath = target;
+                            store?.Save(manifest);
+                            File.Move(track.Path, target, overwrite: false);
+                        }
+                    }
+                    else
+                    {
+                        File.Move(track.Path, target, overwrite: false);
+                    }
+                }
                 wavOutputs.Add(target);
                 finalTracks.Add(new TrackFinalization(track.Track.SourceKey, track.Track.Kind, track.Track.DisplayName, target));
             }
         }
 
+        var preConvertedOutputs = new List<string>();
+        foreach (var (track, convertedPath) in alreadyConvertedTracks)
+        {
+            preConvertedOutputs.Add(convertedPath);
+            finalTracks.Add(new TrackFinalization(track.SourceKey, track.Kind, track.DisplayName, convertedPath));
+        }
+        if (alreadyConvertedMixed is not null)
+            preConvertedOutputs.Add(alreadyConvertedMixed);
+
         bool needsConversion = convertToTargetFormat && manifest.Format != RecordingFormat.Wav;
         if (!needsConversion)
         {
+            var finalOutputs = wavOutputs.Concat(preConvertedOutputs).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            bool needsConversionOffer = manifest.Format != RecordingFormat.Wav && wavOutputs.Count > 0;
             return new FinalizationOutcome(
                 baseName,
                 wavOutputs,
-                wavOutputs.ToList(),
+                finalOutputs,
                 finalTracks,
                 [],
-                !convertToTargetFormat && manifest.Format != RecordingFormat.Wav,
-                !convertToTargetFormat && manifest.Format != RecordingFormat.Wav
+                needsConversionOffer,
+                needsConversionOffer
                     ? $"Recovered WAV; the original {manifest.Format} conversion was not completed."
                     : null);
         }
@@ -112,8 +246,19 @@ public static class RecordingFinalizer
             : Math.Clamp(manifest.BitrateKbps, 24, 256);
         var conversionErrors = new List<string>();
         var convertedByWav = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var finalOutputList = new List<string>(preConvertedOutputs);
         foreach (string wavPath in wavOutputs.Distinct(StringComparer.OrdinalIgnoreCase))
         {
+            string expectedConverted = ConvertedPath(wavPath, manifest.Format);
+            if (File.Exists(expectedConverted) && new FileInfo(expectedConverted).Length > 0)
+            {
+                // The previous conversion finished the output but not the cleanup; reuse it instead of duplicating.
+                convertedByWav[wavPath] = expectedConverted;
+                finalOutputList.Add(expectedConverted);
+                TryDelete(wavPath);
+                continue;
+            }
+
             ConversionResult result = await converter.ConvertAsync(
                 new ConversionRequest(wavPath, folder, manifest.Format, bitrate, DeleteOriginalAfterSuccess: true),
                 progress,
@@ -121,12 +266,12 @@ public static class RecordingFinalizer
             if (result.Succeeded && result.OutputPath is not null)
             {
                 convertedByWav[wavPath] = result.OutputPath;
-                finalOutputs.Add(result.OutputPath);
+                finalOutputList.Add(result.OutputPath);
             }
             else
             {
                 convertedByWav[wavPath] = wavPath;
-                finalOutputs.Add(wavPath);
+                finalOutputList.Add(wavPath);
                 conversionErrors.Add($"{Path.GetFileName(wavPath)}: {result.Error ?? "conversion failed"}");
             }
         }
@@ -141,12 +286,58 @@ public static class RecordingFinalizer
         return new FinalizationOutcome(
             baseName,
             wavOutputs,
-            finalOutputs,
+            finalOutputList.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
             convertedTracks,
             conversionErrors,
             false,
             message);
     }
+
+    private static bool TryGetFrames(string path, out long frames)
+    {
+        try
+        {
+            frames = WavRepair.RepairInPlace(path);
+            return frames > 0;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or EndOfStreamException)
+        {
+            frames = 0;
+            return false;
+        }
+    }
+
+    private static string LegacyTrackFinalPath(RecordingManifest manifest, TrackManifest track, string folder)
+    {
+        string desired = manifest.Tracks.Count == 1 ? manifest.BaseName : $"{manifest.BaseName}_{track.SourceKey}";
+        return Path.Combine(folder, desired + ".wav");
+    }
+
+    private static string LegacyMixedPath(RecordingManifest manifest, string folder) =>
+        Path.Combine(folder, manifest.BaseName + "_mixed.wav");
+
+    private static string? FindExistingTrackWav(RecordingManifest manifest, TrackManifest track, string folder)
+    {
+        if (!string.IsNullOrWhiteSpace(track.FinalPath) && File.Exists(track.FinalPath) && TryGetFrames(track.FinalPath, out _))
+            return track.FinalPath;
+        string legacy = LegacyTrackFinalPath(manifest, track, folder);
+        if (File.Exists(legacy) && (string.IsNullOrWhiteSpace(track.FinalPath) || !string.Equals(legacy, track.FinalPath, StringComparison.Ordinal)) && TryGetFrames(legacy, out _))
+            return legacy;
+        return null;
+    }
+
+    private static string? FindExistingMixedWav(RecordingManifest manifest, string folder)
+    {
+        if (!string.IsNullOrWhiteSpace(manifest.MixedFinalPath) && File.Exists(manifest.MixedFinalPath) && TryGetFrames(manifest.MixedFinalPath, out _))
+            return manifest.MixedFinalPath;
+        string legacy = LegacyMixedPath(manifest, folder);
+        if (File.Exists(legacy) && (string.IsNullOrWhiteSpace(manifest.MixedFinalPath) || !string.Equals(legacy, manifest.MixedFinalPath, StringComparison.Ordinal)) && TryGetFrames(legacy, out _))
+            return legacy;
+        return null;
+    }
+
+    private static string ConvertedPath(string wavPath, RecordingFormat format) =>
+        Path.Combine(Path.GetDirectoryName(wavPath) ?? "", Path.GetFileNameWithoutExtension(wavPath) + FormatInfo.Extension(format));
 
     private static void TryDelete(string path)
     {
@@ -161,7 +352,7 @@ public static class RecordingFinalizer
     }
 }
 
-/// <summary>Scans the save folder for unfinished recordings and repairs them without auto-converting to MP3/Opus.</summary>
+/// <summary>Scans the save folder for unfinished recordings and repairs them without auto-converting legacy crashes.</summary>
 public sealed class RecoveryService
 {
     public async Task<RecoverySummary> RecoverPendingAsync(
@@ -187,8 +378,12 @@ public sealed class RecoveryService
                     continue;
                 }
 
+                // A manifest with planned final paths crashed inside finalization: finish that work,
+                // including a conversion the finished finalization would have completed.
+                bool finalizationStarted = !string.IsNullOrWhiteSpace(manifest.MixedFinalPath)
+                    || manifest.Tracks.Any(t => !string.IsNullOrWhiteSpace(t.FinalPath));
                 FinalizationOutcome outcome = await RecordingFinalizer.FinalizeAsync(
-                    manifest, converter, convertToTargetFormat: false, progress, cancellationToken).ConfigureAwait(false);
+                    manifest, converter, convertToTargetFormat: finalizationStarted, progress, cancellationToken, store).ConfigureAwait(false);
                 store.Delete(manifestPath);
                 recovered.Add(new RecoveredRecording(manifest.Id, manifest.BaseName, manifest.Format, manifest.BitrateKbps, outcome, manifest.StartedAt));
             }

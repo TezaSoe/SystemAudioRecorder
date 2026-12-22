@@ -19,6 +19,7 @@ public sealed class RecordingEngine : IAsyncDisposable
     private readonly Func<DateTimeOffset> _now;
     public const long DefaultLowDiskWarnBytes = 200L * 1024 * 1024;
     public const long DefaultLowDiskStopBytes = 20L * 1024 * 1024;
+    private const int MicrophoneStartWaitTimeoutMilliseconds = 300;
     private const int IdlePaddingLagMilliseconds = 400;
     private const int StreamingPaddingLagMilliseconds = 400;
     private const int ArrivalLagMarginFrames = 2400;
@@ -347,7 +348,7 @@ public sealed class RecordingEngine : IAsyncDisposable
                     ConversionProgress?.Report(fraction);
                     fileProgress.Report(new ConversionProgressInfo(session.Manifest.BaseName, fraction));
                 });
-                finalization = await RecordingFinalizer.FinalizeAsync(session.Manifest, _converter, convertToTargetFormat: true, progress).ConfigureAwait(false);
+                finalization = await RecordingFinalizer.FinalizeAsync(session.Manifest, _converter, convertToTargetFormat: true, progress, store: session.Store).ConfigureAwait(false);
                 session.Store.Delete(session.ManifestPath);
 
                 bool succeeded = outcome.Error is null;
@@ -542,8 +543,8 @@ public sealed class RecordingEngine : IAsyncDisposable
     private void StartSources(Session session)
     {
         // Anchor the segment and start the clock before any source is asked to start. A source's
-        // Start can block until audio flows (the macOS tap's AudioDeviceStart does), so neither the
-        // clock nor the other sources may wait for it.
+        // Start may block (the macOS tap's AudioDeviceStart did while tap autostart was enabled),
+        // so neither the clock nor the other sources may wait for it.
         long anchorTicks = Stopwatch.GetTimestamp();
         session.Clock.Start();
         session.SegmentAnchorTicks = anchorTicks;
@@ -557,30 +558,63 @@ public sealed class RecordingEngine : IAsyncDisposable
                 track.DisposeRequested = false;
                 track.StartFinished = false;
                 track.StartFailed = false;
+                track.StartReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             }
 
             track.SegmentStartFrame = track.Writer.FrameCount;
             track.NeedRebase = false;
             track.LastTimestampTicks = long.MinValue;
+            track.LastSampleRate = 0;
             track.LastArrivalLagFrames = -1;
             track.HasReceivedBlock = false;
             track.IdlePaddedFrames = 0;
+            track.MeterPeak = 0;
+            track.MeterPeakTicks = 0;
             track.Resampler.Reset();
             track.Drift.Reset();
             track.Aligner.Rebase(track.Writer.FrameCount, anchorTicks);
         }
 
+        // Start the microphone first and let its Start return before launching loopback sources. On
+        // Intel Macs the system tap start reconfigures Core Audio's aggregate device and, when raced
+        // concurrently, delays the microphone's unit start; the AirPods tap start used to hold the
+        // microphone for up to a second. The wait runs on its own thread with a short bounded timeout
+        // so a slow microphone Start (Bluetooth) never blocks this worker or the clock. Measured on
+        // the owner's Mac: with AirPods the system track lost 0.24-0.99 s, the built-in microphone
+        // returned in under 60 ms.
+        TrackSession? microphone = session.Tracks.FirstOrDefault(t => t.Kind == RecordingSourceKind.Microphone);
+        if (microphone is null)
+        {
+            foreach (TrackSession track in session.Tracks)
+                LaunchStartTask(session, track);
+            return;
+        }
+
+        LaunchStartTask(session, microphone);
+        Task.Factory.StartNew(
+            () => StartLoopbackSourcesAfterMicrophone(session, microphone),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    private static void StartLoopbackSourcesAfterMicrophone(Session session, TrackSession microphone)
+    {
+        microphone.StartReturned.Task.Wait(MicrophoneStartWaitTimeoutMilliseconds);
+        foreach (TrackSession track in session.Tracks.Where(t => t.Kind != RecordingSourceKind.Microphone))
+            LaunchStartTask(session, track);
+    }
+
+    private static void LaunchStartTask(Session session, TrackSession track)
+    {
         // Every source starts on its own thread so a slow or blocking Start delays only that source.
         // Its blocks are placed by their own capture timestamps relative to the anchor above, so the
         // time its Start took becomes leading silence on that track alone.
-        foreach (TrackSession track in session.Tracks)
-        {
-            track.StartTask = Task.Factory.StartNew(
-                () => StartSource(session, track),
-                CancellationToken.None,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default);
-        }
+        track.StartTask = Task.Factory.StartNew(
+            () => StartSource(session, track),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
     }
 
     private static void StartSource(Session session, TrackSession track)
@@ -606,6 +640,10 @@ public sealed class RecordingEngine : IAsyncDisposable
             }
 
             return;
+        }
+        finally
+        {
+            track.StartReturned.TrySetResult();
         }
 
         bool stopNow;
@@ -799,12 +837,28 @@ public sealed class RecordingEngine : IAsyncDisposable
 
             if (block.TimestampTicks < track.LastTimestampTicks)
             {
-                track.Aligner.Rebase(track.Writer.FrameCount, block.TimestampTicks);
-                track.Drift.Reset();
-                track.Resampler.Reset();
+                // A device that returns after an outage reports its capture time, which trails the
+                // wall-clock silence blocks by the device latency. While the block still belongs to
+                // the original time base, keep it: the aligner trims the overlap instead of
+                // rebasing and shifting the whole track by the latency.
+                if (!track.Aligner.IsInTimeBase(block.TimestampTicks))
+                {
+                    track.Aligner.Rebase(track.Writer.FrameCount, block.TimestampTicks);
+                    track.Drift.Reset();
+                    track.Resampler.Reset();
+                }
                 track.NeedRebase = false;
             }
-
+            if (track.LastSampleRate != 0 && block.SampleRate != track.LastSampleRate)
+            {
+                // A recreated tap or a fallback microphone can report a different sample rate.
+                // Discard filter state and the drift estimate from the old rate; the aligner still
+                // places the new blocks by their capture timestamps, which fills any outage gap
+                // with silence and keeps alignment within the 50 ms budget.
+                track.Resampler.Reset();
+                track.Drift.Reset();
+            }
+            track.LastSampleRate = block.SampleRate;
             track.LastTimestampTicks = block.TimestampTicks;
             UpdateZeroSignal(track, block);
             int stereoFrames = ChannelConverter.ToStereo(track.RawScratch, block.Channels, block.FrameCount, track.StereoScratch);
@@ -830,6 +884,9 @@ public sealed class RecordingEngine : IAsyncDisposable
 
             LevelReading level = LevelMeter.Measure(track.ResampleScratch.AsSpan(trimFrames * 2, Math.Max(0, resampledFrames - trimFrames) * 2));
             track.LastLevel = level;
+            long meterNow = Stopwatch.GetTimestamp();
+            track.MeterPeak = Math.Max(DecayPeak(track.MeterPeak, track.MeterPeakTicks, meterNow), level.Peak);
+            track.MeterPeakTicks = meterNow;
             if (level.Rms > 0.0005f)
                 track.SilenceWarningIssued = false;
             if (!track.SilenceWarningIssued && track.Silence.Update(level, Stopwatch.GetTimestamp()))
@@ -903,10 +960,22 @@ public sealed class RecordingEngine : IAsyncDisposable
             long dropped = track.Ring.DroppedFrames;
             if (track.Source is IDroppedFrameSource sourceDrops)
                 dropped += sourceDrops.DroppedFrames;
-            tracks.Add(new TrackStatus(track.Key, track.DisplayName, track.LastLevel, track.LastLevel.Rms <= 0.0005f, dropped, ZeroSignal: track.IsZeroSignal));
+            float peak = DecayPeak(track.MeterPeak, track.MeterPeakTicks, now);
+            tracks.Add(new TrackStatus(track.Key, track.DisplayName, new LevelReading(peak, track.LastLevel.Rms), peak <= 0.0005f, dropped, ZeroSignal: track.IsZeroSignal));
         }
 
         StatusUpdated?.Invoke(new RecordingStatus(session.Clock.Elapsed, tracks, tracks.Sum(t => t.DroppedFrames), State));
+    }
+
+    private const double MeterPeakDecayDbPerSecond = 24;
+
+    private static float DecayPeak(float peak, long peakTicks, long nowTicks)
+    {
+        if (peak <= 0f || peakTicks <= 0)
+            return 0f;
+        double seconds = Math.Max(0, (nowTicks - peakTicks) / (double)Stopwatch.Frequency);
+        float decayed = (float)(peak * Math.Pow(10, -MeterPeakDecayDbPerSecond * seconds / 20));
+        return decayed <= 0.0005f ? 0f : decayed;
     }
 
     private static void ValidateRequest(RecordingRequest request)
@@ -1016,8 +1085,18 @@ public sealed class RecordingEngine : IAsyncDisposable
         return result;
     }
 
-    private static string CombineMessages(string first, string? second) =>
-        string.IsNullOrWhiteSpace(second) ? first.TrimEnd('.') + "." : first.TrimEnd('.') + ". " + second;
+    private static string CombineMessages(string first, string? second)
+    {
+        string head = first.Trim().TrimEnd('.') + ".";
+        if (string.IsNullOrWhiteSpace(second))
+            return head;
+        string tail = second.Trim();
+        if (string.IsNullOrWhiteSpace(tail.TrimEnd('.'))
+            || head.Contains(tail.TrimEnd('.'), StringComparison.OrdinalIgnoreCase)
+            || tail.Contains(head.TrimEnd('.'), StringComparison.OrdinalIgnoreCase))
+            return head;
+        return head + " " + tail;
+    }
 
     private static void TryDelete(string? path)
     {
@@ -1141,11 +1220,15 @@ public sealed class RecordingEngine : IAsyncDisposable
         public bool IsZeroSignal { get; set; }
         public bool ZeroWarningIssued { get; set; }
         public long LastTimestampTicks { get; set; } = long.MinValue;
+        public int LastSampleRate { get; set; }
         public long LastArrivalLagFrames { get; set; } = -1;
         public bool HasReceivedBlock { get; set; }
         public long IdlePaddedFrames { get; set; }
         public LevelReading LastLevel { get; set; }
+        public float MeterPeak { get; set; }
+        public long MeterPeakTicks { get; set; }
         public object StartGate { get; } = new();
+        public TaskCompletionSource StartReturned { get; set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task? StartTask { get; set; }
         public bool StopRequestedWhileStarting { get; set; }
         public bool DisposeRequested { get; set; }
