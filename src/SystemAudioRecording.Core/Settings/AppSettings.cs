@@ -26,7 +26,11 @@ public sealed class AppSettings
     public string GetEffectiveSaveFolder()
     {
         string folder = string.IsNullOrWhiteSpace(SaveFolder) ? KnownFolders.GetDownloadsFolder() : SaveFolder;
-        return Environment.ExpandEnvironmentVariables(folder);
+        folder = Environment.ExpandEnvironmentVariables(folder).Trim();
+        string trimmed = folder.TrimEnd('/', '\\');
+        if (trimmed.Length == 0 && folder.Length > 0)
+            trimmed = folder[..1];
+        return trimmed.Length == 0 ? folder : trimmed;
     }
 
     public AppSettings Normalize()

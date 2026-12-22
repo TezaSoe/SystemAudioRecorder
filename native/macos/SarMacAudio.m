@@ -25,6 +25,7 @@
 #include <mach/mach_time.h>
 #include <math.h>
 #include <objc/message.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -323,19 +324,30 @@ static OSStatus sar_tap_io_proc(AudioDeviceID inDevice, const AudioTimeStamp *in
     else
         flags = SAR_BLOCK_FLAG_HOST_TIME_INVALID;
 
+    /*
+     * Size every buffer from the AudioBufferList actually delivered. The aggregate stream format
+     * can change while running (for example when the default output device switches), so
+     * session->channels / session->nonInterleaved from create time may no longer describe the
+     * buffers; dividing by a stale channel count would read past the end of the buffer.
+     */
     UInt32 totalFrames = 0;
     const AudioBuffer *buffer0 = &inInputData->mBuffers[0];
+    UInt32 channels = 0;
     if (inInputData->mNumberBuffers == 1) {
         if (!buffer0->mData || buffer0->mDataByteSize == 0)
             return noErr;
-        UInt32 channels = (session->nonInterleaved || session->channels < 2) ? 1u : 2u;
+        channels = buffer0->mNumberChannels;
+        if (channels == 0)
+            channels = (session->nonInterleaved || session->channels < 2) ? 1u : 2u;
         totalFrames = buffer0->mDataByteSize / (UInt32)(sizeof(float) * channels);
     } else {
         const AudioBuffer *buffer1 = &inInputData->mBuffers[1];
         if (!buffer0->mData || !buffer1->mData)
             return noErr;
-        UInt32 frames0 = buffer0->mDataByteSize / (UInt32)sizeof(float);
-        UInt32 frames1 = buffer1->mDataByteSize / (UInt32)sizeof(float);
+        UInt32 channels0 = buffer0->mNumberChannels ? buffer0->mNumberChannels : 1u;
+        UInt32 channels1 = buffer1->mNumberChannels ? buffer1->mNumberChannels : 1u;
+        UInt32 frames0 = buffer0->mDataByteSize / (UInt32)(sizeof(float) * channels0);
+        UInt32 frames1 = buffer1->mDataByteSize / (UInt32)(sizeof(float) * channels1);
         totalFrames = frames0 < frames1 ? frames0 : frames1;
     }
     if (totalFrames == 0)
@@ -349,21 +361,30 @@ static OSStatus sar_tap_io_proc(AudioDeviceID inDevice, const AudioTimeStamp *in
             chunk = SAR_MAX_BLOCK_FRAMES;
         if (inInputData->mNumberBuffers == 1) {
             const float *source = (const float *)buffer0->mData;
-            if (session->nonInterleaved || session->channels < 2) {
+            if (channels == 1) {
                 for (UInt32 i = 0; i < chunk; i++) {
                     float value = source[offset + i];
                     out[2 * i] = value;
                     out[2 * i + 1] = value;
                 }
-            } else {
+            } else if (channels == 2) {
                 memcpy(out, source + (size_t)offset * 2, (size_t)chunk * 2 * sizeof(float));
+            } else {
+                for (UInt32 i = 0; i < chunk; i++) {
+                    const float *frame = source + (size_t)(offset + i) * channels;
+                    out[2 * i] = frame[0];
+                    out[2 * i + 1] = frame[1];
+                }
             }
         } else {
+            const AudioBuffer *buffer1 = &inInputData->mBuffers[1];
             const float *left = (const float *)buffer0->mData;
-            const float *right = (const float *)inInputData->mBuffers[1].mData;
+            const float *right = (const float *)buffer1->mData;
+            UInt32 channels0 = buffer0->mNumberChannels ? buffer0->mNumberChannels : 1u;
+            UInt32 channels1 = buffer1->mNumberChannels ? buffer1->mNumberChannels : 1u;
             for (UInt32 i = 0; i < chunk; i++) {
-                out[2 * i] = left[offset + i];
-                out[2 * i + 1] = right[offset + i];
+                out[2 * i] = left[(size_t)(offset + i) * channels0];
+                out[2 * i + 1] = right[(size_t)(offset + i) * channels1];
             }
         }
         uint64_t chunkHostTime = hostTime;
@@ -501,12 +522,20 @@ SarTapSession *sar_tap_create(int mode, const uint32_t *objectIds, int objectIdC
             @kAudioSubTapUIDKey : tapUid,
             @kAudioSubTapDriftCompensationKey : @YES,
         };
+        /*
+         * Documented by Apple (AudioHardware.h): with kAudioAggregateDeviceTapAutoStartKey set to
+         * YES, AudioDeviceStart waits until a tapped process begins playing audio. We want the tap
+         * to start immediately and deliver zero buffers (or no buffers) while nothing plays; the
+         * managed engine already pads a track with silence. Assumption, not proved on hardware:
+         * the pending start also holds up the AirPods, which are both input and output, so the
+         * microphone stayed silent until playback began.
+         */
         NSDictionary *aggregate = @{
             @kAudioAggregateDeviceUIDKey : aggregateUid,
             @kAudioAggregateDeviceNameKey : @"System Audio Recording Tap",
             @kAudioAggregateDeviceIsPrivateKey : @YES,
             @kAudioAggregateDeviceIsStackedKey : @NO,
-            @kAudioAggregateDeviceTapAutoStartKey : @YES,
+            @kAudioAggregateDeviceTapAutoStartKey : @NO,
             @kAudioAggregateDeviceTapListKey : @[ tapEntry ],
         };
         AudioDeviceID aggregateId = kAudioObjectUnknown;
@@ -1134,4 +1163,99 @@ int sar_microphone_authorization_status(void)
                 return -1;
         }
     }
+}
+
+/*
+ * Device property observer.
+ *
+ * Listens for device list and default-device changes so the mic source can switch to another
+ * input while recording and the UI can refresh its device lists. The listener blocks run on a
+ * private serial dispatch queue and only call the registered C callback, which signals a managed
+ * event and does nothing else. Protected by a mutex because start/stop are called from managed
+ * threads, never from the audio callback.
+ */
+static pthread_mutex_t g_device_observer_lock = PTHREAD_MUTEX_INITIALIZER;
+static dispatch_queue_t g_device_observer_queue = NULL;
+static id g_device_observer_blocks[3] = { NULL, NULL, NULL };
+static int g_device_observer_running = 0;
+static void (*g_device_observer_callback)(void *) = NULL;
+static void *g_device_observer_context = NULL;
+
+static void sar_device_observer_remove_locked(void)
+{
+    if (g_device_observer_running) {
+        AudioObjectPropertyAddress addresses[3] = {
+            { kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+            { kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+            { kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        };
+        for (int i = 0; i < 3; i++) {
+            if (g_device_observer_blocks[i]) {
+                AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &addresses[i],
+                                                      g_device_observer_queue,
+                                                      (dispatch_block_t)g_device_observer_blocks[i]);
+                g_device_observer_blocks[i] = NULL;
+            }
+        }
+        g_device_observer_running = 0;
+    }
+    g_device_observer_callback = NULL;
+    g_device_observer_context = NULL;
+}
+
+int sar_device_observer_start(void (*callback)(void *context), void *context)
+{
+    if (!callback)
+        return -1;
+    pthread_mutex_lock(&g_device_observer_lock);
+    sar_device_observer_remove_locked();
+    if (!g_device_observer_queue) {
+        g_device_observer_queue = dispatch_queue_create("com.systemaudiorecording.deviceobserver",
+                                                        DISPATCH_QUEUE_SERIAL);
+    }
+    if (!g_device_observer_queue) {
+        pthread_mutex_unlock(&g_device_observer_lock);
+        return -1;
+    }
+
+    AudioObjectPropertyAddress addresses[3] = {
+        { kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        { kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        { kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+    };
+    void (*cb)(void *) = callback;
+    void *ctx = context;
+    for (int i = 0; i < 3; i++) {
+        g_device_observer_blocks[i] = ^(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses) {
+            (void)inNumberAddresses;
+            (void)inAddresses;
+            cb(ctx);
+        };
+        OSStatus status = AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &addresses[i],
+                                                             g_device_observer_queue,
+                                                             (dispatch_block_t)g_device_observer_blocks[i]);
+        if (status != noErr) {
+            for (int j = 0; j <= i; j++) {
+                AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &addresses[j],
+                                                       g_device_observer_queue,
+                                                       (dispatch_block_t)g_device_observer_blocks[j]);
+                if (g_device_observer_blocks[j])
+                    g_device_observer_blocks[j] = NULL;
+            }
+            pthread_mutex_unlock(&g_device_observer_lock);
+            return -1;
+        }
+    }
+    g_device_observer_callback = callback;
+    g_device_observer_context = context;
+    g_device_observer_running = 1;
+    pthread_mutex_unlock(&g_device_observer_lock);
+    return 0;
+}
+
+void sar_device_observer_stop(void)
+{
+    pthread_mutex_lock(&g_device_observer_lock);
+    sar_device_observer_remove_locked();
+    pthread_mutex_unlock(&g_device_observer_lock);
 }

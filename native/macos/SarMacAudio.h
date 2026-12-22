@@ -95,6 +95,15 @@ uint64_t sar_tap_dropped_frames(const SarTapSession *session);
 uint64_t sar_now_host_time(void);
 void sar_mach_time_info(uint32_t *numer, uint32_t *denom);
 
+/*
+ * Device property listener (kAudioHardwarePropertyDevices, default input, default output).
+ * One observer is active per process; starting replaces any previous one. The callback runs on a
+ * private dispatch queue and must only signal: no Core Audio calls, locking or heavy work.
+ * Returns 0 on success, -1 on failure.
+ */
+int sar_device_observer_start(void (*callback)(void *context), void *context);
+void sar_device_observer_stop(void);
+
 /* Microphone capture (HAL output AudioUnit, 48 kHz interleaved stereo float32). */
 typedef struct SarMicSession SarMicSession;
 

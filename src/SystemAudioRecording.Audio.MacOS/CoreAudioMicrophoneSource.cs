@@ -7,44 +7,100 @@ namespace SystemAudioRecording.Audio.MacOS;
 /// <summary>
 /// Microphone capture through a HAL input AudioUnit. The AudioUnit converts the device format to
 /// interleaved stereo float at the device's sample rate; the core engine resamples to 48 kHz.
+///
+/// Once Start has returned, a disconnected, failed or silent microphone never ends capture (the
+/// owner's rule: only Stop, Discard, quitting, a full disk or an unwritable file may end a
+/// recording). The worker switches to the current default input device while the chosen
+/// microphone is missing, returns to the chosen microphone when it comes back, and fills time
+/// with silence while no input device exists. The engine places every block by its timestamp and
+/// frame position, so the track clock keeps running across devices and sample-rate changes.
 /// </summary>
 public sealed class CoreAudioMicrophoneSource : IAudioSource, IDroppedFrameSource
 {
     private const uint HostTimeInvalidFlag = 0x1;
     private const int OutputChannels = 2;
+    private const int DefaultSampleRate = 48000;
     private const double StallWarningSeconds = 5.0;
+    private const int SilenceBlockMilliseconds = 10;
+    private const int DevicePollMilliseconds = 250;
+    private const int InitialBackoffMilliseconds = 100;
+    private const int MaxBackoffMilliseconds = 1000;
 
     private readonly object _gate = new();
     private readonly HostTimeConverter _hostTime;
     private readonly ZeroBufferTracker _zeroTracker = new();
+    private readonly string? _stickyUid;
+    private readonly IDeviceChangeNotifier? _deviceNotifier;
     private IntPtr _session;
-    private readonly AudioStreamFormat _format;
+    private AudioStreamFormat _format;
+    private string _displayName;
+    private uint _currentDeviceId;
+    private string? _currentDeviceUid;
     private Thread? _worker;
     private volatile bool _stopRequested;
     private volatile bool _running;
+    private volatile bool _devicesChanged;
     private bool _disposed;
     private IAudioSink? _sink;
     private long _framePosition;
     private long _droppedFrames;
 
-    private CoreAudioMicrophoneSource(string id, string displayName, IntPtr session, AudioStreamFormat format, HostTimeConverter hostTime)
+    private CoreAudioMicrophoneSource(
+        string id,
+        string displayName,
+        IntPtr session,
+        AudioStreamFormat format,
+        HostTimeConverter hostTime,
+        string? stickyUid,
+        uint deviceId,
+        string? deviceUid,
+        IDeviceChangeNotifier? deviceNotifier)
     {
         Id = id;
-        DisplayName = displayName;
+        _displayName = displayName;
         _session = session;
         _format = format;
         _hostTime = hostTime;
+        _stickyUid = stickyUid;
+        _currentDeviceId = deviceId;
+        _currentDeviceUid = deviceUid;
+        _deviceNotifier = deviceNotifier;
     }
 
     public string Id { get; }
-    public string DisplayName { get; }
+    public string DisplayName
+    {
+        get
+        {
+            lock (_gate)
+                return _displayName;
+        }
+    }
     public RecordingSourceKind Kind => RecordingSourceKind.Microphone;
-    public AudioStreamFormat Format => _format;
+    public AudioStreamFormat Format
+    {
+        get
+        {
+            lock (_gate)
+                return _format;
+        }
+    }
     public bool IsRunning => _running && !_stopRequested;
     public long DroppedFrames => Interlocked.Read(ref _droppedFrames);
     public event Action<SourceFault>? Faulted;
 
-    public static CoreAudioMicrophoneSource Create(string id, string displayName, uint deviceId)
+    /// <param name="deviceId">The initial input device (0 lets Core Audio choose the default).</param>
+    /// <param name="preferredUid">
+    /// The device the recording should stay on while it is connected; when null the initial device
+    /// (normally the default input) becomes the sticky one.
+    /// </param>
+    /// <param name="deviceNotifier">Optional Core Audio device listener used to react to device changes.</param>
+    public static CoreAudioMicrophoneSource Create(
+        string id,
+        string displayName,
+        uint deviceId,
+        string? preferredUid = null,
+        IDeviceChangeNotifier? deviceNotifier = null)
     {
         if (!MacAudioNative.TryLoad(out string? loadError))
             throw new CaptureUnavailableException(loadError ?? "The macOS audio helper could not be loaded.");
@@ -63,8 +119,43 @@ public sealed class CoreAudioMicrophoneSource : IAudioSource, IDroppedFrameSourc
             if (sampleRate <= 0)
                 throw new CaptureUnavailableException("The microphone reported an invalid sample rate.");
             (uint numer, uint denom) = MacAudioNative.GetMachTimebase();
-            return new CoreAudioMicrophoneSource(id, displayName, session, new AudioStreamFormat(sampleRate, OutputChannels),
-                new HostTimeConverter(numer, denom, Stopwatch.Frequency));
+
+            uint currentDeviceId = deviceId;
+            string? currentDeviceUid = null;
+            string resolvedName = displayName;
+            try
+            {
+                IReadOnlyList<InputDeviceInfo> devices = MacAudioNative.ListInputDevices();
+                foreach (InputDeviceInfo candidate in devices)
+                {
+                    bool matches = deviceId != 0
+                        ? candidate.DeviceId == deviceId
+                        : candidate.IsDefault;
+                    if (!matches)
+                        continue;
+                    currentDeviceId = candidate.DeviceId;
+                    currentDeviceUid = string.IsNullOrEmpty(candidate.Uid) ? null : candidate.Uid;
+                    if (string.IsNullOrWhiteSpace(resolvedName) || resolvedName == "Microphone")
+                        resolvedName = string.IsNullOrEmpty(candidate.Name) ? "Microphone" : candidate.Name;
+                    break;
+                }
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+            {
+                // Device lookup is only used to remember which microphone to return to.
+            }
+
+            string? stickyUid = string.IsNullOrEmpty(preferredUid) ? currentDeviceUid : preferredUid;
+            return new CoreAudioMicrophoneSource(
+                id,
+                resolvedName,
+                session,
+                new AudioStreamFormat(sampleRate, OutputChannels),
+                new HostTimeConverter(numer, denom, Stopwatch.Frequency),
+                stickyUid,
+                currentDeviceId,
+                currentDeviceUid,
+                deviceNotifier);
         }
         catch
         {
@@ -83,11 +174,11 @@ public sealed class CoreAudioMicrophoneSource : IAudioSource, IDroppedFrameSourc
                 throw new InvalidOperationException("The capture source is already running.");
             if (_session == IntPtr.Zero)
                 throw new CaptureUnavailableException("The microphone is no longer available.");
-            if (!MacAudioNative.MicStart(_session, out string error))
-                throw new CaptureUnavailableException(string.IsNullOrWhiteSpace(error) ? "The microphone could not be started." : error);
             _sink = sink;
             _stopRequested = false;
             _running = true;
+            _devicesChanged = false;
+            _deviceNotifier?.DevicesChanged += OnDevicesChanged;
             _worker = new Thread(Run)
             {
                 IsBackground = true,
@@ -111,11 +202,25 @@ public sealed class CoreAudioMicrophoneSource : IAudioSource, IDroppedFrameSourc
         }
         if (worker is not null && worker != Thread.CurrentThread)
             worker.Join(TimeSpan.FromSeconds(3));
+        if (_deviceNotifier is not null)
+            _deviceNotifier.DevicesChanged -= OnDevicesChanged;
+
+        IntPtr leftover = IntPtr.Zero;
         lock (_gate)
         {
-            if (_session != IntPtr.Zero)
-                MacAudioNative.MicStop(_session);
             _sink = null;
+            // Only touch the session here when the worker has actually exited. A destroyed worker
+            // clears _session under this lock before stopping and destroying it.
+            if (worker is null || !worker.IsAlive)
+            {
+                leftover = _session;
+                _session = IntPtr.Zero;
+            }
+        }
+        if (leftover != IntPtr.Zero)
+        {
+            MacAudioNative.MicStop(leftover);
+            MacAudioNative.MicDestroy(leftover);
         }
     }
 
@@ -127,94 +232,349 @@ public sealed class CoreAudioMicrophoneSource : IAudioSource, IDroppedFrameSourc
             if (_disposed)
                 return;
             _disposed = true;
-            if (_session != IntPtr.Zero)
-            {
-                MacAudioNative.MicDestroy(_session);
-                _session = IntPtr.Zero;
-            }
         }
+    }
+
+    private void OnDevicesChanged()
+    {
+        // Runs on the device listener thread: signal only.
+        _devicesChanged = true;
     }
 
     private void Run()
     {
         float[] buffer = new float[MacAudioNative.MaxBlockFrames * OutputChannels];
-        long stallTicks = (long)Math.Round(StallWarningSeconds * Stopwatch.Frequency);
+        float[] silence = new float[MacAudioNative.MaxBlockFrames * OutputChannels];
+        long stallTicks = MillisecondsToTicks(StallWarningSeconds * 1000.0);
         long lastBlockTicks = Stopwatch.GetTimestamp();
         bool stallReported = false;
+        bool outageReported = false;
+        bool noDeviceReported = false;
+        bool initialDevice = true;
 
-        while (!_stopRequested)
+        IntPtr session;
+        lock (_gate)
         {
-            IntPtr session = _session;
-            if (session == IntPtr.Zero)
-                break;
+            session = _session;
+            _session = IntPtr.Zero;
+        }
+        bool sessionStarted = false;
+        uint currentDeviceId = _currentDeviceId;
+        string? currentDeviceUid = _currentDeviceUid;
+        int sampleRate;
+        string deviceName;
+        lock (_gate)
+        {
+            sampleRate = _format.SampleRate > 0 ? _format.SampleRate : DefaultSampleRate;
+            deviceName = _displayName;
+        }
+        int backoffMilliseconds = InitialBackoffMilliseconds;
+        long nextAttemptTicks = 0;
+        long nextDevicePoll = 0;
 
-            int frames;
-            ulong hostTime = 0;
-            uint flags = 0;
-            try
+        try
+        {
+            while (!_stopRequested)
             {
-                frames = MacAudioNative.MicRead(session, buffer, MacAudioNative.MaxBlockFrames, out hostTime, out flags);
-            }
-            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
-            {
-                RaiseFault(new SourceFault(FaultKind.BackendUnavailable, $"Microphone capture stopped: {ex.Message}", true, ex));
-                break;
-            }
-            if (frames < 0)
-            {
-                if (!_stopRequested)
-                    RaiseFault(new SourceFault(FaultKind.DeviceChanged, "The microphone stopped delivering audio. Check that the input device is still connected, then start the recording again.", true));
-                break;
-            }
+                long now = Stopwatch.GetTimestamp();
 
-            long now = Stopwatch.GetTimestamp();
-            if (frames > 0)
-            {
-                lastBlockTicks = now;
-                stallReported = false;
+                if (_devicesChanged || now >= nextDevicePoll)
+                {
+                    _devicesChanged = false;
+                    nextDevicePoll = now + MillisecondsToTicks(DevicePollMilliseconds);
 
-                ReadOnlySpan<float> samples = buffer.AsSpan(0, frames * OutputChannels);
-                long timestamp = (flags & HostTimeInvalidFlag) != 0 ? now : _hostTime.ToStopwatchTicks(hostTime);
-                if (timestamp <= 0)
-                    timestamp = now;
+                    IReadOnlyList<InputDeviceInfo> devices;
+                    try
+                    {
+                        devices = MacAudioNative.ListInputDevices();
+                    }
+                    catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+                    {
+                        RaiseFault(new SourceFault(FaultKind.BackendUnavailable, $"Microphone capture stopped: {ex.Message}", true, ex));
+                        break;
+                    }
+                    catch
+                    {
+                        devices = Array.Empty<InputDeviceInfo>();
+                    }
+
+                    InputDeviceInfo? desired = MicrophoneDeviceSelector.Select(devices, _stickyUid);
+                    if (desired is null)
+                    {
+                        if (session != IntPtr.Zero)
+                        {
+                            DetachAndDestroy(ref session);
+                            sessionStarted = false;
+                            _zeroTracker.Reset();
+                        }
+                        if (!noDeviceReported)
+                        {
+                            noDeviceReported = true;
+                            RaiseFault(new SourceFault(
+                                FaultKind.DeviceChanged,
+                                "No microphone is connected. Recording continues with silence; connect a microphone to resume.",
+                                false));
+                        }
+                    }
+                    else if (session == IntPtr.Zero)
+                    {
+                        if (now >= nextAttemptTicks)
+                        {
+                            if (TryOpenDevice(desired.Value, out IntPtr opened, out int openedRate, out string error))
+                            {
+                                session = opened;
+                                sessionStarted = true;
+                                currentDeviceId = desired.Value.DeviceId;
+                                currentDeviceUid = string.IsNullOrEmpty(desired.Value.Uid) ? null : desired.Value.Uid;
+                                sampleRate = openedRate;
+                                deviceName = string.IsNullOrEmpty(desired.Value.Name) ? "Microphone" : desired.Value.Name;
+                                lock (_gate)
+                                {
+                                    _session = session;
+                                    _format = new AudioStreamFormat(sampleRate, OutputChannels);
+                                    _displayName = deviceName;
+                                    _currentDeviceId = currentDeviceId;
+                                    _currentDeviceUid = currentDeviceUid;
+                                }
+                                noDeviceReported = false;
+                                outageReported = false;
+                                backoffMilliseconds = InitialBackoffMilliseconds;
+                                _zeroTracker.Reset();
+                                stallReported = false;
+                                lastBlockTicks = Stopwatch.GetTimestamp();
+                                if (!initialDevice)
+                                {
+                                    RaiseFault(new SourceFault(
+                                        FaultKind.DeviceChanged,
+                                        $"The microphone in use is now \"{deviceName}\". Recording continues.",
+                                        false));
+                                }
+                                initialDevice = false;
+                                continue;
+                            }
+                            ReportOutageOnce(ref outageReported, $"Microphone capture is reconnecting: {error} The recording continues.");
+                            nextAttemptTicks = Stopwatch.GetTimestamp() + MillisecondsToTicks(backoffMilliseconds);
+                            backoffMilliseconds = Math.Min(backoffMilliseconds * 2, MaxBackoffMilliseconds);
+                        }
+                    }
+                    else if (!MicrophoneDeviceSelector.IsSameDevice(desired.Value, currentDeviceId, currentDeviceUid))
+                    {
+                        // The chosen microphone is gone, or the original one has come back.
+                        DetachAndDestroy(ref session);
+                        sessionStarted = false;
+                        _zeroTracker.Reset();
+                        nextAttemptTicks = 0;
+                        continue;
+                    }
+                }
+
+                if (session == IntPtr.Zero)
+                {
+                    int rate = sampleRate > 0 ? sampleRate : DefaultSampleRate;
+                    int frames = Math.Clamp(rate * SilenceBlockMilliseconds / 1000, 1, MacAudioNative.MaxBlockFrames);
+                    ReadOnlySpan<float> block = silence.AsSpan(0, frames * OutputChannels);
+                    long timestamp = Stopwatch.GetTimestamp();
+                    try
+                    {
+                        _sink?.Write(block, _framePosition, timestamp, rate, OutputChannels);
+                    }
+                    catch (Exception ex)
+                    {
+                        RaiseFault(new SourceFault(FaultKind.Other, $"Writing captured audio failed: {ex.Message}", true, ex));
+                        break;
+                    }
+                    _framePosition += frames;
+                    SleepInSlices(SilenceBlockMilliseconds);
+                    continue;
+                }
+
+                if (!sessionStarted)
+                {
+                    (bool started, string startError) = TryStartInitialSession(session);
+                    if (!started)
+                    {
+                        DetachAndDestroy(ref session);
+                        ReportOutageOnce(ref outageReported, $"Microphone capture is reconnecting: {startError} The recording continues.");
+                        nextAttemptTicks = Stopwatch.GetTimestamp() + MillisecondsToTicks(backoffMilliseconds);
+                        backoffMilliseconds = Math.Min(backoffMilliseconds * 2, MaxBackoffMilliseconds);
+                        continue;
+                    }
+                    (int rate, _) = MacAudioNative.MicFormat(session);
+                    if (rate > 0)
+                        sampleRate = rate;
+                    lock (_gate)
+                    {
+                        _session = session;
+                        _format = new AudioStreamFormat(sampleRate, OutputChannels);
+                    }
+                    sessionStarted = true;
+                    initialDevice = false;
+                    _zeroTracker.Reset();
+                    stallReported = false;
+                    lastBlockTicks = Stopwatch.GetTimestamp();
+                }
+
+                int framesRead;
+                ulong hostTime = 0;
+                uint flags = 0;
                 try
                 {
-                    _sink?.Write(samples, _framePosition, timestamp, _format.SampleRate, OutputChannels);
+                    framesRead = MacAudioNative.MicRead(session, buffer, MacAudioNative.MaxBlockFrames, out hostTime, out flags);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
                 {
-                    RaiseFault(new SourceFault(FaultKind.Other, $"Writing captured audio failed: {ex.Message}", true, ex));
+                    RaiseFault(new SourceFault(FaultKind.BackendUnavailable, $"Microphone capture stopped: {ex.Message}", true, ex));
                     break;
                 }
-                _framePosition += frames;
-                Interlocked.Exchange(ref _droppedFrames, (long)MacAudioNative.MicDroppedFrames(session));
 
-                if (_zeroTracker.Observe(samples, _format.SampleRate))
+                if (framesRead < 0)
                 {
-                    MacCapturePermission permission = MacAudioNative.MicrophoneAuthorization();
-                    string message = permission == MacCapturePermission.Denied
-                        ? MacPermissionLinks.MicrophonePermissionDeniedMessage($"\"{DisplayName}\"")
-                        : $"No audio samples have arrived from \"{DisplayName}\". The microphone may be muted, covered, or not the one selected.";
-                    RaiseFault(new SourceFault(
-                        permission == MacCapturePermission.Denied ? FaultKind.PermissionDenied : FaultKind.Other,
-                        message,
-                        false));
+                    // Not terminal: drop the failing session and pick a microphone again with backoff.
+                    DetachAndDestroy(ref session);
+                    sessionStarted = false;
+                    _zeroTracker.Reset();
+                    ReportOutageOnce(ref outageReported, "The microphone stopped delivering audio and is being reconnected. The recording continues.");
+                    nextAttemptTicks = Stopwatch.GetTimestamp() + MillisecondsToTicks(backoffMilliseconds);
+                    backoffMilliseconds = Math.Min(backoffMilliseconds * 2, MaxBackoffMilliseconds);
+                    nextDevicePoll = 0;
+                    continue;
                 }
-            }
-            else
-            {
-                Thread.Sleep(2);
-                if (!stallReported && now - lastBlockTicks >= stallTicks)
+
+                now = Stopwatch.GetTimestamp();
+                if (framesRead > 0)
                 {
-                    stallReported = true;
-                    RaiseFault(new SourceFault(
-                        FaultKind.DeviceChanged,
-                        $"\"{DisplayName}\" has not delivered audio for {StallWarningSeconds:0} seconds. The input device may have been disconnected or switched.",
-                        false));
+                    lastBlockTicks = now;
+                    stallReported = false;
+                    ReadOnlySpan<float> samples = buffer.AsSpan(0, framesRead * OutputChannels);
+                    long timestamp = (flags & HostTimeInvalidFlag) != 0 ? now : _hostTime.ToStopwatchTicks(hostTime);
+                    if (timestamp <= 0)
+                        timestamp = now;
+                    try
+                    {
+                        _sink?.Write(samples, _framePosition, timestamp, sampleRate, OutputChannels);
+                    }
+                    catch (Exception ex)
+                    {
+                        RaiseFault(new SourceFault(FaultKind.Other, $"Writing captured audio failed: {ex.Message}", true, ex));
+                        break;
+                    }
+                    _framePosition += framesRead;
+                    Interlocked.Exchange(ref _droppedFrames, (long)MacAudioNative.MicDroppedFrames(session));
+
+                    if (_zeroTracker.Observe(samples, sampleRate))
+                    {
+                        MacCapturePermission permission = MacAudioNative.MicrophoneAuthorization();
+                        string message = permission == MacCapturePermission.Denied
+                            ? MacPermissionLinks.MicrophonePermissionDeniedMessage($"\"{deviceName}\"")
+                            : $"No audio samples have arrived from \"{deviceName}\". The microphone may be muted, covered, or not the one selected.";
+                        RaiseFault(new SourceFault(
+                            permission == MacCapturePermission.Denied ? FaultKind.PermissionDenied : FaultKind.Other,
+                            message,
+                            false));
+                    }
+                }
+                else
+                {
+                    Thread.Sleep(2);
+                    if (!stallReported && now - lastBlockTicks >= stallTicks)
+                    {
+                        stallReported = true;
+                        RaiseFault(new SourceFault(
+                            FaultKind.DeviceChanged,
+                            $"\"{deviceName}\" has not delivered audio for {StallWarningSeconds:0} seconds. The input device may have been disconnected or switched.",
+                            false));
+                    }
                 }
             }
         }
+        finally
+        {
+            DetachAndDestroy(ref session);
+            lock (_gate)
+                _sink = null;
+        }
     }
+
+    private static (bool Started, string Error) TryStartInitialSession(IntPtr session)
+    {
+        try
+        {
+            if (MacAudioNative.MicStart(session, out string error))
+                return (true, string.Empty);
+            return (false, string.IsNullOrWhiteSpace(error) ? "The microphone could not be started." : error);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private static bool TryOpenDevice(InputDeviceInfo device, out IntPtr session, out int sampleRate, out string error)
+    {
+        session = IntPtr.Zero;
+        sampleRate = 0;
+        error = string.Empty;
+        try
+        {
+            IntPtr created = MacAudioNative.MicCreate(device.DeviceId, out string createError);
+            if (created == IntPtr.Zero)
+            {
+                error = string.IsNullOrWhiteSpace(createError) ? "The microphone could not be opened." : createError;
+                return false;
+            }
+            if (!MacAudioNative.MicStart(created, out string startError))
+            {
+                MacAudioNative.MicDestroy(created);
+                error = string.IsNullOrWhiteSpace(startError) ? "The microphone could not be started." : startError;
+                return false;
+            }
+            (int rate, _) = MacAudioNative.MicFormat(created);
+            sampleRate = rate > 0 ? rate : DefaultSampleRate;
+            session = created;
+            return true;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        {
+            error = ex.Message;
+            return false;
+        }
+    }
+
+    private void DetachAndDestroy(ref IntPtr session)
+    {
+        if (session == IntPtr.Zero)
+            return;
+        lock (_gate)
+        {
+            if (_session == session)
+                _session = IntPtr.Zero;
+        }
+        MacAudioNative.MicStop(session);
+        MacAudioNative.MicDestroy(session);
+        session = IntPtr.Zero;
+    }
+
+    private void ReportOutageOnce(ref bool outageReported, string message)
+    {
+        if (outageReported)
+            return;
+        outageReported = true;
+        RaiseFault(new SourceFault(FaultKind.DeviceChanged, message, false));
+    }
+
+    private void SleepInSlices(int milliseconds)
+    {
+        int remaining = milliseconds;
+        while (remaining > 0 && !_stopRequested)
+        {
+            int slice = Math.Min(remaining, 5);
+            Thread.Sleep(slice);
+            remaining -= slice;
+        }
+    }
+
+    private static long MillisecondsToTicks(double milliseconds) =>
+        (long)Math.Round(milliseconds * Stopwatch.Frequency / 1000.0);
 
     private void RaiseFault(SourceFault fault)
     {
