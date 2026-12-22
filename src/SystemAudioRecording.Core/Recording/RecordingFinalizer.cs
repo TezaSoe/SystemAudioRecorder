@@ -227,19 +227,12 @@ public static class RecordingFinalizer
                 {
                     if (File.Exists(target))
                     {
-                        if (!TryGetFrames(target, out _))
-                        {
-                            string desired = Path.GetFileNameWithoutExtension(target);
-                            target = FileNames.GetUniquePath(folder, desired, ".wav");
-                            track.Track.FinalPath = target;
-                            store?.Save(manifest);
-                            File.Move(track.Path, target, overwrite: false);
-                        }
+                        string desired = Path.GetFileNameWithoutExtension(target);
+                        target = FileNames.GetUniquePath(folder, desired, ".wav");
+                        track.Track.FinalPath = target;
+                        store?.Save(manifest);
                     }
-                    else
-                    {
-                        File.Move(track.Path, target, overwrite: false);
-                    }
+                    File.Move(track.Path, target, overwrite: false);
                 }
                 wavOutputs.Add(target);
                 finalTracks.Add(new TrackFinalization(track.Track.SourceKey, track.Track.Kind, track.Track.DisplayName, target));

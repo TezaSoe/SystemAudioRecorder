@@ -322,6 +322,45 @@ public class CrashFinalizationTests
         }
     }
 
+    [Theory]
+    [InlineData(OutputMode.Separate)]
+    [InlineData(OutputMode.Both)]
+    public async Task Existing_valid_final_does_not_absorb_part_audio(OutputMode mode)
+    {
+        using var folder = new TempFolder();
+        string baseName = "2026-12-22_10-00-00_collision";
+        string sysFinal = Path.Combine(folder.Path, baseName + "_system.wav");
+        string micFinal = Path.Combine(folder.Path, baseName + "_microphone.wav");
+        string mixedFinal = Path.Combine(folder.Path, baseName + "_mixed.wav");
+        string sysTemp = Path.Combine(folder.Path, TempName(baseName, "system"));
+        string micTemp = Path.Combine(folder.Path, TempName(baseName, "microphone"));
+        WriteWav(sysTemp, SystemFrames, 440);
+        WriteWav(micTemp, MicFrames, 880);
+        WriteWav(sysFinal, 2400, 660);
+        byte[] existingBefore = await File.ReadAllBytesAsync(sysFinal);
+        var manifest = CreateManifest(folder.Path, mode, RecordingFormat.Wav, baseName, withPlannedPaths: true);
+        new PendingRecordingStore(folder.Path).Save(manifest);
+
+        RecoverySummary summary = await new RecoveryService().RecoverPendingAsync(folder.Path, new AudioConversionService());
+
+        Assert.Empty(summary.Errors);
+        RecoveredRecording recovered = Assert.Single(summary.Recovered);
+        Assert.Empty(new PendingRecordingStore(folder.Path).LoadAll());
+        Assert.Empty(Directory.GetFiles(folder.Path, "*.part"));
+        Assert.Equal(existingBefore, await File.ReadAllBytesAsync(sysFinal));
+        Assert.DoesNotContain(sysFinal, recovered.Outcome.FinalOutputPaths);
+
+        string newSys = Path.Combine(folder.Path, baseName + "_system_2.wav");
+        Assert.Contains(newSys, recovered.Outcome.FinalOutputPaths);
+        Assert.Equal(SystemFrames, new WavReader(newSys).FrameCount);
+        Assert.Equal(MicFrames, new WavReader(micFinal).FrameCount);
+        if (mode == OutputMode.Both)
+        {
+            Assert.Contains(mixedFinal, recovered.Outcome.FinalOutputPaths);
+            Assert.Equal(MixedFrames, new WavReader(mixedFinal).FrameCount);
+        }
+    }
+
     [Fact]
     public async Task Legacy_manifest_with_mp3_target_keeps_wav_and_offers_conversion()
     {
