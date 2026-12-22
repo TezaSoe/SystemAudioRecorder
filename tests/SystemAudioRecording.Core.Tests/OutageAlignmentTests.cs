@@ -37,8 +37,8 @@ public class OutageAlignmentTests
 
             if (elapsedMs == 0)
                 firstCaptureMs = captureMs;
-            bool pulse = elapsedMs == 900;
-            if (pulse)
+            bool pulse = elapsedMs == 0 || elapsedMs == 900;
+            if (elapsedMs == 900)
                 pulseCaptureMs = captureMs;
             blocks.Add(new ScriptedBlock(pulse ? CreatePulse() : new float[BlockFrames * 2], MsToTicks(captureMs)));
         }
@@ -79,8 +79,8 @@ public class OutageAlignmentTests
 
             if (elapsedMs == 0)
                 firstOffsetTicks = MsToTicks(captureMs);
-            bool pulse = elapsedMs == 600;
-            if (pulse)
+            bool pulse = elapsedMs == 0 || elapsedMs == 600;
+            if (elapsedMs == 600)
                 pulseOffsetTicks = MsToTicks(captureMs);
             blocks.Add(new ScriptedBlock(pulse ? CreatePulse() : new float[BlockFrames * 2], MsToTicks(captureMs)));
         }
@@ -116,17 +116,23 @@ public class OutageAlignmentTests
             string micPath = Assert.Single(result.OutputPaths);
             using var reader = new WavReader(micPath);
             float[] samples = reader.ReadAllForTests();
-            int firstSoundFrame = -1;
+            var pulseOnsetFrames = new List<int>();
+            int quietGapFrames = AppConstants.SampleRate / 200;
+            int lastLoudFrame = -1;
             for (int frame = 0; frame < samples.Length / 2; frame++)
             {
                 if (Math.Abs(samples[frame * 2]) > 0.05f)
                 {
-                    firstSoundFrame = frame;
-                    break;
+                    if (lastLoudFrame < 0 || frame - lastLoudFrame > quietGapFrames)
+                        pulseOnsetFrames.Add(frame);
+                    lastLoudFrame = frame;
                 }
             }
-            Assert.True(firstSoundFrame >= 0, "The fallback-device pulse was not found in the recording.");
-            return firstSoundFrame * 1000.0 / AppConstants.SampleRate;
+            Assert.True(pulseOnsetFrames.Count >= 2,
+                $"Expected a reference pulse and a tested pulse, found {pulseOnsetFrames.Count} pulse onset(s).");
+            int referenceFrame = pulseOnsetFrames[0];
+            int testedFrame = pulseOnsetFrames[1];
+            return (testedFrame - referenceFrame) * 1000.0 / AppConstants.SampleRate;
         }
         finally
         {

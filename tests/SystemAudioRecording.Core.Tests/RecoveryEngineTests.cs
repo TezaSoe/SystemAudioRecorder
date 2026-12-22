@@ -9,6 +9,15 @@ namespace SystemAudioRecording.Core.Tests;
 
 public class RecoveryEngineTests
 {
+    private const int OutputRate = 48_000;
+    private const int BlockMs = 10;
+    private const int TimelineMs = 1_500;
+    private const int FirstPulseMs = 500;
+    private const int PulseIntervalMs = 300;
+    private const int PulseMs = 70;
+    private const double PulseAmplitude = 0.4;
+    private static readonly int[] AllPulseMs = { 500, 800, 1_100, 1_400 };
+
     private static RecordingRequest Request(string folder, params RecordingSourceRequest[] sources) =>
         new(folder, OutputMode.Separate, RecordingFormat.Wav, AppConstants.DefaultMp3BitrateKbps, AppConstants.DefaultOpusBitrateKbps, sources);
 
@@ -52,10 +61,17 @@ public class RecoveryEngineTests
         return TestAudio.MaxAbs(stereo.AsSpan(start * 2, (end - start) * 2));
     }
 
-    private static int FirstPulseOnsetFrame(float[] stereo, double threshold = 0.08)
+    private static long MsToTicks(double milliseconds) =>
+        (long)Math.Round(milliseconds * Stopwatch.Frequency / 1000.0);
+
+    private static int FindPulseOnsetNear(float[] stereo, double expectedMs, double searchRadiusMs = 120, double threshold = 0.08)
     {
         int frames = stereo.Length / 2;
-        for (int i = 0; i < frames; i++)
+        int expectedFrame = (int)Math.Round(expectedMs * OutputRate / 1000.0);
+        int searchFrames = (int)Math.Round(searchRadiusMs * OutputRate / 1000.0);
+        int start = Math.Max(0, expectedFrame - searchFrames);
+        int end = Math.Min(frames - 1, expectedFrame + searchFrames);
+        for (int i = start; i <= end; i++)
         {
             if (Math.Abs(stereo[i * 2]) > threshold)
                 return i;
@@ -63,203 +79,85 @@ public class RecoveryEngineTests
         return -1;
     }
 
-    private static double ToneAmplitudeInPulseAfter(float[] stereo, double frequency, double afterSeconds, double threshold = 0.15)
+    private static void AssertExpectedPulses(float[] stereo, string track, double toneHz, params int[] expectedMs)
     {
-        int start = (int)(afterSeconds * 48_000);
-        int frames = stereo.Length / 2;
-        int onset = -1;
-        for (int i = start; i < frames; i++)
+        foreach (int ms in expectedMs)
         {
-            if (Math.Abs(stereo[i * 2]) > threshold)
+            int onset = FindPulseOnsetNear(stereo, ms);
+            Assert.True(onset >= 0, $"{track} has no pulse near the expected absolute position {ms} ms.");
+            double actualMs = onset / (double)OutputRate * 1000.0;
+            Assert.True(Math.Abs(actualMs - ms) <= 50,
+                $"{track} pulse expected at {ms} ms was found at {actualMs:0.0} ms.");
+            Assert.InRange(ToneAmplitudeAtPulse(stereo, toneHz, onset), 0.25, 0.5);
+        }
+    }
+
+    private static void AssertSilence(float[] stereo, string track, int startMs, int endMs)
+    {
+        double max = MaxAbsInWindow(stereo, startMs * OutputRate / 1000, (endMs - startMs) * OutputRate / 1000);
+        Assert.True(max < 0.05, $"{track} must be silent from {startMs} to {endMs} ms, but max amplitude was {max:0.000}.");
+    }
+
+    private static void AssertTrackLengths(WavReader systemReader, WavReader micReader)
+    {
+        double lengthDifferenceMs = Math.Abs(systemReader.FrameCount - micReader.FrameCount) / 48.0;
+        Assert.True(lengthDifferenceMs < 50, $"Tracks differ by {lengthDifferenceMs:0.0} ms.");
+        Assert.InRange(systemReader.Duration.TotalSeconds, 0.9, 1.8);
+        Assert.InRange(micReader.Duration.TotalSeconds, 0.9, 1.8);
+    }
+
+    private static List<ScriptedBlock> BuildScriptedTrack(
+        double frequency,
+        (int StartMs, int EndMs)[] outages,
+        int? rateChangeMs = null,
+        int? channelsChangeMs = null,
+        (int AtMs, SourceFault Fault)[]? faultEvents = null)
+    {
+        var blocks = new List<ScriptedBlock>();
+        var events = faultEvents ?? Array.Empty<(int AtMs, SourceFault Fault)>();
+        bool[] emitted = new bool[events.Length];
+        long firstFrame = 0;
+        for (int tMs = 0; tMs < TimelineMs; tMs += BlockMs)
+        {
+            if (outages.Any(o => tMs >= o.StartMs && tMs < o.EndMs))
+                continue;
+
+            int sampleRate = rateChangeMs.HasValue && tMs >= rateChangeMs.Value ? 44_100 : 48_000;
+            int channels = channelsChangeMs.HasValue && tMs >= channelsChangeMs.Value ? 1 : 2;
+            int frames = sampleRate * BlockMs / 1000;
+            float[] samples = new float[frames * channels];
+            for (int i = 0; i < frames; i++)
             {
-                onset = i;
-                break;
+                double captureMs = tMs + i * 1000.0 / sampleRate;
+                if (captureMs < FirstPulseMs)
+                    continue;
+                double phaseMs = (captureMs - FirstPulseMs) % PulseIntervalMs;
+                if (phaseMs >= PulseMs)
+                    continue;
+                float value = (float)(Math.Sin(2 * Math.PI * frequency * captureMs / 1000.0) * PulseAmplitude);
+                for (int c = 0; c < channels; c++)
+                    samples[i * channels + c] = value;
             }
-        }
-        if (onset < 0)
-            return 0;
-        int length = Math.Min((int)(0.04 * 48_000), frames - onset) * 2;
-        return TestAudio.AmplitudeAt(stereo.AsSpan(onset * 2, length), frequency);
-    }
 
-    private static double PulsePhaseDifferenceMs(int firstOnsetFrame, int secondOnsetFrame, int intervalMilliseconds = 300)
-    {
-        int intervalFrames = intervalMilliseconds * 48;
-        int delta = ((firstOnsetFrame - secondOnsetFrame) % intervalFrames + intervalFrames) % intervalFrames;
-        return Math.Min(delta, intervalFrames - delta) / 48.0;
-    }
-
-    private static int LastPulseOnsetFrame(float[] stereo, double threshold = 0.08)
-    {
-        int frames = stereo.Length / 2;
-        for (int i = frames - 1; i >= 0; i--)
-        {
-            if (Math.Abs(stereo[i * 2]) > threshold)
+            var faults = new List<SourceFault>();
+            for (int i = 0; i < events.Length; i++)
             {
-                // Walk back to the start of this contiguous pulse.
-                while (i > 0 && Math.Abs(stereo[(i - 1) * 2]) > 0.005)
-                    i--;
-                return i;
+                if (!emitted[i] && events[i].AtMs <= tMs)
+                {
+                    faults.Add(events[i].Fault);
+                    emitted[i] = true;
+                }
             }
+            blocks.Add(new ScriptedBlock(samples, sampleRate, channels, firstFrame, MsToTicks(tMs), faults));
+            firstFrame += frames;
         }
-        return -1;
+        return blocks;
     }
 
-    [Fact]
-    public async Task TapRecreateFailures_RecordingSurvives_FilesFullLength_AndAlignedAfterRecovery()
+    private static async Task<(RecordingResult Result, List<RecordingMessage> Messages)> RunScriptedAsync(
+        TempFolder folder,
+        ScriptedAudioCaptureBackend backend)
     {
-        using var folder = new TempFolder();
-        var backend = new FakeAudioCaptureBackend(PulseOptions());
-        var engine = new RecordingEngine(backend, new AudioConversionService());
-        try
-        {
-            await engine.StartAsync(Request(folder.Path,
-                new RecordingSourceRequest(RecordingSourceKind.System),
-                new RecordingSourceRequest(RecordingSourceKind.Microphone)));
-            await WaitForSourcesDeliveredAsync(backend);
-            FakeAudioSource systemSource = backend.CreatedSources.Single(s => s.Kind == RecordingSourceKind.System);
-            await Task.Delay(350);
-            systemSource.SimulateRecreateFailures(4, 25);
-            await Task.Delay(900);
-            RecordingResult result = await engine.StopAsync();
-
-            Assert.True(result.Succeeded, result.Message);
-            string systemPath = Assert.Single(result.OutputPaths, p => p.Contains("_system"));
-            string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
-            using var systemReader = new WavReader(systemPath);
-            using var micReader = new WavReader(micPath);
-            double lengthDifferenceMs = Math.Abs(systemReader.FrameCount - micReader.FrameCount) / 48.0;
-            Assert.True(lengthDifferenceMs < 50, $"Tracks differ by {lengthDifferenceMs:0.0} ms.");
-            Assert.InRange(systemReader.Duration.TotalSeconds, 0.9, 1.8);
-            Assert.InRange(micReader.Duration.TotalSeconds, 0.9, 1.8);
-
-            float[] system = systemReader.ReadAllForTests();
-            float[] mic = micReader.ReadAllForTests();
-            // The first pulse is scheduled 500 ms into capture on both tracks; the outage must be
-            // filled with silence, not remove time from the track. Source startup can add leading
-            // silence, so compare the surviving pulses' phase and end position against the microphone.
-            int systemFirst = FirstPulseOnsetFrame(system);
-            int micFirst = FirstPulseOnsetFrame(mic);
-            Assert.True(micFirst >= 450 * 48, $"First microphone pulse at {micFirst / 48.0:0.0} ms.");
-            Assert.True(systemFirst >= 0, "The system track has no audio after the outage.");
-            double phaseDifferenceMs = PulsePhaseDifferenceMs(systemFirst, micFirst);
-            Assert.True(phaseDifferenceMs <= 50, $"System and microphone pulses differ by {phaseDifferenceMs:0.0} ms.");
-            int systemLast = LastPulseOnsetFrame(system);
-            int micLast = LastPulseOnsetFrame(mic);
-            Assert.True(systemLast >= 0 && micLast >= 0, "Both tracks must still carry pulses at the end.");
-            Assert.True(Math.Abs(systemLast - micLast) / 48.0 <= 50, "The system track must stay on the microphone's pulse grid to the end.");
-            Assert.InRange(ToneAmplitudeAtPulse(system, 440, systemFirst), 0.25, 0.5);
-            Assert.True(MaxAbsInWindow(system, micFirst - 7200, 4800) < 0.05, "No audio should arrive while the tap is being recreated.");
-        }
-        finally
-        {
-            await engine.DisposeAsync();
-        }
-    }
-
-    [Fact]
-    public async Task SourceDisappearAndReturn_RecordingSurvives_AndFillsSilenceAtRightPosition()
-    {
-        using var folder = new TempFolder();
-        var backend = new FakeAudioCaptureBackend(PulseOptions());
-        var engine = new RecordingEngine(backend, new AudioConversionService());
-        try
-        {
-            await engine.StartAsync(Request(folder.Path,
-                new RecordingSourceRequest(RecordingSourceKind.System),
-                new RecordingSourceRequest(RecordingSourceKind.Microphone)));
-            await WaitForSourcesDeliveredAsync(backend);
-            FakeAudioSource systemSource = backend.CreatedSources.Single(s => s.Kind == RecordingSourceKind.System);
-            await Task.Delay(250);
-            systemSource.SimulateDisappear(400);
-            await Task.Delay(900);
-            RecordingResult result = await engine.StopAsync();
-
-            Assert.True(result.Succeeded, result.Message);
-            string systemPath = Assert.Single(result.OutputPaths, p => p.Contains("_system"));
-            string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
-            using var systemReader = new WavReader(systemPath);
-            using var micReader = new WavReader(micPath);
-            Assert.True(Math.Abs(systemReader.FrameCount - micReader.FrameCount) / 48.0 < 50, $"Both files must have the full length: system={systemReader.FrameCount / 48.0:0.0} ms, mic={micReader.FrameCount / 48.0:0.0} ms.");
-            float[] system = systemReader.ReadAllForTests();
-            float[] mic = micReader.ReadAllForTests();
-            int micFirst = FirstPulseOnsetFrame(mic);
-            int systemFirst = FirstPulseOnsetFrame(system);
-            Assert.True(micFirst >= 450 * 48, $"First microphone pulse at {micFirst / 48.0:0.0} ms.");
-            Assert.True(systemFirst >= 0, "The system track must carry audio after the disappearance.");
-            double phaseDifferenceMs = PulsePhaseDifferenceMs(systemFirst, micFirst);
-            Assert.True(phaseDifferenceMs <= 50, $"System and microphone pulses differ by {phaseDifferenceMs:0.0} ms.");
-            int systemLast = LastPulseOnsetFrame(system);
-            int micLast = LastPulseOnsetFrame(mic);
-            Assert.True(systemLast >= 0 && micLast >= 0, "Both tracks must still carry pulses at the end.");
-            Assert.True(Math.Abs(systemLast - micLast) / 48.0 <= 50, "The system track must stay on the microphone's pulse grid to the end.");
-            // The microphone's first pulse is at capture 500 ms; the 250-650 ms gap must silence the
-            // system track across it while the microphone keeps its pulse there and the system
-            // returns on the next grid pulse at capture 800 ms.
-            int captureZero = micFirst - 24_000;
-            int systemPulseAt500 = captureZero + 24_000;
-            Assert.True(MaxAbsInWindow(system, systemPulseAt500, 3360) < 0.05, "The system track must stay silent across the 0.5 s gap position.");
-            Assert.InRange(ToneAmplitudeAtPulse(mic, 220, micFirst), 0.25, 0.5);
-            Assert.InRange(ToneAmplitudeInPulseAfter(system, 440, (captureZero + 650 * 48) / 48_000.0), 0.25, 0.5);
-        }
-        finally
-        {
-            await engine.DisposeAsync();
-        }
-    }
-
-    [Fact]
-    public async Task SampleRateChangeMidRecording_ResetsResamplerAndDrift_AndStaysAligned()
-    {
-        using var folder = new TempFolder();
-        var backend = new FakeAudioCaptureBackend(PulseOptions());
-        var engine = new RecordingEngine(backend, new AudioConversionService());
-        try
-        {
-            await engine.StartAsync(Request(folder.Path,
-                new RecordingSourceRequest(RecordingSourceKind.System),
-                new RecordingSourceRequest(RecordingSourceKind.Microphone)));
-            await WaitForSourcesDeliveredAsync(backend);
-            FakeAudioSource systemSource = backend.CreatedSources.Single(s => s.Kind == RecordingSourceKind.System);
-            await Task.Delay(300);
-            systemSource.SwitchSampleRate(44_100);
-            await Task.Delay(900);
-            RecordingResult result = await engine.StopAsync();
-
-            Assert.True(result.Succeeded, result.Message);
-            string systemPath = Assert.Single(result.OutputPaths, p => p.Contains("_system"));
-            string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
-            using var systemReader = new WavReader(systemPath);
-            using var micReader = new WavReader(micPath);
-            Assert.True(Math.Abs(systemReader.FrameCount - micReader.FrameCount) / 48.0 < 50, $"Both files must have the full length: system={systemReader.FrameCount / 48.0:0.0} ms, mic={micReader.FrameCount / 48.0:0.0} ms.");
-            float[] system = systemReader.ReadAllForTests();
-            float[] mic = micReader.ReadAllForTests();
-            int systemFirst = FirstPulseOnsetFrame(system);
-            int micFirst = FirstPulseOnsetFrame(mic);
-            Assert.True(micFirst >= 450 * 48, $"First microphone pulse at {micFirst / 48.0:0.0} ms.");
-            Assert.True(systemFirst >= 0, "The system track has no audio after the rate change.");
-            double phaseDifferenceMs = PulsePhaseDifferenceMs(systemFirst, micFirst);
-            Assert.True(phaseDifferenceMs <= 50, $"System and microphone pulses differ by {phaseDifferenceMs:0.0} ms.");
-            int systemLast = LastPulseOnsetFrame(system);
-            int micLast = LastPulseOnsetFrame(mic);
-            Assert.True(systemLast >= 0 && micLast >= 0, "Both tracks must still carry pulses at the end.");
-            Assert.True(Math.Abs(systemLast - micLast) / 48.0 <= 50, "The system track must stay on the microphone's pulse grid to the end.");
-            // After the rate change the tone is still 440 Hz at 48 kHz and pulses line up with the microphone track.
-            int captureZero = micFirst - 24_000;
-            int pulseAfterRateChange = captureZero + 38_400;
-            Assert.InRange(ToneAmplitudeInPulseAfter(system, 440, pulseAfterRateChange / 48_000.0 - 0.001), 0.25, 0.5);
-        }
-        finally
-        {
-            await engine.DisposeAsync();
-        }
-    }
-
-    [Fact]
-    public async Task MicrophoneFallback_ContinuesSameTrack_ReportsNewMicrophoneOnce_AndStaysAligned()
-    {
-        using var folder = new TempFolder();
-        var backend = new FakeAudioCaptureBackend(PulseOptions());
         var engine = new RecordingEngine(backend, new AudioConversionService());
         var messages = new List<RecordingMessage>();
         engine.Message += messages.Add;
@@ -268,43 +166,125 @@ public class RecoveryEngineTests
             await engine.StartAsync(Request(folder.Path,
                 new RecordingSourceRequest(RecordingSourceKind.System),
                 new RecordingSourceRequest(RecordingSourceKind.Microphone)));
-            await WaitForSourcesDeliveredAsync(backend);
-            FakeAudioSource micSource = backend.CreatedSources.Single(s => s.Kind == RecordingSourceKind.Microphone);
-            await Task.Delay(250);
-            micSource.SimulateMicrophoneFallback("Built-in Microphone", 200);
-            micSource.SwitchSampleRate(44_100);
-            micSource.SwitchChannels(1);
-            await Task.Delay(800);
+            await WaitUntilAsync(() => backend.DeliveredCount == 2);
             RecordingResult result = await engine.StopAsync();
-
-            Assert.True(result.Succeeded, result.Message);
-            int fallbackMessages = messages.Count(m => m.Text.Contains("Built-in Microphone", StringComparison.Ordinal));
-            Assert.Equal(1, fallbackMessages);
-            string systemPath = Assert.Single(result.OutputPaths, p => p.Contains("_system"));
-            string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
-            using var systemReader = new WavReader(systemPath);
-            using var micReader = new WavReader(micPath);
-            Assert.True(Math.Abs(systemReader.FrameCount - micReader.FrameCount) / 48.0 < 50, $"Both files must have the full length: system={systemReader.FrameCount / 48.0:0.0} ms, mic={micReader.FrameCount / 48.0:0.0} ms.");
-            float[] mic = micReader.ReadAllForTests();
-            float[] system = systemReader.ReadAllForTests();
-            int systemFirst = FirstPulseOnsetFrame(system);
-            int micFirst = FirstPulseOnsetFrame(mic);
-            Assert.True(systemFirst >= 0, "The system track has no audio.");
-            Assert.True(micFirst >= 0, "The microphone track has no audio after the fallback gap.");
-            double phaseDifferenceMs = PulsePhaseDifferenceMs(systemFirst, micFirst);
-            Assert.True(phaseDifferenceMs <= 50, $"System and microphone pulses differ by {phaseDifferenceMs:0.0} ms.");
-            int systemLast = LastPulseOnsetFrame(system);
-            int micLast = LastPulseOnsetFrame(mic);
-            Assert.True(systemLast >= 0 && micLast >= 0, "Both tracks must still carry pulses at the end.");
-            Assert.True(Math.Abs(systemLast - micLast) / 48.0 <= 50, "The microphone track must stay on the system track's pulse grid to the end.");
-            // The microphone continues the same track with its tone after the fallback gap.
-            int captureZero = systemFirst - 24_000;
-            Assert.InRange(ToneAmplitudeInPulseAfter(mic, 220, (captureZero + 450 * 48) / 48_000.0), 0.25, 0.5);
+            return (result, messages);
         }
         finally
         {
             await engine.DisposeAsync();
         }
+    }
+
+    [Fact]
+    public async Task TapRecreateFailures_RecordingSurvives_FilesFullLength_AndAlignedAfterRecovery()
+    {
+        using var folder = new TempFolder();
+        var recreateFaults = Enumerable.Range(1, 4)
+            .Select(i => new SourceFault(
+                FaultKind.DeviceChanged,
+                $"System audio tap recreate attempt {i} failed (fake); retrying while the recording continues.",
+                false))
+            .ToArray();
+        var backend = new ScriptedAudioCaptureBackend(
+            BuildScriptedTrack(440, new[] { (600, 750) },
+                faultEvents: recreateFaults.Select(f => (600, f)).ToArray()),
+            BuildScriptedTrack(220, Array.Empty<(int, int)>()));
+
+        (RecordingResult result, List<RecordingMessage> messages) = await RunScriptedAsync(folder, backend);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Equal(4, messages.Count(m => m.Text.Contains("tap recreate attempt", StringComparison.Ordinal)));
+        string systemPath = Assert.Single(result.OutputPaths, p => p.Contains("_system"));
+        string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
+        using var systemReader = new WavReader(systemPath);
+        using var micReader = new WavReader(micPath);
+        AssertTrackLengths(systemReader, micReader);
+
+        float[] system = systemReader.ReadAllForTests();
+        float[] mic = micReader.ReadAllForTests();
+        AssertExpectedPulses(system, "system", 440, AllPulseMs);
+        AssertExpectedPulses(mic, "microphone", 220, AllPulseMs);
+        AssertSilence(system, "system", 600, 750);
+    }
+
+    [Fact]
+    public async Task SourceDisappearAndReturn_RecordingSurvives_AndFillsSilenceAtRightPosition()
+    {
+        using var folder = new TempFolder();
+        var backend = new ScriptedAudioCaptureBackend(
+            BuildScriptedTrack(440, new[] { (250, 650) }),
+            BuildScriptedTrack(220, Array.Empty<(int, int)>()));
+
+        (RecordingResult result, _) = await RunScriptedAsync(folder, backend);
+
+        Assert.True(result.Succeeded, result.Message);
+        string systemPath = Assert.Single(result.OutputPaths, p => p.Contains("_system"));
+        string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
+        using var systemReader = new WavReader(systemPath);
+        using var micReader = new WavReader(micPath);
+        AssertTrackLengths(systemReader, micReader);
+
+        float[] system = systemReader.ReadAllForTests();
+        float[] mic = micReader.ReadAllForTests();
+        AssertExpectedPulses(system, "system", 440, 800, 1_100, 1_400);
+        AssertExpectedPulses(mic, "microphone", 220, AllPulseMs);
+        AssertSilence(system, "system", 250, 650);
+    }
+
+    [Fact]
+    public async Task SampleRateChangeMidRecording_ResetsResamplerAndDrift_AndStaysAligned()
+    {
+        using var folder = new TempFolder();
+        var backend = new ScriptedAudioCaptureBackend(
+            BuildScriptedTrack(440, Array.Empty<(int, int)>(), rateChangeMs: 300),
+            BuildScriptedTrack(220, Array.Empty<(int, int)>()));
+
+        (RecordingResult result, _) = await RunScriptedAsync(folder, backend);
+
+        Assert.True(result.Succeeded, result.Message);
+        string systemPath = Assert.Single(result.OutputPaths, p => p.Contains("_system"));
+        string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
+        using var systemReader = new WavReader(systemPath);
+        using var micReader = new WavReader(micPath);
+        AssertTrackLengths(systemReader, micReader);
+
+        float[] system = systemReader.ReadAllForTests();
+        float[] mic = micReader.ReadAllForTests();
+        AssertExpectedPulses(system, "system", 440, AllPulseMs);
+        AssertExpectedPulses(mic, "microphone", 220, AllPulseMs);
+    }
+
+    [Fact]
+    public async Task MicrophoneFallback_PreservesAlignment_AndEmitsSingleMessage()
+    {
+        using var folder = new TempFolder();
+        const string fallbackName = "Built-in Microphone";
+        var fallbackFault = new SourceFault(
+            FaultKind.DeviceChanged,
+            $"The selected microphone is no longer available. Recording continues with \"{fallbackName}\".",
+            false);
+        var backend = new ScriptedAudioCaptureBackend(
+            BuildScriptedTrack(440, Array.Empty<(int, int)>()),
+            BuildScriptedTrack(220, new[] { (250, 450) }, rateChangeMs: 450, channelsChangeMs: 450,
+                faultEvents: new[] { (250, fallbackFault) }));
+
+        (RecordingResult result, List<RecordingMessage> messages) = await RunScriptedAsync(folder, backend);
+
+        Assert.True(result.Succeeded, result.Message);
+        int fallbackMessages = messages.Count(m => m.Text.Contains("Built-in Microphone", StringComparison.Ordinal));
+        Assert.Equal(1, fallbackMessages);
+        string systemPath = Assert.Single(result.OutputPaths, p => p.Contains("_system"));
+        string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
+        using var systemReader = new WavReader(systemPath);
+        using var micReader = new WavReader(micPath);
+        AssertTrackLengths(systemReader, micReader);
+
+        float[] system = systemReader.ReadAllForTests();
+        float[] mic = micReader.ReadAllForTests();
+        AssertExpectedPulses(system, "system", 440, AllPulseMs);
+        AssertExpectedPulses(mic, "microphone", 220, AllPulseMs);
+        AssertSilence(mic, "microphone", 250, 450);
     }
 
     [Fact]
@@ -332,5 +312,100 @@ public class RecoveryEngineTests
         {
             await engine.DisposeAsync();
         }
+    }
+
+    private readonly record struct ScriptedBlock(
+        float[] Samples,
+        int SampleRate,
+        int Channels,
+        long FirstFrame,
+        long OffsetTicks,
+        IReadOnlyList<SourceFault> Faults);
+
+    private sealed class ScriptedAudioCaptureBackend : IAudioCaptureBackend
+    {
+        // Far enough ahead of the engine's start anchor that TimelineAligner rebases to the
+        // scripted first timestamp, so wall-clock startup latency cannot shift the track.
+        private readonly long _baseTicks = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 60;
+        private readonly IReadOnlyList<ScriptedBlock> _systemBlocks;
+        private readonly IReadOnlyList<ScriptedBlock> _microphoneBlocks;
+        private int _deliveredCount;
+
+        public ScriptedAudioCaptureBackend(
+            IReadOnlyList<ScriptedBlock> systemBlocks,
+            IReadOnlyList<ScriptedBlock> microphoneBlocks)
+        {
+            _systemBlocks = systemBlocks;
+            _microphoneBlocks = microphoneBlocks;
+        }
+
+        public int DeliveredCount => Volatile.Read(ref _deliveredCount);
+
+        public string Name => "Scripted recovery backend";
+        public BackendAvailability Availability => new(true, null);
+
+        public Task<IReadOnlyList<AudioAppInfo>> GetActiveAppsAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<AudioAppInfo>>(Array.Empty<AudioAppInfo>());
+
+        public Task<IReadOnlyList<AudioDeviceInfo>> GetMicrophonesAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<AudioDeviceInfo>>(new[] { new AudioDeviceInfo("built-in", "Built-in Microphone", true) });
+
+        public Task<IAudioSource> CreateSystemSourceAsync(AudioCaptureRequest request, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IAudioSource>(new ScriptedAudioSource(
+                RecordingSourceKind.System, "Scripted system", _systemBlocks, _baseTicks, MarkDelivered));
+
+        public Task<IAudioSource> CreateApplicationSourceAsync(string appId, AudioCaptureRequest request, CancellationToken cancellationToken = default) =>
+            throw new CaptureUnavailableException("Application audio is not used in this test.");
+
+        public Task<IAudioSource> CreateMicrophoneSourceAsync(string? deviceId, AudioCaptureRequest request, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IAudioSource>(new ScriptedAudioSource(
+                RecordingSourceKind.Microphone, "Scripted microphone", _microphoneBlocks, _baseTicks, MarkDelivered));
+
+        private void MarkDelivered() => Interlocked.Increment(ref _deliveredCount);
+    }
+
+    private sealed class ScriptedAudioSource : IAudioSource
+    {
+        private readonly IReadOnlyList<ScriptedBlock> _blocks;
+        private readonly long _baseTicks;
+        private readonly Action _onDelivered;
+        private bool _running;
+
+        public ScriptedAudioSource(
+            RecordingSourceKind kind,
+            string displayName,
+            IReadOnlyList<ScriptedBlock> blocks,
+            long baseTicks,
+            Action onDelivered)
+        {
+            Kind = kind;
+            DisplayName = displayName;
+            _blocks = blocks;
+            _baseTicks = baseTicks;
+            _onDelivered = onDelivered;
+        }
+
+        public string Id => Kind.ToString();
+        public string DisplayName { get; }
+        public RecordingSourceKind Kind { get; }
+        public AudioStreamFormat Format => new(48_000, 2);
+        public bool IsRunning => _running;
+        public event Action<SourceFault>? Faulted;
+
+        public void Start(IAudioSink sink)
+        {
+            _running = true;
+            foreach (ScriptedBlock block in _blocks)
+            {
+                foreach (SourceFault fault in block.Faults)
+                    Faulted?.Invoke(fault);
+                sink.Write(block.Samples, block.FirstFrame, _baseTicks + block.OffsetTicks, block.SampleRate, block.Channels);
+            }
+            _onDelivered();
+        }
+
+        public void Stop() => _running = false;
+
+        public void Dispose() => Stop();
     }
 }
