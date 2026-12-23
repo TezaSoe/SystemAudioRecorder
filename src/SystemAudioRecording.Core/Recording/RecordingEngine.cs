@@ -98,13 +98,21 @@ public sealed class RecordingEngine : IAsyncDisposable
             var captureRequest = new AudioCaptureRequest(sessionId, request.RequestedByName ?? AppConstants.Name);
             foreach (RecordingSourceRequest sourceRequest in request.Sources)
             {
-                IAudioSource source = sourceRequest.Kind switch
+                IAudioSource source;
+                try
                 {
-                    RecordingSourceKind.System => await _backend.CreateSystemSourceAsync(captureRequest, cancellationToken).ConfigureAwait(false),
-                    RecordingSourceKind.Application => await _backend.CreateApplicationSourceAsync(sourceRequest.ApplicationId!, captureRequest, cancellationToken).ConfigureAwait(false),
-                    RecordingSourceKind.Microphone => await _backend.CreateMicrophoneSourceAsync(sourceRequest.MicrophoneDeviceId, captureRequest, cancellationToken).ConfigureAwait(false),
-                    _ => throw new ArgumentOutOfRangeException(nameof(sourceRequest.Kind)),
-                };
+                    source = sourceRequest.Kind switch
+                    {
+                        RecordingSourceKind.System => await _backend.CreateSystemSourceAsync(captureRequest, cancellationToken).ConfigureAwait(false),
+                        RecordingSourceKind.Application => await _backend.CreateApplicationSourceAsync(sourceRequest.ApplicationId!, captureRequest, cancellationToken).ConfigureAwait(false),
+                        RecordingSourceKind.Microphone => await _backend.CreateMicrophoneSourceAsync(sourceRequest.MicrophoneDeviceId, captureRequest, cancellationToken).ConfigureAwait(false),
+                        _ => throw new ArgumentOutOfRangeException(nameof(sourceRequest.Kind)),
+                    };
+                }
+                catch (CaptureUnavailableException ex) when (ex.SourceKind is null)
+                {
+                    throw new CaptureUnavailableException(ex.Message, ex, sourceRequest.Kind);
+                }
                 createdSources.Add(source);
             }
 
@@ -147,7 +155,7 @@ public sealed class RecordingEngine : IAsyncDisposable
             foreach (IAudioSource source in createdSources)
             {
                 IAudioSource captured = source;
-                captured.Faulted += fault => session.Faults.Enqueue(fault);
+                captured.Faulted += fault => session.Faults.Enqueue((fault, captured.Kind));
             }
 
             _session = session;
@@ -464,8 +472,9 @@ public sealed class RecordingEngine : IAsyncDisposable
             {
                 session.WakeEvent.Reset();
                 bool terminalFault = false;
-                while (session.Faults.TryDequeue(out SourceFault? fault))
+                while (session.Faults.TryDequeue(out var queuedFault))
                 {
+                    SourceFault fault = queuedFault.Fault;
                     if (fault.IsTerminal)
                     {
                         session.FaultMessage = fault.Message;
@@ -473,13 +482,20 @@ public sealed class RecordingEngine : IAsyncDisposable
                     }
                     else
                     {
-                        Message?.Invoke(new RecordingMessage(fault.Message, true));
+                        Message?.Invoke(new RecordingMessage(
+                            fault.Message,
+                            true,
+                            queuedFault.SourceKind,
+                            fault.Kind,
+                            fault.IsRecovery));
                     }
                 }
 
                 if (session.PauseRequested && !session.IsPaused)
                 {
                     StopSources(session);
+                    foreach (TrackSession track in session.Tracks)
+                        ProcessAvailable(track, session);
                     AlignSegmentEnds(session);
                     foreach (TrackSession track in session.Tracks)
                     {
@@ -654,7 +670,7 @@ public sealed class RecordingEngine : IAsyncDisposable
                 disposeNow = track.DisposeRequested;
             }
 
-            session.Faults.Enqueue(new SourceFault(FaultKind.Other, ex.Message, true, ex));
+            session.Faults.Enqueue((new SourceFault(FaultKind.Other, ex.Message, true, ex), track.Kind));
             if (disposeNow)
             {
                 try { track.Source.Dispose(); } catch { }
@@ -796,7 +812,8 @@ public sealed class RecordingEngine : IAsyncDisposable
         {
             Message?.Invoke(new RecordingMessage(
                 $"Recording stopped safely because disk space is low ({FormatMegabytes(freeBytes)} MB free). The recording was finalized and kept.",
-                true));
+                true,
+                Kind: FaultKind.DiskSpaceStop));
             session.DiskStopRequested = true;
             return true;
         }
@@ -806,7 +823,8 @@ public sealed class RecordingEngine : IAsyncDisposable
             session.DiskWarningIssued = true;
             Message?.Invoke(new RecordingMessage(
                 $"Disk space is low: {FormatMegabytes(freeBytes)} MB free. Recording will stop automatically before the disk is full.",
-                true));
+                true,
+                Kind: FaultKind.DiskSpace));
         }
 
         return false;
@@ -925,8 +943,12 @@ public sealed class RecordingEngine : IAsyncDisposable
             track.MeterPeak = Math.Max(DecayPeak(track.MeterPeak, track.MeterPeakTicks, meterNow), level.Peak);
             track.MeterPeakTicks = meterNow;
             if (level.Rms > 0.0005f)
+            {
+                if (track.Kind == RecordingSourceKind.Microphone)
+                    track.MicrophoneDeliveredSound = true;
                 track.SilenceWarningIssued = false;
-            if (!track.SilenceWarningIssued && track.Silence.Update(level, Stopwatch.GetTimestamp()))
+            }
+            if (!track.SilenceWarningIssued && !(track.Kind == RecordingSourceKind.Microphone && track.MicrophoneDeliveredSound) && track.Silence.Update(level, Stopwatch.GetTimestamp()))
                 IssueSilenceWarning(track);
         }
     }
@@ -980,7 +1002,7 @@ public sealed class RecordingEngine : IAsyncDisposable
 
             track.Aligner.AdvanceTo(track.Writer.FrameCount);
             track.IdlePaddedFrames += padded;
-            if (!track.SilenceWarningIssued && track.IdlePaddedFrames >= silenceFramesThreshold)
+            if (!track.SilenceWarningIssued && !(track.Kind == RecordingSourceKind.Microphone && track.MicrophoneDeliveredSound) && track.IdlePaddedFrames >= silenceFramesThreshold)
                 IssueSilenceWarning(track);
         }
     }
@@ -998,7 +1020,16 @@ public sealed class RecordingEngine : IAsyncDisposable
             if (track.Source is IDroppedFrameSource sourceDrops)
                 dropped += sourceDrops.DroppedFrames;
             float peak = DecayPeak(track.MeterPeak, track.MeterPeakTicks, now);
-            tracks.Add(new TrackStatus(track.Key, track.DisplayName, new LevelReading(peak, track.LastLevel.Rms), peak <= 0.0005f, dropped, ZeroSignal: track.IsZeroSignal));
+            bool isMicrophone = track.Kind == RecordingSourceKind.Microphone;
+            tracks.Add(new TrackStatus(
+                track.Key,
+                track.DisplayName,
+                new LevelReading(peak, track.LastLevel.Rms),
+                peak <= 0.0005f,
+                dropped,
+                ZeroSignal: track.IsZeroSignal,
+                IsBuiltInMicrophone: isMicrophone ? track.Source.IsBuiltInDevice : null,
+                CurrentDeviceName: isMicrophone ? track.Source.CurrentDeviceName : null));
         }
 
         StatusUpdated?.Invoke(new RecordingStatus(session.Clock.Elapsed, tracks, tracks.Sum(t => t.DroppedFrames), State));
@@ -1098,7 +1129,7 @@ public sealed class RecordingEngine : IAsyncDisposable
     {
         AudioStreamFormat format = source.Format;
         if (format.SampleRate < 8_000 || format.SampleRate > 192_000 || format.Channels is < 1 or > 2)
-            throw new CaptureUnavailableException($"The backend reported an unsupported capture format for {displayName}: {format.SampleRate} Hz, {format.Channels} channels.");
+            throw new CaptureUnavailableException($"The backend reported an unsupported capture format for {displayName}: {format.SampleRate} Hz, {format.Channels} channels.", source.Kind);
         int minimumFrames = Math.Max(format.SampleRate, (int)((long)format.SampleRate * Math.Max(500, request.MinimumBufferMillisecondsOrDefault()) / 1000));
         int capacity = NextPowerOfTwo(minimumFrames * format.Channels);
         var ring = new CaptureRingBuffer(capacity, 1024);
@@ -1210,7 +1241,7 @@ public sealed class RecordingEngine : IAsyncDisposable
         public Thread WorkerThread { get; set; } = null!;
         public ManualResetEventSlim WakeEvent { get; } = new(false);
         public TaskCompletionSource<RecordingResult> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public ConcurrentQueue<SourceFault> Faults { get; } = new();
+        public ConcurrentQueue<(SourceFault Fault, RecordingSourceKind SourceKind)> Faults { get; } = new();
         public TaskCompletionSource? PauseAck { get; set; }
         public TaskCompletionSource? ResumeAck { get; set; }
         public volatile bool PauseRequested;
@@ -1254,6 +1285,7 @@ public sealed class RecordingEngine : IAsyncDisposable
         public bool NeedRebase { get; set; }
         public long SegmentStartFrame { get; set; }
         public bool SilenceWarningIssued { get; set; }
+        public bool MicrophoneDeliveredSound { get; set; }
         public double ZeroSignalSeconds { get; set; }
         public bool IsZeroSignal { get; set; }
         public bool ZeroWarningIssued { get; set; }

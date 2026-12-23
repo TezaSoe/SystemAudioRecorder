@@ -29,19 +29,26 @@ public class RecordingEngineTests
         using var folder = new TempFolder();
         var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(SystemToneHz: 440, MicrophoneToneHz: 220, Amplitude: 0.4));
         var engine = new RecordingEngine(backend, new AudioConversionService());
+        RecordingStatus? latest = null;
+        engine.StatusUpdated += s => latest = s;
         try
         {
+            Stopwatch wall = Stopwatch.StartNew();
             await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
                 new RecordingSourceRequest(RecordingSourceKind.System),
                 new RecordingSourceRequest(RecordingSourceKind.Microphone)));
-            await Task.Delay(1300);
+            await WaitUntilAsync(() => latest is not null, 2_000);
+            double startElapsed = latest!.Elapsed.TotalSeconds;
+            await WaitUntilAsync(() => latest!.Elapsed.TotalSeconds >= startElapsed + 1.3, 10_000);
             await engine.PauseAsync();
             Assert.Equal(RecordingState.Paused, engine.State);
             await Task.Delay(400);
             await engine.ResumeAsync();
             Assert.Equal(RecordingState.Recording, engine.State);
-            await Task.Delay(500);
+            double resumeElapsed = latest!.Elapsed.TotalSeconds;
+            await WaitUntilAsync(() => latest!.Elapsed.TotalSeconds >= resumeElapsed + 0.5, 10_000);
             RecordingResult result = await engine.StopAsync();
+            wall.Stop();
 
             Assert.True(result.Succeeded, result.Message);
             Assert.Equal(RecordingState.Completed, engine.State);
@@ -52,8 +59,14 @@ public class RecordingEngineTests
             using var micReader = new WavReader(micPath);
 
             // About 1.8 s of active recording; the 0.4 s pause must not appear in either track.
-            Assert.InRange(systemReader.Duration.TotalSeconds, 1.45, 2.15);
-            Assert.InRange(micReader.Duration.TotalSeconds, 1.45, 2.15);
+            // Compare with the engine's own clock so a slow runner does not fail the window.
+            Assert.NotNull(latest);
+            double engineSeconds = latest!.Elapsed.TotalSeconds;
+            Assert.True(engineSeconds >= 1.45, $"Engine clock was only {engineSeconds:0.00} s.");
+            Assert.True(wall.Elapsed.TotalSeconds - engineSeconds >= 0.35,
+                $"Engine clock {engineSeconds:0.00} s must exclude the 0.4 s pause; wall time was {wall.Elapsed.TotalSeconds:0.00} s.");
+            Assert.InRange(systemReader.Duration.TotalSeconds, engineSeconds - 0.35, engineSeconds + 0.35);
+            Assert.InRange(micReader.Duration.TotalSeconds, engineSeconds - 0.35, engineSeconds + 0.35);
             Assert.True(Math.Abs(systemReader.FrameCount - micReader.FrameCount) < 48_000 * 0.05,
                 $"Track lengths differ by {Math.Abs(systemReader.FrameCount - micReader.FrameCount) / 48.0:0.0} ms.");
 
@@ -75,6 +88,99 @@ public class RecordingEngineTests
         }
         finally
         {
+            await engine.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task PausedRecording_KeepsAudioCapturedWhileTheWorkerWasBusy()
+    {
+        using var folder = new TempFolder();
+        var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(SystemToneHz: 440, MicrophoneToneHz: 220, Amplitude: 0.4));
+        var engine = new RecordingEngine(backend, new AudioConversionService());
+        var statuses = new List<RecordingStatus>();
+        using var blocked = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        int blockOnce = 0;
+        engine.StatusUpdated += status =>
+        {
+            lock (statuses)
+                statuses.Add(status);
+            if (Volatile.Read(ref blockOnce) == 0
+                && status.Tracks.Any(t => !t.IsSilent)
+                && Interlocked.Exchange(ref blockOnce, 1) == 0)
+            {
+                blocked.Set();
+                release.Wait(TimeSpan.FromSeconds(5));
+            }
+        };
+        try
+        {
+            await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
+                new RecordingSourceRequest(RecordingSourceKind.System),
+                new RecordingSourceRequest(RecordingSourceKind.Microphone)));
+            Assert.True(blocked.Wait(TimeSpan.FromSeconds(5)), "The worker did not reach the status handler.");
+
+            Task pauseTask = Task.Run(() => engine.PauseAsync());
+            await Task.Delay(400);
+            release.Set();
+            await pauseTask;
+            Assert.Equal(RecordingState.Paused, engine.State);
+
+            int statusCountAtPause;
+            double pauseSeconds;
+            lock (statuses)
+            {
+                statusCountAtPause = statuses.Count;
+                pauseSeconds = statuses[^1].Elapsed.TotalSeconds;
+            }
+            // The clock is stopped while paused; the next status reports the pause seam.
+            await WaitUntilAsync(() =>
+            {
+                lock (statuses)
+                    return statuses.Count > statusCountAtPause;
+            }, 2_000);
+            lock (statuses)
+                pauseSeconds = statuses[^1].Elapsed.TotalSeconds;
+
+            await engine.ResumeAsync();
+            Assert.Equal(RecordingState.Recording, engine.State);
+            await WaitUntilAsync(() =>
+            {
+                lock (statuses)
+                    return statuses[^1].Elapsed.TotalSeconds >= pauseSeconds + 0.5;
+            }, 5_000);
+            RecordingResult result = await engine.StopAsync();
+
+            Assert.True(result.Succeeded, result.Message);
+            RecordingStatus finalStatus;
+            lock (statuses)
+                finalStatus = statuses[^1];
+            double engineSeconds = finalStatus.Elapsed.TotalSeconds;
+            Assert.True(engineSeconds >= pauseSeconds + 0.5,
+                $"Engine clock {engineSeconds:0.00} s did not include 0.5 s after the {pauseSeconds:0.00} s pause seam.");
+
+            string systemPath = Assert.Single(result.OutputPaths, p => p.Contains("_system"));
+            string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
+            using var systemReader = new WavReader(systemPath);
+            using var micReader = new WavReader(micPath);
+            Assert.InRange(systemReader.Duration.TotalSeconds, engineSeconds - 0.1, engineSeconds + 0.1);
+            Assert.InRange(micReader.Duration.TotalSeconds, engineSeconds - 0.1, engineSeconds + 0.1);
+
+            int seamFrame = (int)Math.Round(pauseSeconds * systemReader.SampleRate);
+            int windowFrames = (int)Math.Round(0.3 * systemReader.SampleRate);
+            int windowStart = Math.Max(0, seamFrame - windowFrames);
+            int windowLength = (seamFrame - windowStart) * systemReader.Channels;
+            float[] system = systemReader.ReadAllForTests();
+            float[] mic = micReader.ReadAllForTests();
+            ReadOnlySpan<float> systemBeforePause = system.AsSpan(windowStart * systemReader.Channels, windowLength);
+            ReadOnlySpan<float> micBeforePause = mic.AsSpan(windowStart * micReader.Channels, windowLength);
+            Assert.InRange(TestAudio.AmplitudeAt(systemBeforePause, 440), 0.35, 0.45);
+            Assert.InRange(TestAudio.AmplitudeAt(micBeforePause, 220), 0.35, 0.45);
+        }
+        finally
+        {
+            release.Set();
             await engine.DisposeAsync();
         }
     }
@@ -409,11 +515,12 @@ public class RecordingEngineTests
                 new RecordingSourceRequest(RecordingSourceKind.Microphone)));
 
             // No audio block has arrived yet, but the recording is already running and its clock advances.
-            await Task.Delay(1000);
+            await WaitUntilAsync(() => latest is not null && latest.Elapsed.TotalSeconds >= 0.8);
             Assert.Equal(RecordingState.Recording, engine.State);
-            Assert.NotNull(latest);
             RecordingStatus status = latest!;
             Assert.True(status.Elapsed.TotalSeconds >= 0.8, $"Elapsed was only {status.Elapsed.TotalSeconds:0.00} s before any callbacks arrived.");
+            Assert.Equal(2, status.Tracks.Count);
+            Assert.All(status.Tracks, t => Assert.Equal(0f, t.Level.Peak));
 
             await Task.Delay(delayMs + 1100);
             Assert.Equal(RecordingState.Recording, engine.State);
@@ -426,8 +533,9 @@ public class RecordingEngineTests
             using var systemReader = new WavReader(systemPath);
             using var micReader = new WavReader(micPath);
 
-            Assert.InRange(systemReader.Duration.TotalSeconds, 3.2, 3.9);
-            Assert.InRange(micReader.Duration.TotalSeconds, 3.2, 3.9);
+            double engineSeconds = latest!.Elapsed.TotalSeconds;
+            Assert.InRange(systemReader.Duration.TotalSeconds, engineSeconds - 0.4, engineSeconds + 0.3);
+            Assert.InRange(micReader.Duration.TotalSeconds, engineSeconds - 0.4, engineSeconds + 0.3);
             Assert.True(Math.Abs(systemReader.FrameCount - micReader.FrameCount) / 48.0 < 50,
                 "System and microphone tracks must have the same length.");
 
@@ -705,7 +813,27 @@ public class RecordingEngineTests
                     return last is not null && last.Tracks.Any(t => !t.IsSilent);
                 }
             }, 3_000);
-            await Task.Delay(1_200);
+            int firstActiveIndex;
+            double firstActiveElapsed;
+            lock (statuses)
+            {
+                List<RecordingStatus> recording = statuses.Where(s => s.State == RecordingState.Recording).ToList();
+                firstActiveIndex = recording.FindIndex(s => s.Tracks.Any(t => !t.IsSilent));
+                Assert.True(firstActiveIndex >= 0);
+                firstActiveElapsed = recording[firstActiveIndex].Elapsed.TotalSeconds;
+            }
+            await WaitUntilAsync(() =>
+            {
+                lock (statuses)
+                {
+                    List<RecordingStatus> since = statuses
+                        .Where(s => s.State == RecordingState.Recording)
+                        .Skip(firstActiveIndex)
+                        .ToList();
+                    return since.Count >= 5
+                        && since[^1].Elapsed.TotalSeconds - firstActiveElapsed >= 1.2;
+                }
+            }, 10_000);
             await engine.StopAsync();
 
             List<TrackStatus> samples;

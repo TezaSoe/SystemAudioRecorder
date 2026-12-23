@@ -34,7 +34,7 @@ public static class FormatInfo
     public static string ApproximateSizePerHourText(RecordingFormat format, int bitrateKbps)
     {
         double megabytes = ApproximateBytesPerHour(format, bitrateKbps) / 1_000_000d;
-        return $"~{megabytes:0} MB per hour";
+        return $"~{megabytes:0} MB per hour per file";
     }
 }
 

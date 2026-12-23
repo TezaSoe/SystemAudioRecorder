@@ -183,6 +183,44 @@ Console or TextEdit after reproducing a problem.
    source; `device change notification` and a tap recreate attempt line with an OSStatus on the
    device switch; no audio samples or content.
 
+## 12b. UI retest checks (Task B)
+
+1. **B1 — Size labels.** The OUTPUT card shows the total size hint under the summary line, and the
+   format and bitrate lists say their value is per file. With whole system + microphone, separate
+   tracks and WAV (2 files) the hint shows 1382 MB per hour for 2 files; untick the microphone and
+   it shows 691 MB per hour for 1 file. It updates at once when tracks, format, bitrate, source or
+   the microphone checkbox change. Choose MP3 192 kbps and check the list values still match the
+   estimate.
+2. **B2 — App list during recording.** Record single app. Start or stop music in another app while
+   recording: the app list and "N apps are playing audio." update, the selected app stays selected
+   and the saved selection does not change. Stop recording: the list refreshes once more.
+3. **B3 — Device lists and output device.** Plug in or unplug an output device while recording:
+   the output label, echo warning and headphone check follow the current output device. Plug in or
+   unplug a microphone while recording (microphone mode or system + microphone): the list
+   refreshes, but the running microphone stays selected and shown. Without a saved microphone
+   choice, a newly connected default microphone does not replace the current selection while it is
+   still in the list. After Stop, the lists settle on the new defaults. Unplug the selected
+   microphone: the notice names the microphone that will be used instead, both while idle and
+   after Start, and the saved choice is kept. Plug it back in: the saved microphone returns.
+4. **B4 — Silent microphone hint.** Record microphone mode with the selected microphone being the
+   built-in microphone and the lid closed (or input muted): the "No microphone signal for 2 seconds"
+   warning appears only after about two seconds. With an external microphone silent, it does not
+   appear.
+5. **B5 — Fault kinds.** During recording switch the output device or quit the recorded app: the
+   persistent banner describes the problem. When the recovery message arrives ("Recording
+   continues", "The microphone in use is now …"), the outage banner clears without reading its
+   text. A low-disk warning while recording stays a warning banner; a low-disk stop keeps its banner
+   after Stop. A real permission error still shows its message and System Settings link.
+6. **B6 — Microphone-mode offers.** With speakers selected, a silent system recording offers "Stop
+   and switch to microphone" for whole-system and single-app scope, including without a microphone
+   track. With speakers selected and the source set to None, a silent microphone (or system audio
+   with sound and a silent microphone) does not offer it. With headphones selected it is never
+   offered. A Start failure caused by the microphone or with headphones selected does not offer it;
+   other Start errors (permission denied, unavailable system audio) still offer it.
+7. **B7 — Consent reminder.** Accept consent: exactly one reminder shows under the Start button
+   whenever the app is ready to record. Press Start: it is hidden while recording and returns after
+   Stop.
+
 ## 13. What to report
 
 For each step that fails, note: Mac model and macOS version, which artifact (arm64/x64, app or diagnostic), the exact step number, the text of any error or the Terminal output, and whether other audio kept playing. Attach the diagnostic Terminal output if the capture was silent.

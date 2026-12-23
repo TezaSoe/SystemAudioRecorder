@@ -228,7 +228,7 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
                 if (fresh == IntPtr.Zero)
                 {
                     MacDiagnostics.Log("tap", $"TapCreate failed id={Id}: {createError}");
-                    ReportOutageOnce(ref outageReported, $"System audio capture is reconnecting while the output device changes: {createError} The recording continues.");
+                    ReportOutageOnce(ref outageReported, "System audio capture is reconnecting while the output device changes. The recording continues.");
                     if (!Backoff(ref backoffMilliseconds))
                         break;
                     continue;
@@ -257,7 +257,7 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
                 {
                     _native.TapDestroy(session);
                     session = IntPtr.Zero;
-                    ReportOutageOnce(ref outageReported, $"System audio capture is reconnecting while the output device changes: {startError} The recording continues.");
+                    ReportOutageOnce(ref outageReported, "System audio capture is reconnecting while the output device changes. The recording continues.");
                     if (!Backoff(ref backoffMilliseconds))
                         break;
                     continue;
@@ -286,7 +286,8 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
                     RaiseFault(new SourceFault(
                         FaultKind.DeviceChanged,
                         "The output device changed, so the system audio tap was recreated. Recording continues.",
-                        false));
+                        false,
+                        IsRecovery: true));
                 }
             }
 
@@ -429,7 +430,7 @@ public sealed class CoreAudioTapSource : IAudioSource, IDroppedFrameSource
         else
         {
             RaiseFault(new SourceFault(
-                FaultKind.Other,
+                FaultKind.NoSignal,
                 MacPermissionLinks.SilenceHintMessage(Kind == RecordingSourceKind.Application ? $"\"{DisplayName}\"" : "system audio"),
                 false));
         }
