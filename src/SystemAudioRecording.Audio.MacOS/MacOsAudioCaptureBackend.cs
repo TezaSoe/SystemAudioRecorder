@@ -146,7 +146,8 @@ public sealed class MacOsAudioCaptureBackend : IAudioCaptureBackend, IAppChangeN
                 .Select(device => new AudioDeviceInfo(
                     string.IsNullOrEmpty(device.Uid) ? device.DeviceId.ToString() : device.Uid,
                     string.IsNullOrEmpty(device.Name) ? "Microphone" : device.Name,
-                    device.IsDefault))
+                    device.IsDefault,
+                    device.IsBuiltIn))
                 .ToList();
         }, cancellationToken);
     }

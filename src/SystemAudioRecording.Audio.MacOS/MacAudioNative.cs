@@ -184,6 +184,9 @@ public static unsafe class MacAudioNative
     [DllImport(LibraryName, EntryPoint = "sar_list_input_devices", CallingConvention = CallingConvention.Cdecl)]
     private static extern int SarListInputDevices(IntPtr buffer, int maxCount);
 
+    [DllImport(LibraryName, EntryPoint = "sar_device_transport_type", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int SarDeviceTransportType(uint deviceId);
+
     [DllImport(LibraryName, EntryPoint = "sar_default_output_uid", CallingConvention = CallingConvention.Cdecl)]
     private static extern int SarDefaultOutputUid(IntPtr buffer, nuint bufferSize);
 
@@ -364,12 +367,40 @@ public static unsafe class MacAudioNative
                         ReadCString(p->Name, 256),
                         item.IsDefault != 0,
                         item.InputChannels,
-                        item.SampleRate));
+                        item.SampleRate,
+                        DeviceTransportType(item.DeviceId)));
                 }
             }
             return result;
         }
         return [];
+    }
+
+    private const int BuiltInTransportType = 0x626C746E; // 'bltn'
+    private static volatile bool _transportTypeSupported = true;
+
+    /// <summary>True for built-in audio, false for other transports, null when unknown or the export is missing.</summary>
+    internal static bool? DeviceTransportType(uint deviceId)
+    {
+        if (deviceId == 0 || !_transportTypeSupported)
+            return null;
+        int transport;
+        try
+        {
+            transport = SarDeviceTransportType(deviceId);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            _transportTypeSupported = false;
+            return null;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException)
+        {
+            return null;
+        }
+        if (transport == 0)
+            return null;
+        return transport == BuiltInTransportType;
     }
 
     internal static string? DefaultOutputUid()

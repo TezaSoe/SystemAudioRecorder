@@ -26,7 +26,9 @@ public sealed record TrackStatus(
     bool IsSilent,
     long DroppedFrames,
     string? Fault = null,
-    bool ZeroSignal = false);
+    bool ZeroSignal = false,
+    bool? IsBuiltInMicrophone = null,
+    string? CurrentDeviceName = null);
 
 public sealed record RecordingStatus(
     TimeSpan Elapsed,
@@ -34,7 +36,12 @@ public sealed record RecordingStatus(
     long DroppedFrames,
     RecordingState State);
 
-public sealed record RecordingMessage(string Text, bool IsWarning = true, RecordingSourceKind? SourceKind = null);
+public sealed record RecordingMessage(
+    string Text,
+    bool IsWarning = true,
+    RecordingSourceKind? SourceKind = null,
+    FaultKind? Kind = null,
+    bool IsRecovery = false);
 
 public sealed record ConversionProgressInfo(string FileName, double Fraction);
 

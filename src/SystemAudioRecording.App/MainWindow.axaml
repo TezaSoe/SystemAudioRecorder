@@ -257,7 +257,6 @@
                     <Border Classes="card">
                         <StackPanel Spacing="12">
                             <TextBlock Classes="section-title" Text="RECORDING" />
-                            <TextBlock Classes="muted" Text="Get the consent of everyone being recorded before you press Start." IsVisible="{Binding IsConsentReminderVisible}" />
 
                             <ItemsControl ItemsSource="{Binding Tracks}" IsVisible="{Binding HasTracks}">
                                 <ItemsControl.ItemsPanel>
