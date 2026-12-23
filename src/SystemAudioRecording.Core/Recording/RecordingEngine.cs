@@ -151,8 +151,12 @@ public sealed class RecordingEngine : IAsyncDisposable
             }
 
             _session = session;
-            session.WorkerTask = Task.Run(() => RunWorkerAsync(session));
-            session.CompletionTask = MonitorSessionAsync(session);
+            session.WorkerThread = new Thread(() => RunWorkerThread(session))
+            {
+                IsBackground = true,
+                Name = "SystemAudioRecording worker",
+            };
+            session.WorkerThread.Start();
             _machine.Transition(RecordingState.Recording);
         }
         catch (Exception)
@@ -201,6 +205,7 @@ public sealed class RecordingEngine : IAsyncDisposable
             session.ResumeAck = null;
             session.PauseAck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             session.PauseRequested = true;
+            session.WakeEvent.Set();
         }
         finally
         {
@@ -232,6 +237,7 @@ public sealed class RecordingEngine : IAsyncDisposable
             session.PauseAck = null;
             session.ResumeAck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             session.ResumeRequested = true;
+            session.WakeEvent.Set();
         }
         finally
         {
@@ -268,13 +274,14 @@ public sealed class RecordingEngine : IAsyncDisposable
             if (State is RecordingState.Recording or RecordingState.Paused)
                 _machine.Transition(RecordingState.Stopping);
             session.StopRequested = true;
+            session.WakeEvent.Set();
         }
         finally
         {
             _lifecycle.Release();
         }
 
-        return await session.CompletionTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return await session.Completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async Task WaitForAckAsync(Session session, Task ack, CancellationToken cancellationToken)
@@ -289,9 +296,21 @@ public sealed class RecordingEngine : IAsyncDisposable
         }
     }
 
-    private async Task<RecordingResult> MonitorSessionAsync(Session session)
+    private void RunWorkerThread(Session session)
     {
-        WorkerOutcome outcome = await session.WorkerTask.ConfigureAwait(false);
+        try
+        {
+            WorkerOutcome outcome = RunWorker(session);
+            MonitorSession(session, outcome);
+        }
+        catch (Exception ex)
+        {
+            session.Completion.TrySetException(ex);
+        }
+    }
+
+    private RecordingResult MonitorSession(Session session, WorkerOutcome outcome)
+    {
         foreach (TrackSession track in session.Tracks)
             DisposeSource(track);
 
@@ -301,7 +320,7 @@ public sealed class RecordingEngine : IAsyncDisposable
 
         try
         {
-            await _lifecycle.WaitAsync().ConfigureAwait(false);
+            _lifecycle.Wait();
             try
             {
                 if (State is RecordingState.Recording or RecordingState.Paused)
@@ -330,7 +349,7 @@ public sealed class RecordingEngine : IAsyncDisposable
             {
                 if (session.Manifest.Format != RecordingFormat.Wav)
                 {
-                    await _lifecycle.WaitAsync().ConfigureAwait(false);
+                    _lifecycle.Wait();
                     try
                     {
                         if (State == RecordingState.Stopping)
@@ -348,7 +367,7 @@ public sealed class RecordingEngine : IAsyncDisposable
                     ConversionProgress?.Report(fraction);
                     fileProgress.Report(new ConversionProgressInfo(session.Manifest.BaseName, fraction));
                 });
-                finalization = await RecordingFinalizer.FinalizeAsync(session.Manifest, _converter, convertToTargetFormat: true, progress, store: session.Store).ConfigureAwait(false);
+                finalization = RecordingFinalizer.FinalizeAsync(session.Manifest, _converter, convertToTargetFormat: true, progress, store: session.Store).GetAwaiter().GetResult();
                 session.Store.Delete(session.ManifestPath);
 
                 bool succeeded = outcome.Error is null;
@@ -391,7 +410,7 @@ public sealed class RecordingEngine : IAsyncDisposable
             }
         }
 
-        await _lifecycle.WaitAsync().ConfigureAwait(false);
+        _lifecycle.Wait();
         try
         {
             if (State is RecordingState.Recording or RecordingState.Paused)
@@ -418,14 +437,22 @@ public sealed class RecordingEngine : IAsyncDisposable
         }
 
         LastResult = result;
-        session.Completion.TrySetResult(result);
         _session = null;
-        session.Cancellation.Dispose();
-        Completed?.Invoke(result);
+        try
+        {
+            Completed?.Invoke(result);
+        }
+        finally
+        {
+            session.Completion.TrySetResult(result);
+            session.Cancellation.Dispose();
+            session.WakeEvent.Dispose();
+        }
+
         return result;
     }
 
-    private async Task<WorkerOutcome> RunWorkerAsync(Session session)
+    private WorkerOutcome RunWorker(Session session)
     {
         bool anyStarted = false;
         try
@@ -435,6 +462,7 @@ public sealed class RecordingEngine : IAsyncDisposable
 
             while (true)
             {
+                session.WakeEvent.Reset();
                 bool terminalFault = false;
                 while (session.Faults.TryDequeue(out SourceFault? fault))
                 {
@@ -493,14 +521,7 @@ public sealed class RecordingEngine : IAsyncDisposable
                 }
 
                 PublishStatusIfDue(session, force: false);
-                try
-                {
-                    await Task.Delay(5).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
+                session.WakeEvent.Wait(5);
             }
 
             StopSources(session);
@@ -509,7 +530,7 @@ public sealed class RecordingEngine : IAsyncDisposable
                 ProcessAvailable(track, session);
             AlignSegmentEnds(session);
             foreach (TrackSession track in session.Tracks)
-                await FinishAndCloseWriterAsync(track).ConfigureAwait(false);
+                FinishAndCloseWriter(track);
 
             PublishStatusIfDue(session, force: true);
             return new WorkerOutcome(session.FaultMessage is null ? null : new InvalidOperationException(session.FaultMessage), null, anyStarted && session.Tracks.Any(t => t.Writer.FrameCount > 0));
@@ -520,23 +541,23 @@ public sealed class RecordingEngine : IAsyncDisposable
             session.Clock.Stop();
             foreach (TrackSession track in session.Tracks)
             {
-                try { await FinishAndCloseWriterAsync(track).ConfigureAwait(false); } catch { }
+                try { FinishAndCloseWriter(track); } catch { }
             }
 
             return new WorkerOutcome(ex, ex, session.Tracks.Any(t => t.Writer.FrameCount > 0));
         }
     }
 
-    private static async Task FinishAndCloseWriterAsync(TrackSession track)
+    private static void FinishAndCloseWriter(TrackSession track)
     {
         try
         {
-            await track.Writer.FinishAsync().ConfigureAwait(false);
+            track.Writer.Finish();
         }
         finally
         {
             // Close the file before finalization repairs and renames it; Windows rejects those while a handle is open.
-            await track.Writer.DisposeAsync().ConfigureAwait(false);
+            track.Writer.Dispose();
         }
     }
 
@@ -671,7 +692,22 @@ public sealed class RecordingEngine : IAsyncDisposable
     {
         // Signal every source together: stopping one source can wait for its capture thread, and
         // stopping them one after another lets later tracks keep recording after the stop request.
-        Parallel.ForEach(session.Tracks, StopSource);
+        // Dedicated threads keep this independent of the shared thread pool.
+        var threads = new List<Thread>(session.Tracks.Count);
+        foreach (TrackSession track in session.Tracks)
+        {
+            TrackSession captured = track;
+            var thread = new Thread(() => StopSource(captured))
+            {
+                IsBackground = true,
+                Name = $"Stop source {captured.Key}",
+            };
+            thread.Start();
+            threads.Add(thread);
+        }
+
+        foreach (Thread thread in threads)
+            thread.Join();
     }
 
     private static void StopSource(TrackSession track)
@@ -780,11 +816,9 @@ public sealed class RecordingEngine : IAsyncDisposable
 
     private static void TryStopSources(Session session)
     {
+        try { StopSources(session); } catch { }
         foreach (TrackSession track in session.Tracks)
-        {
-            StopSource(track);
             DisposeSource(track);
-        }
     }
 
     private void UpdateZeroSignal(TrackSession track, CaptureBlockInfo block)
@@ -823,6 +857,7 @@ public sealed class RecordingEngine : IAsyncDisposable
                 continue;
 
             track.IdlePaddedFrames = 0;
+            bool isFirstBlock = !track.HasReceivedBlock;
             track.HasReceivedBlock = true;
             long arrivalTicks = Stopwatch.GetTimestamp() - block.TimestampTicks;
             if (arrivalTicks > 0)
@@ -868,11 +903,13 @@ public sealed class RecordingEngine : IAsyncDisposable
             if (resampledFrames <= 0)
                 continue;
 
-            (int silenceFrames, int trimFrames) = track.Aligner.Plan(block.FirstFrame, block.TimestampTicks, block.SampleRate, resampledFrames);
-            if (silenceFrames > 0)
+            (long silenceFrames, int trimFrames) = track.Aligner.Plan(block.FirstFrame, block.TimestampTicks, block.SampleRate, resampledFrames, isFirstBlock);
+            while (silenceFrames > 0)
             {
-                track.Writer.WriteSilence(silenceFrames);
-                track.Aligner.Commit(silenceFrames);
+                int chunk = (int)Math.Min(silenceFrames, AppConstants.SampleRate);
+                track.Writer.WriteSilence(chunk);
+                track.Aligner.Commit(chunk);
+                silenceFrames -= chunk;
             }
 
             if (trimFrames < resampledFrames)
@@ -1125,9 +1162,10 @@ public sealed class RecordingEngine : IAsyncDisposable
             // finalization that a dying process would cut short or delete half-finished files.
             session.AbandonForRecovery = true;
             session.StopRequested = true;
+            session.WakeEvent.Set();
             try
             {
-                await session.CompletionTask.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+                await session.Completion.Task.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or OperationCanceledException)
             {
@@ -1169,8 +1207,8 @@ public sealed class RecordingEngine : IAsyncDisposable
         public List<TrackSession> Tracks { get; } = [];
         public CancellationTokenSource Cancellation { get; } = new();
         public Stopwatch Clock { get; } = new();
-        public Task<WorkerOutcome> WorkerTask { get; set; } = null!;
-        public Task<RecordingResult> CompletionTask { get; set; } = null!;
+        public Thread WorkerThread { get; set; } = null!;
+        public ManualResetEventSlim WakeEvent { get; } = new(false);
         public TaskCompletionSource<RecordingResult> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public ConcurrentQueue<SourceFault> Faults { get; } = new();
         public TaskCompletionSource? PauseAck { get; set; }

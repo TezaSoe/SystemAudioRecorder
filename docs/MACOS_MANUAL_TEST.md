@@ -5,7 +5,7 @@ These steps check the macOS capture backend by hand on both an **Apple Silicon**
 
 ## 0. Download the builds
 
-1. Open the **Actions** tab of `TezaSoe/SystemAudioRecording` and open the latest green **CI** run for your branch.
+1. The `.app` artifacts come from a CI run on `main`, or from **Actions → CI → "Run workflow"** with the branch selected. A pull request run has no `.app` artifacts (packaging and Apple Silicon jobs are skipped there). Open that green **CI** run.
 2. Scroll to **Artifacts** and download:
    - `SystemAudioRecording-macos-app-osx-arm64.zip` on an Apple Silicon Mac, or `SystemAudioRecording-macos-app-osx-x64.zip` on an Intel Mac (the main app);
    - `SystemAudioRecording-macos-diagnostic-osx-arm64.zip` or `SystemAudioRecording-macos-diagnostic-osx-x64.zip` (the command-line diagnostic tool);

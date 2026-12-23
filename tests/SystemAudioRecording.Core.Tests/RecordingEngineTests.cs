@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using SystemAudioRecording.Core.Audio;
 using SystemAudioRecording.Core.Conversion;
 using SystemAudioRecording.Core.Models;
@@ -411,7 +412,8 @@ public class RecordingEngineTests
             await Task.Delay(1000);
             Assert.Equal(RecordingState.Recording, engine.State);
             Assert.NotNull(latest);
-            Assert.True(latest!.Elapsed.TotalSeconds >= 0.8, $"Elapsed was only {latest.Elapsed.TotalSeconds:0.00} s before any callbacks arrived.");
+            RecordingStatus status = latest!;
+            Assert.True(status.Elapsed.TotalSeconds >= 0.8, $"Elapsed was only {status.Elapsed.TotalSeconds:0.00} s before any callbacks arrived.");
 
             await Task.Delay(delayMs + 1100);
             Assert.Equal(RecordingState.Recording, engine.State);
@@ -900,6 +902,95 @@ public class RecordingEngineTests
         finally
         {
             await engine.DisposeAsync();
+        }
+    }
+}
+
+[CollectionDefinition("EngineThreadPool", DisableParallelization = true)]
+public sealed class EngineThreadPoolCollection
+{
+}
+
+[Collection("EngineThreadPool")]
+public sealed class RecordingEngineThreadPoolTests
+{
+    [Fact]
+    public void Blocked_thread_pool_does_not_stall_worker_or_delay_wav_completion()
+    {
+        using var folder = new TempFolder();
+        var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(SystemToneHz: 440, MicrophoneToneHz: 220, Amplitude: 0.4));
+        var engine = new RecordingEngine(backend, new AudioConversionService());
+        RecordingStatus? latestStatus = null;
+        long completedTicks = 0;
+        engine.StatusUpdated += status => Volatile.Write(ref latestStatus, status);
+        engine.Completed += _ => Interlocked.Exchange(ref completedTicks, Stopwatch.GetTimestamp());
+        var release = new ManualResetEventSlim(false);
+        var started = new CountdownEvent(0);
+        var finished = new CountdownEvent(0);
+        int blockers = Environment.ProcessorCount + 2;
+        ThreadPool.GetMinThreads(out int oldMinWorker, out int oldMinIo);
+        ThreadPool.GetMaxThreads(out int oldMaxWorker, out int oldMaxIo);
+        int restrictedWorkerThreads = blockers + (Thread.CurrentThread.IsThreadPoolThread ? 1 : 0);
+        try
+        {
+            engine.StartAsync(new RecordingRequest(
+                folder.Path, OutputMode.Separate, RecordingFormat.Wav,
+                AppConstants.DefaultMp3BitrateKbps, AppConstants.DefaultOpusBitrateKbps,
+                new RecordingSourceRequest[]
+                {
+                    new(RecordingSourceKind.System),
+                    new(RecordingSourceKind.Microphone),
+                })).GetAwaiter().GetResult();
+
+            long waitDeadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
+            while ((Volatile.Read(ref latestStatus)?.Elapsed.TotalSeconds ?? 0) < 0.4 && Stopwatch.GetTimestamp() < waitDeadline)
+                Thread.Sleep(10);
+            RecordingStatus before = Volatile.Read(ref latestStatus) ?? throw new TimeoutException("No status was published before blocking the pool.");
+
+            ThreadPool.SetMinThreads(restrictedWorkerThreads, oldMinIo);
+            ThreadPool.SetMaxThreads(restrictedWorkerThreads, oldMaxIo);
+            started = new CountdownEvent(blockers);
+            finished = new CountdownEvent(blockers);
+            for (int i = 0; i < blockers; i++)
+            {
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    started.Signal();
+                    release.Wait();
+                    finished.Signal();
+                });
+            }
+            Assert.True(started.Wait(TimeSpan.FromSeconds(3)), "The pool blockers did not start.");
+            Thread.Sleep(3000);
+            RecordingStatus during = Volatile.Read(ref latestStatus) ?? throw new TimeoutException("No status was published while the pool was blocked.");
+
+            Assert.True(during.Elapsed - before.Elapsed >= TimeSpan.FromSeconds(2.5),
+                $"Elapsed advanced only {(during.Elapsed - before.Elapsed).TotalSeconds:0.00} s while the pool was blocked for 3 s.");
+            Assert.Equal(0, during.DroppedFrames);
+
+            long stopTicks = Stopwatch.GetTimestamp();
+            Task<RecordingResult> stopTask = engine.StopAsync();
+            long completedDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 1.5);
+            while (Volatile.Read(ref completedTicks) == 0 && Stopwatch.GetTimestamp() < completedDeadline)
+                Thread.Sleep(5);
+            double completedAfterStopMs = (Volatile.Read(ref completedTicks) - stopTicks) * 1000.0 / Stopwatch.Frequency;
+            release.Set();
+            RecordingResult result = stopTask.GetAwaiter().GetResult();
+
+            Assert.True(Volatile.Read(ref completedTicks) != 0, "Completed was not raised within 1.5 s after Stop.");
+            Assert.True(completedAfterStopMs <= 1500, $"Completed was raised {completedAfterStopMs:0} ms after Stop.");
+            Assert.True(result.Succeeded, result.Message);
+        }
+        finally
+        {
+            release.Set();
+            try { finished.Wait(TimeSpan.FromSeconds(2)); } catch { }
+            started.Dispose();
+            finished.Dispose();
+            release.Dispose();
+            ThreadPool.SetMaxThreads(oldMaxWorker, oldMaxIo);
+            ThreadPool.SetMinThreads(oldMinWorker, oldMinIo);
+            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
     }
 }

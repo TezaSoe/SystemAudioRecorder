@@ -247,7 +247,7 @@ public sealed class TimelineAligner
     /// Returns silence to insert before a block and frames to trim from its start. <paramref name="framePosition"/>
     /// identifies the block's position in the source clock; <paramref name="inputRate"/> maps it to 48 kHz.
     /// </summary>
-    public (int SilenceFrames, int TrimFrames) Plan(long framePosition, long timestampTicks, int inputRate, int inputFrames)
+    public (long SilenceFrames, int TrimFrames) Plan(long framePosition, long timestampTicks, int inputRate, int inputFrames, bool allowRebase = false)
     {
         if (!_hasBase)
         {
@@ -258,26 +258,37 @@ public sealed class TimelineAligner
         }
 
         double seconds = (timestampTicks - _baseTimestampTicks) / (double)_frequency;
-        long expected;
-        if (seconds >= 0 && seconds < 24 * 60 * 60)
+        if (seconds < 0)
         {
-            expected = _baseWrittenFrames + (long)Math.Round(seconds * AppConstants.SampleRate);
-        }
-        else
-        {
-            // Capture timestamps can restart when a backend reopens a device. Use frames in the source clock.
-            expected = _writtenFrames + (long)Math.Round(inputFrames * 0.0);
+            // Blocks captured just before the segment anchor (device prebuffer) stay at the current
+            // position instead of moving the whole track earlier.
+            return (0, 0);
         }
 
-        long delta = expected - _writtenFrames;
-        if (delta > _maximumGapFrames)
+        if (seconds >= 24 * 60 * 60)
         {
+            // A timestamp far outside the time base is a real clock restart: start a new time base here.
             Rebase(_writtenFrames, timestampTicks);
             return (0, 0);
         }
 
+        long expected = _baseWrittenFrames + (long)Math.Round(seconds * AppConstants.SampleRate);
+        long delta = expected - _writtenFrames;
+        if (delta > _maximumGapFrames)
+        {
+            // Only the first block of a segment may move the time base; after that a gap in the
+            // same time base is real silence and must be filled completely.
+            if (allowRebase)
+            {
+                Rebase(_writtenFrames, timestampTicks);
+                return (0, 0);
+            }
+
+            return (delta, 0);
+        }
+
         if (delta > _gapToleranceFrames)
-            return ((int)Math.Min(delta, _maximumGapFrames), 0);
+            return (delta, 0);
 
         if (delta < -_catchUpToleranceFrames)
             return (0, (int)Math.Min(-delta, inputFrames));
@@ -285,7 +296,7 @@ public sealed class TimelineAligner
         return (0, 0);
     }
 
-    public void Commit(int frames)
+    public void Commit(long frames)
     {
         _writtenFrames += frames;
     }

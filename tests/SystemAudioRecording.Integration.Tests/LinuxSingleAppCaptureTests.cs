@@ -107,8 +107,11 @@ public class LinuxSingleAppCaptureTests
                 buf[f * 4 + 2:f * 4 + 4] = b
             n += 960
             os.write(1, bytes(buf))
-            if n >= 960 * 20:
-                time.sleep(960 / rate)
+            # Real time by the wall clock, 120 ms ahead for the prebuffer; after a
+            # delay it catches up.
+            wait = start + n / rate - 0.12 - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
         """;
 
     private sealed record FakeInput(int Index, int Sink, string App, int Pid, double Freq);

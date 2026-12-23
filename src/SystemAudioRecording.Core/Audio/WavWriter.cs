@@ -7,7 +7,7 @@ namespace SystemAudioRecording.Core.Audio;
 /// Streaming 48 kHz, 16-bit stereo WAV writer. Files start as RIFF and transparently become RF64 before the
 /// 4 GB limit. A 28-byte JUNK chunk is reserved at open so the header can be upgraded in place without rewriting audio.
 /// </summary>
-public sealed class WavWriter : IAsyncDisposable
+public sealed class WavWriter : IAsyncDisposable, IDisposable
 {
     public const int HeaderSize = 80;
     public const int DataOffset = 80;
@@ -109,19 +109,26 @@ public sealed class WavWriter : IAsyncDisposable
     }
 
     /// <summary>Finalizes sizes and flushes to disk. Until this call the header deliberately has placeholder sizes.</summary>
-    public async Task FinishAsync(CancellationToken cancellationToken = default)
+    public void Finish()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_finished)
             return;
 
-        await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        _stream.Flush();
         _stream.Seek(0, SeekOrigin.Begin);
         WriteFinalHeader(_stream, _dataBytes, _sampleRate, _channels, _rf64, placeholder: false);
         _stream.Seek(0, SeekOrigin.End);
-        await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        _stream.Flush();
         _stream.Flush(flushToDisk: true);
         _finished = true;
+    }
+
+    public Task FinishAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Finish();
+        return Task.CompletedTask;
     }
 
     private void RewriteHeader(bool placeholder)
@@ -177,13 +184,19 @@ public sealed class WavWriter : IAsyncDisposable
     private static void WriteAscii(Span<byte> destination, int offset, string text) =>
         Encoding.ASCII.GetBytes(text, destination[offset..]);
 
-    public async ValueTask DisposeAsync()
+    public void Dispose()
     {
         if (_disposed)
             return;
         _disposed = true;
-        // A header is only finalized by FinishAsync. Disposing early leaves placeholder sizes so recovery can run.
-        await _stream.FlushAsync().ConfigureAwait(false);
-        await _stream.DisposeAsync().ConfigureAwait(false);
+        // A header is only finalized by Finish. Disposing early leaves placeholder sizes so recovery can run.
+        _stream.Flush();
+        _stream.Dispose();
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        Dispose();
+        return ValueTask.CompletedTask;
     }
 }
