@@ -7,6 +7,8 @@ internal interface IMacAudioNative
     MacCapturePermission MicrophoneAuthorization();
     (uint Numer, uint Denom) GetMachTimebase();
     IReadOnlyList<InputDeviceInfo> ListInputDevices();
+
+    bool? IsBuiltInDevice(uint deviceId) => null;
     string? DefaultOutputUid();
 
     IntPtr TapCreate(int mode, IReadOnlyList<uint> objectIds, out string error);
@@ -37,6 +39,8 @@ internal sealed class DefaultMacAudioNative : IMacAudioNative
     public (uint Numer, uint Denom) GetMachTimebase() => MacAudioNative.GetMachTimebase();
 
     public IReadOnlyList<InputDeviceInfo> ListInputDevices() => MacAudioNative.ListInputDevices();
+
+    public bool? IsBuiltInDevice(uint deviceId) => MacAudioNative.DeviceTransportType(deviceId);
 
     public string? DefaultOutputUid() => MacAudioNative.DefaultOutputUid();
 

@@ -183,6 +183,34 @@ Console or TextEdit after reproducing a problem.
    source; `device change notification` and a tap recreate attempt line with an OSStatus on the
    device switch; no audio samples or content.
 
+## 12b. UI retest checks (Task B)
+
+1. **B1 — Size labels.** Choose MP3 192 kbps and find the "approximate size per hour" text; it uses
+   the same estimate as the format list, and a folder with several output files is counted.
+2. **B2 — App list during recording.** Record single app. Start or stop music in another app while
+   recording: the app list and "N apps are playing audio." update, the selected app stays selected
+   and the saved selection does not change. Stop recording: the list refreshes once more.
+3. **B3 — Device lists.** Plug in or unplug an output device and a microphone while recording
+   (microphone mode or system + microphone): the lists refresh, but the running microphone and
+   output device stay selected and shown. After Stop, the lists settle on the new defaults. Unplug
+   the selected microphone, then press Start without refreshing: recording starts on the default
+   microphone.
+4. **B4 — Silent microphone hint.** Record microphone mode with the selected microphone being the
+   built-in microphone and the lid closed (or input muted): the "No microphone signal for 2 seconds"
+   warning appears only after about two seconds. With an external microphone silent, it does not
+   appear.
+5. **B5 — Fault kinds.** During recording switch the output device or quit the recorded app: the
+   persistent banner describes the problem. When the recovery message arrives ("Recording
+   continues", "The microphone in use is now …"), the outage banner clears without reading its
+   text. A low-disk warning while recording stays a warning banner; a low-disk stop keeps its banner
+   after Stop. A real permission error still shows its message and System Settings link.
+6. **B6 — Microphone-mode offers.** With speakers selected, a silent system recording offers "Stop
+   and switch to microphone" only for single-app scope or when the microphone track is on. With
+   headphones selected it is never offered for a warning. Start errors for permission denied or
+   unavailable system audio still offer it.
+7. **B7 — Consent reminder.** Accept consent: the reminder shows on the main page. Press Start: it
+   is hidden while recording and does not return after Stop.
+
 ## 13. What to report
 
 For each step that fails, note: Mac model and macOS version, which artifact (arm64/x64, app or diagnostic), the exact step number, the text of any error or the Terminal output, and whether other audio kept playing. Attach the diagnostic Terminal output if the capture was silent.

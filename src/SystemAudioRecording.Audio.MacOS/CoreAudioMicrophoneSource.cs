@@ -35,6 +35,7 @@ public sealed class CoreAudioMicrophoneSource : IAudioSource, IDroppedFrameSourc
     private IntPtr _session;
     private AudioStreamFormat _format;
     private string _displayName;
+    private bool? _currentDeviceBuiltIn;
     private uint _currentDeviceId;
     private string? _currentDeviceUid;
     private Thread? _worker;
@@ -56,6 +57,7 @@ public sealed class CoreAudioMicrophoneSource : IAudioSource, IDroppedFrameSourc
         string? stickyUid,
         uint deviceId,
         string? deviceUid,
+        bool? deviceIsBuiltIn,
         IDeviceChangeNotifier? deviceNotifier,
         IMacAudioNative native)
     {
@@ -68,6 +70,7 @@ public sealed class CoreAudioMicrophoneSource : IAudioSource, IDroppedFrameSourc
         _stickyUid = stickyUid;
         _currentDeviceId = deviceId;
         _currentDeviceUid = deviceUid;
+        _currentDeviceBuiltIn = deviceIsBuiltIn;
         _deviceNotifier = deviceNotifier;
     }
 
@@ -90,6 +93,22 @@ public sealed class CoreAudioMicrophoneSource : IAudioSource, IDroppedFrameSourc
         }
     }
     public bool IsRunning => _running && !_stopRequested;
+    public bool? IsBuiltInDevice
+    {
+        get
+        {
+            lock (_gate)
+                return _currentDeviceBuiltIn;
+        }
+    }
+    public string? CurrentDeviceName
+    {
+        get
+        {
+            lock (_gate)
+                return _displayName;
+        }
+    }
     public long DroppedFrames => Interlocked.Read(ref _droppedFrames);
     public event Action<SourceFault>? Faulted;
 
@@ -146,6 +165,7 @@ public sealed class CoreAudioMicrophoneSource : IAudioSource, IDroppedFrameSourc
 
             uint currentDeviceId = deviceId;
             string? currentDeviceUid = null;
+            bool? currentDeviceBuiltIn = null;
             string resolvedName = displayName;
             try
             {
@@ -159,6 +179,7 @@ public sealed class CoreAudioMicrophoneSource : IAudioSource, IDroppedFrameSourc
                         continue;
                     currentDeviceId = candidate.DeviceId;
                     currentDeviceUid = string.IsNullOrEmpty(candidate.Uid) ? null : candidate.Uid;
+                    currentDeviceBuiltIn = candidate.IsBuiltIn;
                     if (string.IsNullOrWhiteSpace(resolvedName) || resolvedName == "Microphone")
                         resolvedName = string.IsNullOrEmpty(candidate.Name) ? "Microphone" : candidate.Name;
                     break;
@@ -179,6 +200,7 @@ public sealed class CoreAudioMicrophoneSource : IAudioSource, IDroppedFrameSourc
                 stickyUid,
                 currentDeviceId,
                 currentDeviceUid,
+                currentDeviceBuiltIn,
                 deviceNotifier,
                 native);
         }
@@ -342,6 +364,8 @@ public sealed class CoreAudioMicrophoneSource : IAudioSource, IDroppedFrameSourc
                             DetachAndDestroy(ref session);
                             sessionStarted = false;
                             _zeroTracker.Reset();
+                            lock (_gate)
+                                _currentDeviceBuiltIn = null;
                         }
                         if (!noDeviceReported)
                         {
@@ -372,6 +396,7 @@ public sealed class CoreAudioMicrophoneSource : IAudioSource, IDroppedFrameSourc
                                     _session = session;
                                     _format = new AudioStreamFormat(sampleRate, OutputChannels);
                                     _displayName = deviceName;
+                                    _currentDeviceBuiltIn = desired.Value.IsBuiltIn;
                                     _currentDeviceId = currentDeviceId;
                                     _currentDeviceUid = currentDeviceUid;
                                 }
@@ -386,7 +411,8 @@ public sealed class CoreAudioMicrophoneSource : IAudioSource, IDroppedFrameSourc
                                     RaiseFault(new SourceFault(
                                         FaultKind.DeviceChanged,
                                         $"The microphone in use is now \"{deviceName}\". Recording continues.",
-                                        false));
+                                        false,
+                                        IsRecovery: true));
                                 }
                                 initialDevice = false;
                                 SignalFirstStart();

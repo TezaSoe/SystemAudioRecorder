@@ -25,6 +25,12 @@ public interface IAudioSource : IDisposable
     AudioStreamFormat Format { get; }
     bool IsRunning { get; }
 
+    /// <summary>Whether the input device currently in use is built in; null when unknown or not a microphone.</summary>
+    bool? IsBuiltInDevice => null;
+
+    /// <summary>Name of the input device currently in use, when it can change during a recording.</summary>
+    string? CurrentDeviceName => null;
+
     /// <summary>Raised from a backend thread when capture stops unexpectedly or a device changes.</summary>
     event Action<SourceFault>? Faulted;
 

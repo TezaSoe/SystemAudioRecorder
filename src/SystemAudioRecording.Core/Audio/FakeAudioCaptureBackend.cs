@@ -29,11 +29,12 @@ public sealed record FakeBackendOptions(
     int PulseMilliseconds = 5,
     bool? SystemSilent = null,
     bool? MicrophoneSilent = null,
+    bool? MicrophoneIsBuiltIn = null,
     Action<RecordingSourceKind>? OnStartEntered = null,
     System.Collections.Concurrent.ConcurrentQueue<RecordingSourceKind>? StartOrder = null);
 
 /// <summary>Deterministic tone generator used by automated tests; it is never selected by the desktop app.</summary>
-public sealed class FakeAudioCaptureBackend : IAudioCaptureBackend, IAppChangeNotifier
+public sealed class FakeAudioCaptureBackend : IAudioCaptureBackend, IAppChangeNotifier, IDeviceChangeNotifier
 {
     private readonly FakeBackendOptions _options;
     private readonly FakePulseClock _pulseClock = new();
@@ -41,10 +42,13 @@ public sealed class FakeAudioCaptureBackend : IAudioCaptureBackend, IAppChangeNo
     public FakeAudioCaptureBackend(FakeBackendOptions? options = null) => _options = options ?? new FakeBackendOptions();
 
     public event Action? AppsChanged;
+    public event Action? DevicesChanged;
 
     public void RaiseAppsChanged() => AppsChanged?.Invoke();
+    public void RaiseDevicesChanged() => DevicesChanged?.Invoke();
 
     public IReadOnlyList<AudioAppInfo>? AppsOverride { get; set; }
+    public IReadOnlyList<AudioDeviceInfo>? MicrophonesOverride { get; set; }
 
     public string Name => "Fake audio backend";
     public BackendAvailability Availability => new(true, null);
@@ -65,7 +69,8 @@ public sealed class FakeAudioCaptureBackend : IAudioCaptureBackend, IAppChangeNo
 
     public Task<IReadOnlyList<AudioDeviceInfo>> GetMicrophonesAsync(CancellationToken cancellationToken = default)
     {
-        IReadOnlyList<AudioDeviceInfo> devices = [new AudioDeviceInfo("fake-mic", "Fake Microphone", true)];
+        IReadOnlyList<AudioDeviceInfo> devices = MicrophonesOverride
+            ?? [new AudioDeviceInfo("fake-mic", "Fake Microphone", true, _options.MicrophoneIsBuiltIn)];
         return Task.FromResult(devices);
     }
 
@@ -141,7 +146,10 @@ public sealed class FakeAudioSource : IAudioSource
     private int _pendingRecreateFailures;
     private int _recreateBackoffMs = 20;
     private string? _pendingFallbackName;
+    private bool? _pendingFallbackBuiltIn;
+    private bool _hasPendingFallbackBuiltIn;
     private int _fallbackGapMs;
+    private bool? _isBuiltInDevice;
 
     internal FakeAudioSource(RecordingSourceKind kind, string id, double toneHz, FakeBackendOptions options, FakePulseClock pulseClock)
     {
@@ -158,6 +166,7 @@ public sealed class FakeAudioSource : IAudioSource
         };
         _toneHz = silent ? 0 : toneHz;
         _options = options;
+        _isBuiltInDevice = kind == RecordingSourceKind.Microphone ? options.MicrophoneIsBuiltIn : null;
         _displayName = kind switch
         {
             RecordingSourceKind.System => "System output (fake)",
@@ -169,6 +178,13 @@ public sealed class FakeAudioSource : IAudioSource
     public string Id { get; }
     public string DisplayName => _displayName;
     public RecordingSourceKind Kind { get; }
+    // Lock-free so status publishing never waits on a blocked Start that holds _gate.
+    public bool? IsBuiltInDevice
+    {
+        get => _isBuiltInDevice;
+        set => _isBuiltInDevice = value;
+    }
+    public string? CurrentDeviceName => _displayName;
     public AudioStreamFormat Format => new(_sampleRate, _channels);
     public int ActiveSampleRate => _sampleRate;
     public int ActiveChannels => _channels;
@@ -234,8 +250,8 @@ public sealed class FakeAudioSource : IAudioSource
     /// <summary>Extra wall-clock milliseconds between the blocked Start's scheduled end and actual delivery.</summary>
     public double DeliveryDelayMilliseconds { get; private set; }
 
-    public void SimulateFault(FaultKind kind, string message, bool terminal) =>
-        Faulted?.Invoke(new SourceFault(kind, message, terminal));
+    public void SimulateFault(FaultKind kind, string message, bool terminal, bool isRecovery = false) =>
+        Faulted?.Invoke(new SourceFault(kind, message, terminal, null, isRecovery));
 
     /// <summary>Models a tap that disappears and returns: no blocks for the given time, then timestamps continue.</summary>
     public void SimulateDisappear(int milliseconds)
@@ -257,10 +273,12 @@ public sealed class FakeAudioSource : IAudioSource
     public void SwitchChannels(int channels) => _channels = channels;
 
     /// <summary>Models a microphone fallback to another input device.</summary>
-    public void SimulateMicrophoneFallback(string newMicrophoneName, int gapMilliseconds = 0)
+    public void SimulateMicrophoneFallback(string newMicrophoneName, int gapMilliseconds = 0, bool? isBuiltIn = null)
     {
         _fallbackGapMs = gapMilliseconds;
         _pendingFallbackName = newMicrophoneName;
+        _pendingFallbackBuiltIn = isBuiltIn;
+        _hasPendingFallbackBuiltIn = isBuiltIn.HasValue;
     }
 
     private void Produce(IAudioSink sink, CancellationToken cancellationToken, int startBlockMs = 0)
@@ -380,10 +398,16 @@ public sealed class FakeAudioSource : IAudioSource
         if (fallback is not null)
         {
             _displayName = fallback;
+            if (_hasPendingFallbackBuiltIn)
+            {
+                IsBuiltInDevice = _pendingFallbackBuiltIn;
+                _hasPendingFallbackBuiltIn = false;
+            }
             Faulted?.Invoke(new SourceFault(
                 FaultKind.DeviceChanged,
                 $"The selected microphone is no longer available. Recording continues with \"{fallback}\".",
-                false));
+                false,
+                IsRecovery: true));
             if (_fallbackGapMs > 0)
             {
                 long started = Stopwatch.GetTimestamp();

@@ -51,5 +51,6 @@ public enum FaultKind
     DeviceChanged,
     PermissionDenied,
     BackendUnavailable,
+    DiskSpace,
     Other,
 }
