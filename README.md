@@ -7,6 +7,18 @@ Status: in development. No release yet.
 | macOS 14.2 or later | Implemented, tested on an Intel Mac |
 | Linux (PulseAudio / PipeWire) | Implemented, manual test on real hardware pending |
 | Windows | Planned |
+
 CI: build and tests run on Linux, Windows and macOS.
 
 Timing-sensitive tests must not be skipped or retried; if one fails intermittently, find the root cause (see PR for fix/flaky-tests).
+
+## Build and test
+
+Requires the .NET 10 SDK.
+
+```bash
+dotnet build SystemAudioRecording.sln
+dotnet test tests/SystemAudioRecording.Core.Tests/SystemAudioRecording.Core.Tests.csproj
+```
+
+Run each test project separately, as CI does.

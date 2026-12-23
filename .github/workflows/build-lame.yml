@@ -19,41 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - rid: win-x64
-            os: windows-latest
-            platform: windows
-            arch: x64
-            library: libmp3lame.dll
-          - rid: win-arm64
-            os: windows-11-arm
-            platform: windows
-            arch: arm64
-            library: libmp3lame.dll
-          - rid: osx-x64
-            os: macos-15-intel
-            platform: macos
-            arch: x64
-            lipo_arch: x86_64
-            library: libmp3lame.dylib
-          - rid: osx-arm64
-            os: macos-latest
-            platform: macos
-            arch: arm64
-            lipo_arch: arm64
-            library: libmp3lame.dylib
-          - rid: linux-x64
-            os: ubuntu-latest
-            platform: linux
-            arch: x64
-            library: libmp3lame.so.0
-            file_arch: x86-64
-          - rid: linux-arm64
-            os: ubuntu-24.04-arm
-            platform: linux
-            arch: arm64
-            library: libmp3lame.so.0
-            file_arch: aarch64
+        include: ${{ github.event_name == 'pull_request' && fromJSON('[{"rid":"win-x64","os":"windows-latest","platform":"windows","arch":"x64","library":"libmp3lame.dll"},{"rid":"win-arm64","os":"windows-11-arm","platform":"windows","arch":"arm64","library":"libmp3lame.dll"},{"rid":"osx-x64","os":"macos-15-intel","platform":"macos","arch":"x64","lipo_arch":"x86_64","library":"libmp3lame.dylib"},{"rid":"linux-x64","os":"ubuntu-latest","platform":"linux","arch":"x64","library":"libmp3lame.so.0","file_arch":"x86-64"},{"rid":"linux-arm64","os":"ubuntu-24.04-arm","platform":"linux","arch":"arm64","library":"libmp3lame.so.0","file_arch":"aarch64"}]') || fromJSON('[{"rid":"win-x64","os":"windows-latest","platform":"windows","arch":"x64","library":"libmp3lame.dll"},{"rid":"win-arm64","os":"windows-11-arm","platform":"windows","arch":"arm64","library":"libmp3lame.dll"},{"rid":"osx-x64","os":"macos-15-intel","platform":"macos","arch":"x64","lipo_arch":"x86_64","library":"libmp3lame.dylib"},{"rid":"osx-arm64","os":"macos-latest","platform":"macos","arch":"arm64","lipo_arch":"arm64","library":"libmp3lame.dylib"},{"rid":"linux-x64","os":"ubuntu-latest","platform":"linux","arch":"x64","library":"libmp3lame.so.0","file_arch":"x86-64"},{"rid":"linux-arm64","os":"ubuntu-24.04-arm","platform":"linux","arch":"arm64","library":"libmp3lame.so.0","file_arch":"aarch64"}]') }}
     steps:
       - uses: actions/checkout@v4
 

@@ -248,7 +248,7 @@ public class LinuxCaptureTimestampTests
             long silenceFrames = 0;
             foreach (WriteRecord write in sink.Writes)
             {
-                (int silence, int trim) = aligner.Plan(write.FirstFrame, write.TimestampTicks, 48_000, write.Frames);
+                (long silence, int trim) = aligner.Plan(write.FirstFrame, write.TimestampTicks, 48_000, write.Frames);
                 silenceFrames += silence;
                 if (silence > 0)
                 {
