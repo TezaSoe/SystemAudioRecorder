@@ -1,3 +1,4 @@
+using System.Text.Json;
 using SystemAudioRecording.Core.Audio;
 
 namespace SystemAudioRecording.App.Services;
@@ -13,13 +14,118 @@ public sealed record RecordingFileInfo(
 public interface IRecordingLibrary
 {
     IReadOnlyList<RecordingFileInfo> Scan(string folder);
+    void Register(string path);
+    void RegisterAll(IEnumerable<string> paths);
+    void Unregister(string path);
     string? Rename(string path, string newFileName, out string? error);
     bool Delete(string path, out string? error);
 }
 
-public sealed class RecordingLibrary : IRecordingLibrary
+public sealed partial class RecordingLibrary : IRecordingLibrary
 {
     private static readonly string[] AudioExtensions = [".wav", ".mp3", ".opus", ".ogg"];
+    private readonly object _indexGate = new();
+    private readonly string _indexPath;
+    private HashSet<string>? _indexed;
+
+    public RecordingLibrary(string? indexPath = null)
+    {
+        _indexPath = indexPath ?? Path.Combine(
+            Path.GetDirectoryName(Core.Settings.SettingsStore.GetDefaultSettingsPath()) ?? ".",
+            "recording-index.json");
+    }
+
+    public string IndexPath => _indexPath;
+
+    public void Register(string path) => RegisterAll([path]);
+
+    public void RegisterAll(IEnumerable<string> paths)
+    {
+        lock (_indexGate)
+        {
+            HashSet<string> indexed = LoadIndexCore();
+            bool changed = false;
+            foreach (string path in paths)
+            {
+                if (string.IsNullOrWhiteSpace(path))
+                    continue;
+                if (indexed.Add(Normalize(path)))
+                    changed = true;
+            }
+            if (changed)
+                SaveIndexCore(indexed);
+        }
+    }
+
+    public void Unregister(string path)
+    {
+        lock (_indexGate)
+        {
+            HashSet<string> indexed = LoadIndexCore();
+            if (indexed.Remove(Normalize(path)))
+                SaveIndexCore(indexed);
+        }
+    }
+
+    private static string Normalize(string path)
+    {
+        try
+        {
+            return Path.GetFullPath(path);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return path;
+        }
+    }
+
+    private HashSet<string> LoadIndexCore()
+    {
+        if (_indexed is not null)
+            return _indexed;
+        _indexed = new HashSet<string>(StringComparer.Ordinal);
+        try
+        {
+            if (File.Exists(_indexPath))
+            {
+                string[]? entries = JsonSerializer.Deserialize<string[]>(File.ReadAllText(_indexPath));
+                if (entries is not null)
+                {
+                    foreach (string entry in entries)
+                    {
+                        if (!string.IsNullOrWhiteSpace(entry))
+                            _indexed.Add(Normalize(entry));
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+        }
+        return _indexed;
+    }
+
+    private void SaveIndexCore(HashSet<string> indexed)
+    {
+        try
+        {
+            string? directory = Path.GetDirectoryName(_indexPath);
+            if (!string.IsNullOrEmpty(directory))
+                Directory.CreateDirectory(directory);
+            string temp = _indexPath + ".tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(indexed.OrderBy(p => p, StringComparer.Ordinal).ToArray()));
+            File.Move(temp, _indexPath, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private bool IsAppRecording(string path, string fileName, HashSet<string> indexed) =>
+        indexed.Contains(Normalize(path)) || AppFileNamePattern().IsMatch(fileName);
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_")]
+    private static partial System.Text.RegularExpressions.Regex AppFileNamePattern();
 
     public IReadOnlyList<RecordingFileInfo> Scan(string folder)
     {
@@ -27,11 +133,17 @@ public sealed class RecordingLibrary : IRecordingLibrary
         if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
             return results;
 
+        HashSet<string> indexed;
+        lock (_indexGate)
+            indexed = new HashSet<string>(LoadIndexCore(), StringComparer.Ordinal);
+
         try
         {
             foreach (string path in Directory.EnumerateFiles(folder))
             {
                 string fileName = System.IO.Path.GetFileName(path);
+                if (!IsAppRecording(path, fileName, indexed))
+                    continue;
                 if (fileName.StartsWith('.'))
                     continue;
                 if (fileName.EndsWith(".part", StringComparison.OrdinalIgnoreCase)
@@ -105,6 +217,17 @@ public sealed class RecordingLibrary : IRecordingLibrary
         try
         {
             File.Move(path, target);
+            lock (_indexGate)
+            {
+                HashSet<string> indexed = LoadIndexCore();
+                bool wasKnown = indexed.Remove(Normalize(path))
+                    || AppFileNamePattern().IsMatch(System.IO.Path.GetFileName(path));
+                if (wasKnown || AppFileNamePattern().IsMatch(System.IO.Path.GetFileName(target)))
+                {
+                    indexed.Add(Normalize(target));
+                    SaveIndexCore(indexed);
+                }
+            }
             return target;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -124,8 +247,17 @@ public sealed class RecordingLibrary : IRecordingLibrary
                 error = "The recording no longer exists.";
                 return false;
             }
+            lock (_indexGate)
+            {
+                if (!IsAppRecording(path, System.IO.Path.GetFileName(path), LoadIndexCore()))
+                {
+                    error = "This file was not created by the app and cannot be deleted from here.";
+                    return false;
+                }
+            }
 
             File.Delete(path);
+            Unregister(path);
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

@@ -109,6 +109,80 @@ Note: on a MacBook used with an external display and the lid closed (clamshell m
 6. **Crash repair**. Force-quit the app during a recording (Activity Monitor > Force Quit), then relaunch. Expected: a banner reports the unfinished recording that was repaired and where the file was saved; **Dismiss** closes it. If the chosen format was MP3 or Opus, a second banner offers **Convert now** / **Not now**.
 7. **Resilience messages**. During a recording, change the output device: expected — a persistent notice says the tap was recreated and the file is kept. Quit the recorded app mid-recording: expected — a persistent notice says the app exited and the file was kept. With a nearly full disk (or a small test volume), expected — an early warning "Disk space is low" appears while recording continues, then the recording stops cleanly and a persistent message says it was stopped before the disk filled and the file was kept. **Dismiss** closes each notice.
 
-## 11. What to report
+## 11. Mac v1 fixes (A4, C1, C2, B3–B11)
+
+1. **Silence warnings (A4)**. Record system + microphone with only the microphone picking up sound (or only the system playing) for about 10 seconds. Expected: the silent source gets its own warning line in the yellow banner; a silent microphone warns about the microphone and offers no "switch to microphone mode" button; the switch offer appears only for a silent or failed system/app source. Warnings clear as soon as that source sends audio.
+2. **Level meter (C1)**. Play a metronome or slow percussive track and record the system. Expected: the system level bar jumps on every click and decays over about a second; it never reads "Silent" while clicks are arriving. Stop the recording: both level bars reset to zero and the track cards disappear.
+3. **Microphone start (C2)**. Play a track with a clear sound at 0.2–0.5 s and record system + microphone. Expected: the microphone track contains that first sound at the same position as the system track (no ~1 s delay).
+4. **Output summary (B3)**. On the record page choose One app and switch between two playing apps, then change format/bitrate and switch to Settings and back. Expected: the one-line OUTPUT summary updates immediately every time.
+5. **App list refresh (B4)**. With One app selected, start and stop audio in an app without pressing Refresh. Expected: the app list updates by itself within a few seconds; a chosen app that stops playing stays listed as "Not playing audio right now". Start a recording and change apps: expected — the list does not change while recording.
+6. **Microphone mode track (B5)**. Switch Speaker capture mode to Microphone (acoustic). Expected: the Tracks dropdown already shows "Mixed track (microphone only)" without picking it, and a note says this mode does not work with headphones and also records room noise.
+7. **Duplicate messages (B6)**. Trigger a stop with a single message (for example quit the recorded app, or a failed recovery). Expected: the sentence appears once, in one banner only, never repeated in both the red and yellow banners.
+8. **Controls stay visible (B8)**. Produce several warnings and errors (silence warning + terminal fault + result). Expected: Start/Pause/Resume/Stop/Discard remain visible at the bottom of the window while banners show.
+9. **Settings (B9)**. Open Settings. Expected: each format and bitrate shows an approximate size per hour; DEFAULT SOURCES offers speaker capture mode, default source/app, record microphone by default and default microphone, and these are remembered after relaunch.
+10. **Save folder display (B10)**. Pick a folder path with a trailing slash. Expected: the header and Settings show it without a trailing slash doubling.
+11. **Discard (B11)**. Start a recording, press **Discard**. Expected: a confirmation says it cannot be undone; Cancel returns to recording with files intact; confirming stops the recording, deletes its files, and the Recordings list does not show them. No file is deleted without the confirmation.
+12. **Recordings list (B1, B2)**. Put an unrelated MP3/WAV (for example a download) in the save folder. Expected: it is not listed and cannot be deleted from the app. Check two rows and press **Delete**: expected — the confirmation names "2 recordings (…)" and both files, only those two are deleted, and Play/Rename are disabled while several are checked.
+
+## 12. Mac retest fixes (A1–A5) and hidden switches
+
+### Hidden switches (environment variables only)
+
+These switches exist for the owner's test build. They have no UI and are off by default. Set them
+when launching the app from Terminal; `open --env` passes the variable to the app process:
+
+```bash
+open --env SAR_TAP_AUTOSTART=1 "/Applications/System Audio Recording.app"
+open --env SAR_RENDER=software "/Applications/System Audio Recording.app"
+open --env SAR_DIAG_LOG=/tmp/sar-diag.log "/Applications/System Audio Recording.app"
+```
+
+| Variable | Values | Effect |
+| --- | --- | --- |
+| `SAR_TAP_AUTOSTART` | `1` (default off) | Old tap autostart behaviour (`kAudioAggregateDeviceTapAutoStartKey = YES`), to compare A1 with one build. Off uses `NO`. |
+| `SAR_RENDER` | `metal`, `opengl`, `software` | Avalonia rendering mode on macOS. Use `opengl` or `software` to investigate the crash in `libSkiaSharp` on the Metal render thread. Unset or unknown keeps the default (`metal`). |
+| `SAR_DIAG_LOG` | file path | Writes timestamped lines for each start call (enter/return), the first callback per source, device changes and every tap recreate attempt with its error/OSStatus. No audio content is written, and nothing is logged from an audio callback. |
+
+`SAR_DIAG_LOG` writes to the file in the given path (for example `/tmp/sar-diag.log`); open it in
+Console or TextEdit after reproducing a problem.
+
+### Owner checks
+
+1. **A1 — AirPods with nothing playing.** Connect AirPods, play nothing, record system + microphone
+   for about 10 seconds and speak. Expected: the microphone track contains your voice from the
+   start (no wait until playback begins) and the system track is silent. Compare with
+   `SAR_TAP_AUTOSTART=1`: the old build waits for playback before the microphone starts. Then start
+   music: expected — the recording starts capturing system audio.
+2. **A2 — AirPods disconnect and reconnect during a recording.** Record whole system to AirPods,
+   disconnect the AirPods, wait a few seconds and reconnect them. Expected: the recording does not
+   stop, a notice says the tap was recreated, and the recording continues on the new output device.
+   macOS pauses playback on reconnect: press Play by hand. Expected — the level meter moves again
+   and the saved file contains audio from before and after the switch.
+3. **A3 — Microphone fallback.** Record microphone (or system + microphone) with a selected
+   microphone such as a USB or Bluetooth microphone. Unplug or disconnect that microphone while
+   recording. Expected: the recording does not stop; the app falls back to the default input
+   device (built-in microphone), shows a notice, and the saved file contains audio again once it
+   connects. Reconnecting the original microphone does not end the recording.
+4. **A4 — Hardened tap callback.** Record system audio while switching output devices and while
+   quitting the recorded app. Expected: no crash; recording continues until Stop. The native
+   AddressSanitizer test runs in CI on macOS (step in the CI workflow); report any sanitizer
+   output from the run log.
+5. **A5 — Crash repair.** Record separate system + microphone WAV, mixed WAV and MP3 recordings.
+   For each, press **Stop** and force-quit the app during finalization (while it shows
+   "Converting…" or immediately after Stop). Relaunch. Expected: a banner names the repaired
+   recording and where it was saved; the files under their final names are recovered without
+   duplicates or overwrites; an unfinished MP3/Opus conversion is finished; the manifest is
+   removed after repair. For an **old unfinished manifest** (force-quit during recording with an
+   earlier build, then run the new build): expected — repair recognises `<BaseName>_<SourceKey>.wav`
+   for separate tracks, `<BaseName>.wav` for a single track and `<BaseName>_mixed.wav` for a mixed
+   track, registers the files, removes the manifest and does not create duplicates. If nothing can
+   be recovered, the banner says so once and **Dismiss** stops the prompt at later launches.
+6. **A6 — Diagnostic log.** Launch with `SAR_DIAG_LOG=/tmp/sar-diag.log`, record system +
+   microphone, switch the output device once, stop, then open `/tmp/sar-diag.log`. Expected:
+   ISO-8601 timestamps; `Start enter` / `Start return` for both sources; `first callback` for each
+   source; `device change notification` and a tap recreate attempt line with an OSStatus on the
+   device switch; no audio samples or content.
+
+## 13. What to report
 
 For each step that fails, note: Mac model and macOS version, which artifact (arm64/x64, app or diagnostic), the exact step number, the text of any error or the Terminal output, and whether other audio kept playing. Attach the diagnostic Terminal output if the capture was silent.

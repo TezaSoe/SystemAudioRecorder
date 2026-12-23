@@ -43,7 +43,12 @@ jobs:
           nm -gU "$path" | grep -q "_sar_tap_create"
           nm -gU "$path" | grep -q "_sar_mic_create"
           nm -gU "$path" | grep -q "_sar_list_audio_processes"
+          nm -gU "$path" | grep -q "_sar_device_observer_start"
           codesign --verify --verbose=2 "$path"
+
+      - name: Native helper AddressSanitizer test
+        shell: bash
+        run: bash native/macos/run-native-asan-test.sh
 
       - name: Upload macOS audio helper ${{ matrix.rid }}
         uses: actions/upload-artifact@v4

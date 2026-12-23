@@ -46,16 +46,17 @@ public static class TimelineMixer
                 while (written < totalFrames)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    int frames = (int)Math.Min(blockFrames, totalFrames - written);
                     Array.Clear(mix);
                     foreach (var reader in readers)
                     {
-                        int read = reader.ReadFrames(scratch, blockFrames);
+                        int read = reader.ReadFrames(scratch, frames);
                         if (read > 0)
                             Mixer.MixInPlace(mix.AsSpan(0, read * 2), scratch.AsSpan(0, read * 2));
                     }
 
-                    writer.WriteFrames(mix, blockFrames);
-                    written += blockFrames;
+                    writer.WriteFrames(mix, frames);
+                    written += frames;
                     progress?.Report(written / (double)totalFrames);
                 }
 

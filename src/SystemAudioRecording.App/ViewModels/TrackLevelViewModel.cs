@@ -63,7 +63,7 @@ public sealed class TrackLevelViewModel : ObservableObject
     {
         DisplayName = status.DisplayName;
         IsMicrophone = status.SourceKey == "microphone";
-        Level = ToMeter(status.Level.Rms);
+        Level = ToMeter(Math.Max(status.Level.Peak, status.Level.Rms));
         IsSilent = status.IsSilent;
         ZeroSignal = status.ZeroSignal;
         HasFault = status.Fault is not null;

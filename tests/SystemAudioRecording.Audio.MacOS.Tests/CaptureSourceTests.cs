@@ -1,0 +1,124 @@
+using SystemAudioRecording.Audio.MacOS;
+using SystemAudioRecording.Core.Audio;
+using SystemAudioRecording.Core.Models;
+using Xunit;
+
+namespace SystemAudioRecording.Audio.MacOS.Tests;
+
+public class CaptureSourceTests
+{
+    [Fact]
+    public void Tap_failed_first_start_retries_and_never_reports_a_terminal_fault()
+    {
+        var fake = new FakeMacNative();
+        fake.TapStartScript.Enqueue((false, "first tap start failed"));
+        var faults = new List<SourceFault>();
+        using var source = TestSources.CreateTap(fake);
+        source.Faulted += faults.Add;
+        var sink = new RecordingSink();
+
+        source.Start(sink);
+        Assert.True(WaitFor.Until(() => fake.Snapshot().Length >= 2 && fake.Snapshot()[1].StartCalls >= 1));
+        source.Stop();
+        source.Dispose();
+
+        Assert.DoesNotContain(faults, fault => fault.IsTerminal);
+        TestSources.AssertEverySessionDestroyedOnce(fake);
+    }
+
+    [Fact]
+    public void Tap_recreate_failures_keep_retrying_without_ending_the_recording()
+    {
+        var fake = new FakeMacNative();
+        var faults = new List<SourceFault>();
+        using var source = TestSources.CreateTap(fake);
+        source.Faulted += faults.Add;
+        var sink = new RecordingSink();
+
+        source.Start(sink);
+        Assert.True(WaitFor.Until(() => fake.Snapshot()[0].StartCalls >= 1));
+        fake.TapCreateFailuresRemaining = 2;
+        fake.TapReadFailuresRemaining = 1;
+
+        Assert.True(WaitFor.Until(() => fake.Snapshot().Length >= 2 && fake.Snapshot()[1].StartCalls >= 1, 5000));
+        source.Stop();
+        source.Dispose();
+
+        Assert.DoesNotContain(faults, fault => fault.IsTerminal);
+        TestSources.AssertEverySessionDestroyedOnce(fake);
+    }
+
+    [Fact]
+    public void Tap_stop_during_a_blocked_start_destroys_the_session_once()
+    {
+        var fake = new FakeMacNative { TapStartEntered = new ManualResetEventSlim(), TapStartGate = new ManualResetEventSlim() };
+        using var source = TestSources.CreateTap(fake);
+        var sink = new RecordingSink();
+
+        source.Start(sink);
+        Assert.True(fake.TapStartEntered!.Wait(2000));
+
+        Task stopTask = Task.Run(source.Stop);
+        Assert.True(stopTask.Wait(5000));
+        fake.TapStartGate!.Set();
+
+        Assert.True(WaitFor.Until(() => fake.Snapshot()[0].DestroyCalls == 1));
+        source.Dispose();
+        TestSources.AssertEverySessionDestroyedOnce(fake);
+    }
+
+    [Fact]
+    public void Mic_lost_device_fills_silence_and_a_returning_device_resumes_without_terminal_fault()
+    {
+        var fake = new FakeMacNative { InputDevices = new[] { TestSources.Device(1, "builtin", true) } };
+        var notifier = new FakeDeviceChangeNotifier();
+        var faults = new List<SourceFault>();
+        var sink = new RecordingSink();
+        using var source = TestSources.CreateMic(fake, notifier);
+        source.Faulted += faults.Add;
+
+        source.Start(sink);
+        Assert.True(WaitFor.Until(() => fake.Snapshot()[0].StartCalls >= 1 && fake.Snapshot()[0].ReadCalls >= 1));
+
+        fake.InputDevices = Array.Empty<InputDeviceInfo>();
+        notifier.Trigger();
+        Assert.True(WaitFor.Until(() => fake.Snapshot()[0].DestroyCalls == 1));
+        Assert.True(WaitFor.Until(() => sink.WriteCount > 0));
+
+        fake.InputDevices = new[] { TestSources.Device(2, "fallback", true) };
+        notifier.Trigger();
+        Assert.True(WaitFor.Until(() => fake.Snapshot().Length >= 2 && fake.Snapshot()[1].StartCalls >= 1));
+        Assert.Equal((uint)2, fake.Snapshot()[1].DeviceId);
+
+        source.Stop();
+        source.Dispose();
+
+        Assert.DoesNotContain(faults, fault => fault.IsTerminal);
+        TestSources.AssertEverySessionDestroyedOnce(fake);
+    }
+
+    [Fact]
+    public void Mic_stop_during_a_blocked_start_destroys_the_session_once()
+    {
+        var fake = new FakeMacNative
+        {
+            InputDevices = new[] { TestSources.Device(1, "builtin", true) },
+            MicStartEntered = new ManualResetEventSlim(),
+            MicStartGate = new ManualResetEventSlim(),
+        };
+        using var source = TestSources.CreateMic(fake);
+        var sink = new RecordingSink();
+
+        Task startTask = Task.Run(() => source.Start(sink));
+        Assert.True(fake.MicStartEntered!.Wait(2000));
+
+        Task stopTask = Task.Run(source.Stop);
+        Assert.True(stopTask.Wait(5000));
+        fake.MicStartGate!.Set();
+        Assert.True(startTask.Wait(3000));
+
+        Assert.True(WaitFor.Until(() => fake.Snapshot()[0].DestroyCalls == 1));
+        source.Dispose();
+        TestSources.AssertEverySessionDestroyedOnce(fake);
+    }
+}

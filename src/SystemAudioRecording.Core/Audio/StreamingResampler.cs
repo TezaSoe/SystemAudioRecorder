@@ -219,6 +219,15 @@ public sealed class TimelineAligner
 
     public long WrittenFrames => _writtenFrames;
 
+    /// <summary>True when the timestamp belongs to the time base established at the start of the track.</summary>
+    public bool IsInTimeBase(long timestampTicks)
+    {
+        if (!_hasBase)
+            return false;
+        double seconds = (timestampTicks - _baseTimestampTicks) / (double)_frequency;
+        return seconds >= 0 && seconds < 24 * 60 * 60;
+    }
+
     public void Rebase(long writtenFrames, long timestampTicks)
     {
         _writtenFrames = writtenFrames;
