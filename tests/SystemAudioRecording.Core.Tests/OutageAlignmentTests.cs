@@ -107,8 +107,14 @@ public class OutageAlignmentTests
         int pulseMs = (outageSeconds + 2) * 1000;
         int finalStartMs = pulseMs + blockMs;
         int totalMs = finalStartMs + blockMs;
-        var backend = new OutageDualBackend(outageSeconds * 1000, pulseMs, finalStartMs, totalMs, blockMs, blockFrames);
+        var firstBlocksProcessed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var backend = new OutageDualBackend(outageSeconds * 1000, pulseMs, finalStartMs, totalMs, blockMs, blockFrames, firstBlocksProcessed.Task);
         var engine = new RecordingEngine(backend, new AudioConversionService());
+        engine.StatusUpdated += status =>
+        {
+            if (status.Tracks.Count == 2 && status.Tracks.All(t => t.Level.Peak > 0.01f))
+                firstBlocksProcessed.TrySetResult();
+        };
         try
         {
             var request = new RecordingRequest(
@@ -133,25 +139,27 @@ public class OutageAlignmentTests
             double expectedMs = pulseMs;
             long systemFrames;
             double systemPulseMs;
+            long systemFramesAfterReference;
             using (var reader = new WavReader(systemPath))
             {
                 systemFrames = reader.FrameCount;
-                systemPulseMs = FirstPulseMs(reader.ReadAllForTests());
+                (systemPulseMs, systemFramesAfterReference) = LocatePulseRelativeToReference(reader.ReadAllForTests(), systemFrames, "System");
             }
             long micFrames;
             double micPulseMs;
+            long micFramesAfterReference;
             using (var reader = new WavReader(micPath))
             {
                 micFrames = reader.FrameCount;
-                micPulseMs = FirstPulseMs(reader.ReadAllForTests());
+                (micPulseMs, micFramesAfterReference) = LocatePulseRelativeToReference(reader.ReadAllForTests(), micFrames, "Microphone");
             }
 
             Assert.True(systemPulseMs >= expectedMs - 50 && systemPulseMs <= expectedMs + 50,
-                $"System pulse at {systemPulseMs:0.00} ms (expected {expectedMs:0.00} ms, {systemFrames} frames, mic {micFrames} frames, expected frames {totalMs * 48}).");
+                $"System pulse at {systemPulseMs:0.00} ms after the reference tone (expected {expectedMs:0.00} ms, {systemFrames} frames, mic {micFrames} frames, expected frames {totalMs * 48}).");
             Assert.True(micPulseMs >= expectedMs - 50 && micPulseMs <= expectedMs + 50,
-                $"Microphone pulse at {micPulseMs:0.00} ms (expected {expectedMs:0.00} ms, {micFrames} frames, system {systemFrames} frames).");
-            Assert.True(Math.Abs(systemFrames - micFrames) / 48.0 < 50,
-                $"Track lengths differ by {Math.Abs(systemFrames - micFrames) / 48.0:0.0} ms (system {systemFrames}, microphone {micFrames} frames).");
+                $"Microphone pulse at {micPulseMs:0.00} ms after the reference tone (expected {expectedMs:0.00} ms, {micFrames} frames, system {systemFrames} frames).");
+            Assert.True(Math.Abs(systemFramesAfterReference - micFramesAfterReference) / 48.0 < 50,
+                $"Track lengths counted from the reference tone differ by {Math.Abs(systemFramesAfterReference - micFramesAfterReference) / 48.0:0.0} ms (system {systemFramesAfterReference}, microphone {micFramesAfterReference} frames after reference; totals {systemFrames}, {micFrames}).");
         }
         finally
         {
@@ -159,15 +167,25 @@ public class OutageAlignmentTests
         }
     }
 
-    private static double FirstPulseMs(float[] samples)
+    private static (double PulseMs, long FramesAfterReference) LocatePulseRelativeToReference(float[] samples, long frameCount, string trackName)
     {
+        var onsets = new List<int>();
+        int quietGapFrames = AppConstants.SampleRate / 200;
+        int lastLoudFrame = -1;
         for (int frame = 0; frame < samples.Length / 2; frame++)
         {
             if (Math.Abs(samples[frame * 2]) > 0.05f)
-                return frame * 1000.0 / AppConstants.SampleRate;
+            {
+                if (lastLoudFrame < 0 || frame - lastLoudFrame > quietGapFrames)
+                    onsets.Add(frame);
+                lastLoudFrame = frame;
+            }
         }
-        Assert.Fail("No pulse was found in the track.");
-        return -1;
+        Assert.True(onsets.Count >= 2,
+            $"{trackName}: expected a reference tone and a tested pulse, found {onsets.Count} pulse onset(s).");
+        int referenceFrame = onsets[0];
+        int testedFrame = onsets[1];
+        return ((testedFrame - referenceFrame) * 1000.0 / AppConstants.SampleRate, frameCount - referenceFrame);
     }
 
     private static async Task<double> RecordAndLocatePulseAsync(TempFolder folder, IReadOnlyList<ScriptedBlock> blocks)
@@ -242,12 +260,14 @@ public class OutageAlignmentTests
         private readonly int _blockFrames;
         private readonly long _baseTicks;
         private readonly float[] _silence;
+        private readonly float[] _firstBlock;
         private readonly float[] _pulse;
-        private readonly ManualResetEventSlim _systemFirstBlock = new(false);
+        private readonly Task _firstBlocksProcessed;
         private int _completed;
 
-        public OutageDualBackend(int outageMs, int pulseMs, int finalStartMs, int totalMs, int blockMs, int blockFrames)
+        public OutageDualBackend(int outageMs, int pulseMs, int finalStartMs, int totalMs, int blockMs, int blockFrames, Task firstBlocksProcessed)
         {
+            _firstBlocksProcessed = firstBlocksProcessed;
             _outageMs = outageMs;
             _pulseMs = pulseMs;
             _finalStartMs = finalStartMs;
@@ -258,6 +278,14 @@ public class OutageAlignmentTests
             // track rebases the time base and frame 0 is exactly the first scripted timestamp.
             _baseTicks = Stopwatch.GetTimestamp() + MsToTicks(60_000);
             _silence = new float[blockFrames * 2];
+            _firstBlock = new float[blockFrames * 2];
+            int referenceFrames = AppConstants.SampleRate / 10;
+            for (int i = 0; i < referenceFrames; i++)
+            {
+                float sample = (float)(Math.Sin(2 * Math.PI * 1000 * i / 48000.0) * 0.5);
+                _firstBlock[i * 2] = sample;
+                _firstBlock[i * 2 + 1] = sample;
+            }
             _pulse = new float[blockFrames * 2];
             for (int i = 0; i < blockFrames; i++)
             {
@@ -289,7 +317,7 @@ public class OutageAlignmentTests
         }
 
         private OutageSource CreateSource(RecordingSourceKind kind, bool isSystem) =>
-            new(kind, isSystem, _outageMs, _pulseMs, _finalStartMs, _totalMs, _blockMs, _blockFrames, _baseTicks, _silence, _pulse, _systemFirstBlock, NotifyCompleted);
+            new(kind, isSystem, _outageMs, _pulseMs, _finalStartMs, _totalMs, _blockMs, _blockFrames, _baseTicks, _silence, _firstBlock, _pulse, _firstBlocksProcessed, NotifyCompleted);
 
         private sealed class OutageSource : IAudioSource
         {
@@ -303,15 +331,16 @@ public class OutageAlignmentTests
             private readonly int _blockFrames;
             private readonly long _baseTicks;
             private readonly float[] _silence;
+            private readonly float[] _firstBlock;
             private readonly float[] _pulse;
-            private readonly ManualResetEventSlim _systemFirstBlock;
+            private readonly Task _firstBlocksProcessed;
             private readonly Action _notifyCompleted;
             private readonly ManualResetEventSlim _stop = new(false);
             private Thread? _thread;
             private bool _running;
 
             public OutageSource(RecordingSourceKind kind, bool isSystem, int outageMs, int pulseMs, int finalStartMs, int totalMs,
-                int blockMs, int blockFrames, long baseTicks, float[] silence, float[] pulse, ManualResetEventSlim systemFirstBlock, Action notifyCompleted)
+                int blockMs, int blockFrames, long baseTicks, float[] silence, float[] firstBlock, float[] pulse, Task firstBlocksProcessed, Action notifyCompleted)
             {
                 _kind = kind;
                 _isSystem = isSystem;
@@ -323,8 +352,9 @@ public class OutageAlignmentTests
                 _blockFrames = blockFrames;
                 _baseTicks = baseTicks;
                 _silence = silence;
+                _firstBlock = firstBlock;
                 _pulse = pulse;
-                _systemFirstBlock = systemFirstBlock;
+                _firstBlocksProcessed = firstBlocksProcessed;
                 _notifyCompleted = notifyCompleted;
             }
 
@@ -343,12 +373,10 @@ public class OutageAlignmentTests
                 // idle-clock padding before the scripted timeline begins.
                 while (!_stop.IsSet)
                 {
-                    if (sink.Write(_silence, 0, baseTicks, 48000, 2))
+                    if (sink.Write(_firstBlock, 0, baseTicks, 48000, 2))
                         break;
                     Thread.Sleep(1);
                 }
-                if (_isSystem)
-                    _systemFirstBlock.Set();
                 _thread = new Thread(() => WriteBlocks(sink, baseTicks)) { IsBackground = true, Name = $"scripted-{_kind}" };
                 _thread.Start();
             }
@@ -374,7 +402,7 @@ public class OutageAlignmentTests
                 }
                 else
                 {
-                    _systemFirstBlock.Wait(TimeSpan.FromSeconds(5));
+                    _firstBlocksProcessed.Wait(TimeSpan.FromSeconds(10));
                     for (int ms = _blockMs; ms < _totalMs; ms += _blockMs)
                     {
                         if (_stop.IsSet)
