@@ -21,7 +21,8 @@ public readonly record struct InputDeviceInfo(
     string Name,
     bool IsDefault,
     int InputChannels,
-    double SampleRate);
+    double SampleRate,
+    bool? IsBuiltIn = null);
 
 /// <summary>A user-visible application with its audio processes (main process plus helpers) grouped together.</summary>
 public sealed record GroupedAudioApp(

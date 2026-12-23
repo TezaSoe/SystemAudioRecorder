@@ -6,8 +6,8 @@ namespace SystemAudioRecording.Audio.MacOS.Tests;
 
 internal static class TestSources
 {
-    public static InputDeviceInfo Device(uint id, string uid, bool isDefault) =>
-        new(id, uid, $"Mic {uid}", isDefault, 1, 48000);
+    public static InputDeviceInfo Device(uint id, string uid, bool isDefault, bool? isBuiltIn = null) =>
+        new(id, uid, $"Mic {uid}", isDefault, 1, 48000, isBuiltIn);
 
     public static CoreAudioTapSource CreateTap(FakeMacNative fake) =>
         CoreAudioTapSource.CreateForTesting(

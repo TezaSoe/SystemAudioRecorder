@@ -1157,6 +1157,18 @@ int sar_list_input_devices(SarAudioDeviceInfo *out, int maxCount)
     }
 }
 
+int32_t sar_device_transport_type(uint32_t deviceId)
+{
+    if (deviceId == 0)
+        return 0;
+    UInt32 transport = 0;
+    UInt32 size = sizeof(transport);
+    AudioObjectPropertyAddress address = { kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    if (AudioObjectGetPropertyData((AudioObjectID)deviceId, &address, 0, NULL, &size, &transport) != noErr)
+        return 0;
+    return (int32_t)transport;
+}
+
 int sar_microphone_authorization_status(void)
 {
     @autoreleasepool {

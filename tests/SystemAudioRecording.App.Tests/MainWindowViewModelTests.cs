@@ -56,6 +56,24 @@ public class MainWindowViewModelTests
         Assert.Equal(savesBefore + 1, h.Settings.SaveCount);
     }
 
+    [Fact]
+    public async Task ConsentReminder_HiddenWhileRecording_AndShownAgainWhenReady()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+
+        Assert.True(vm.IsConsentReminderVisible);
+        await StartAndWaitForRecordingAsync(h);
+        Assert.False(vm.IsConsentReminderVisible);
+
+        await StopAndWaitAsync(h);
+        Assert.True(vm.IsConsentReminderVisible);
+
+        await StartAndWaitForRecordingAsync(h);
+        Assert.False(vm.IsConsentReminderVisible);
+        await StopAndWaitAsync(h);
+    }
+
     // Speaker capture mode (R22)
 
     [Fact]
@@ -266,7 +284,7 @@ public class MainWindowViewModelTests
     public async Task Stop_ClearsWarningAndZeroSignalState()
     {
         await using var h = new VmHarness(
-            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(Silent: true)),
+            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(Silent: true, MicrophoneIsBuiltIn: true)),
             settings: new InMemorySettingsService(BaseSettings()),
             silenceSeconds: 0.25,
             zeroSignalSeconds: 0.2);
@@ -291,7 +309,9 @@ public class MainWindowViewModelTests
             settings: new InMemorySettingsService(BaseSettings()),
             silenceSeconds: 0.25,
             zeroSignalSeconds: 10);
+        h.Probe.Device = new OutputDeviceInfo("Test Speakers", OutputDeviceKind.Speakers);
         MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
 
         await StartAndWaitForRecordingAsync(h);
         await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "silence warning");
@@ -312,10 +332,30 @@ public class MainWindowViewModelTests
     }
 
     [Fact]
+    public async Task Start_ClearsPreviousNotice()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        h.Probe.Device = new OutputDeviceInfo("Test Output", OutputDeviceKind.Speakers);
+        MainWindowViewModel vm = h.ViewModel;
+        h.Backend.NextCreateFailure = new CaptureUnavailableException("System audio recording permission was denied.");
+        await vm.StartCommand.ExecuteAsync(null);
+        await vm.SwitchToMicrophoneCommand.ExecuteAsync(null);
+        Assert.Contains("Switched to microphone mode", vm.NoticeMessage);
+
+        await StartAndWaitForRecordingAsync(h);
+        Assert.Null(vm.NoticeMessage);
+
+        await StopAndWaitAsync(h);
+        Assert.Null(vm.NoticeMessage);
+    }
+
+    [Fact]
     public async Task StartFailure_PermissionDenied_ShowsSystemSettingsLinkAndOffersMicrophoneMode()
     {
         await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        h.Probe.Device = new OutputDeviceInfo("Test Output", OutputDeviceKind.Speakers);
         MainWindowViewModel vm = h.ViewModel;
+        vm.MicrophoneEnabled = false;
         await vm.InitializeAsync();
         h.Backend.NextCreateFailure = new CaptureUnavailableException("System audio recording permission was denied. Open System Settings to allow it.");
 
@@ -347,6 +387,7 @@ public class MainWindowViewModelTests
     public async Task StartFailure_UnavailableLoopback_OffersMicrophoneModeButKeepsError()
     {
         await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        h.Probe.Device = new OutputDeviceInfo("Test Output", OutputDeviceKind.Speakers);
         MainWindowViewModel vm = h.ViewModel;
         h.Backend.NextCreateFailure = new CaptureUnavailableException("System audio capture is unavailable right now.");
 
@@ -362,6 +403,7 @@ public class MainWindowViewModelTests
     public async Task StartFailure_MicrophonePermission_ShowsMicrophoneSettingsLink()
     {
         await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        h.Probe.Device = new OutputDeviceInfo("Test Output", OutputDeviceKind.Speakers);
         MainWindowViewModel vm = h.ViewModel;
         vm.IsScopeNoneSelected = true;
         h.Backend.NextCreateFailure = new CaptureUnavailableException("Microphone permission was denied.");
@@ -386,7 +428,7 @@ public class MainWindowViewModelTests
     public async Task SilentMicrophone_ShowsClamshellZeroSignalWarning_AndClearsWhenSignalReturns()
     {
         await using var h = new VmHarness(
-            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(Silent: true)),
+            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(Silent: true, MicrophoneIsBuiltIn: true)),
             settings: new InMemorySettingsService(BaseSettings()),
             silenceSeconds: 10,
             zeroSignalSeconds: 0.2);
@@ -399,6 +441,45 @@ public class MainWindowViewModelTests
         Assert.Contains("lid closed", vm.ZeroSignalMessage);
         Assert.Contains("built-in microphone", vm.ZeroSignalMessage);
         Assert.True(vm.HasWarningBanner);
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task SilentExternalMicrophone_ShowsNoClamshellWarning()
+    {
+        await using var h = new VmHarness(
+            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(Silent: true, MicrophoneIsBuiltIn: false)),
+            settings: new InMemorySettingsService(BaseSettings()),
+            silenceSeconds: 10,
+            zeroSignalSeconds: 0.2);
+        MainWindowViewModel vm = h.ViewModel;
+        vm.SelectedSpeakerMode = SpeakerCaptureMode.Microphone;
+
+        await StartAndWaitForRecordingAsync(h);
+        await Task.Delay(800);
+
+        Assert.Null(vm.ZeroSignalMessage);
+        Assert.Contains(vm.Tracks, t => t.IsMicrophone && t.ZeroSignal);
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task SilentBuiltInMicrophone_ZeroSignalWarningWaitsAboutTwoSeconds()
+    {
+        await using var h = new VmHarness(
+            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(Silent: true, MicrophoneIsBuiltIn: true)),
+            settings: new InMemorySettingsService(BaseSettings()),
+            silenceSeconds: 10);
+        MainWindowViewModel vm = h.ViewModel;
+        vm.SelectedSpeakerMode = SpeakerCaptureMode.Microphone;
+
+        var started = DateTime.UtcNow;
+        await StartAndWaitForRecordingAsync(h);
+        await Task.Delay(500);
+
+        Assert.Null(vm.ZeroSignalMessage);
+        await Wait.UntilAsync(() => vm.ZeroSignalMessage is not null, what: "zero-signal warning after about two seconds");
+        Assert.True(DateTime.UtcNow - started >= TimeSpan.FromSeconds(1.5));
         await StopAndWaitAsync(h);
     }
 
@@ -1060,6 +1141,7 @@ public class MainWindowViewModelTests
             3000,
             $"low-disk warning (state={vm.State}, warning={vm.WarningMessage}, resilience={vm.ResilienceMessage}, error={vm.ErrorMessage}, result={vm.LastResult?.Message})");
         Assert.Equal(RecordingState.Recording, vm.State);
+        Assert.Null(vm.ResilienceMessage);
 
         disk.AvailableBytes = 5L * 1024 * 1024;
         await Wait.UntilAsync(() => vm.State == RecordingState.Completed, what: "low-disk stop");
@@ -1069,6 +1151,47 @@ public class MainWindowViewModelTests
         Assert.Contains("kept", vm.ResilienceMessage, StringComparison.OrdinalIgnoreCase);
         Assert.NotNull(vm.LastResult);
         Assert.Contains(vm.LastResult!.OutputPaths, p => File.Exists(p));
+    }
+
+    [Fact]
+    public async Task Resilience_EarlyDiskWarningMentioningStoppedSafely_IsNotPromotedAsDiskStop()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        await StartAndWaitForRecordingAsync(h);
+        FakeAudioSource system = h.Backend.CreatedSources.First(s => s.Kind == RecordingSourceKind.System);
+
+        system.SimulateFault(
+            FaultKind.DiskSpace,
+            "Disk space is low: the recording will be stopped safely once the disk is full.",
+            terminal: false);
+        await Wait.UntilAsync(() => vm.WarningMessage?.Contains("Disk space is low") == true, what: "disk warning");
+
+        system.SimulateFault(FaultKind.Other, "Recording ended.", terminal: true);
+        await Wait.UntilAsync(() => vm.State is RecordingState.Completed or RecordingState.Faulted, what: "recording end");
+
+        Assert.Null(vm.ResilienceMessage);
+    }
+
+    [Fact]
+    public async Task Resilience_DiskStopKindWithoutStopWording_BecomesPersistent()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        await StartAndWaitForRecordingAsync(h);
+        FakeAudioSource system = h.Backend.CreatedSources.First(s => s.Kind == RecordingSourceKind.System);
+
+        system.SimulateFault(
+            FaultKind.DiskSpaceStop,
+            "Disk space ran out; the recording was finalized and kept.",
+            terminal: false);
+        await Wait.UntilAsync(() => vm.WarningMessage?.Contains("Disk space ran out") == true, what: "disk stop warning");
+
+        system.SimulateFault(FaultKind.Other, "Recording ended.", terminal: true);
+        await Wait.UntilAsync(() => vm.State is RecordingState.Completed or RecordingState.Faulted, what: "recording end");
+
+        Assert.NotNull(vm.ResilienceMessage);
+        Assert.Contains("Disk space ran out", vm.ResilienceMessage);
     }
 
     [Fact]
@@ -1088,6 +1211,219 @@ public class MainWindowViewModelTests
         Assert.Contains("exited", vm.ResilienceMessage, StringComparison.OrdinalIgnoreCase);
         Assert.NotNull(vm.LastResult);
         Assert.Contains(vm.LastResult!.OutputPaths, p => File.Exists(p));
+    }
+
+    [Fact]
+    public async Task Resilience_DeviceRecovery_ClearsDialog_AndOutageWarningDoesNotDependOnText()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        FakeAudioSource system = h.Backend.CreatedSources.First(s => s.Kind == RecordingSourceKind.System);
+        system.SimulateFault(FaultKind.DeviceChanged, "Output switched. Attempting to reconnect.", terminal: false);
+        await Wait.UntilAsync(() => vm.ResilienceMessage is not null, what: "device outage dialog");
+        Assert.Contains("Attempting to reconnect", vm.ResilienceMessage);
+
+        system.SimulateFault(FaultKind.DeviceChanged, "The output device is back.", terminal: false, isRecovery: true);
+        await Wait.UntilAsync(() => vm.ResilienceMessage is null, what: "recovery clears the dialog");
+        Assert.Contains("output device is back", vm.NoticeMessage);
+        Assert.Null(vm.WarningMessage);
+        Assert.Equal(RecordingState.Recording, vm.State);
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task Resilience_RecoveryOnlyClearsItsOwnSourceOutage()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        FakeAudioSource system = h.Backend.CreatedSources.First(s => s.Kind == RecordingSourceKind.System);
+        FakeAudioSource microphone = h.Backend.CreatedSources.First(s => s.Kind == RecordingSourceKind.Microphone);
+        system.SimulateFault(FaultKind.DeviceChanged, "System audio is reconnecting.", terminal: false);
+        microphone.SimulateFault(FaultKind.DeviceChanged, "Microphone is reconnecting.", terminal: false);
+        await Wait.UntilAsync(
+            () => vm.ResilienceMessage?.Contains("System audio is reconnecting") == true
+                && vm.ResilienceMessage.Contains("Microphone is reconnecting"),
+            what: "both outages shown");
+
+        microphone.SimulateFault(FaultKind.DeviceChanged, "The microphone in use is now \"MacBook Microphone\".", terminal: false, isRecovery: true);
+        await Wait.UntilAsync(() => vm.NoticeMessage?.Contains("MacBook Microphone") == true, what: "microphone recovery notice");
+        Assert.Contains("System audio is reconnecting", vm.ResilienceMessage ?? string.Empty);
+        Assert.DoesNotContain("Microphone is reconnecting", vm.ResilienceMessage ?? string.Empty);
+
+        system.SimulateFault(FaultKind.DeviceChanged, "System audio is back.", terminal: false, isRecovery: true);
+        await Wait.UntilAsync(() => vm.ResilienceMessage is null, what: "system recovery clears remaining outage");
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task Resilience_PauseClearsLiveOutageNotices()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        FakeAudioSource system = h.Backend.CreatedSources.First(s => s.Kind == RecordingSourceKind.System);
+        system.SimulateFault(FaultKind.DeviceChanged, "System audio is reconnecting.", terminal: false);
+        await Wait.UntilAsync(() => vm.ResilienceMessage?.Contains("System audio is reconnecting") == true, what: "system outage");
+
+        await vm.PauseCommand.ExecuteAsync(null);
+        await Wait.UntilAsync(() => vm.IsPaused, what: "pause");
+        Assert.Null(vm.ResilienceMessage);
+
+        await vm.ResumeCommand.ExecuteAsync(null);
+        await Wait.UntilAsync(() => vm.State == RecordingState.Recording, what: "resume");
+        Assert.Null(vm.ResilienceMessage);
+
+        await StopAndWaitAsync(h);
+    }
+
+    private static async Task<VmHarness> SilentHarnessAsync(bool microphoneEnabled, OutputDeviceKind outputKind)
+    {
+        AppSettings settings = BaseSettings();
+        settings.MicrophoneEnabled = microphoneEnabled;
+        var h = new VmHarness(
+            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(Silent: true)),
+            settings: new InMemorySettingsService(settings),
+            silenceSeconds: 0.2);
+        h.Probe.Device = new OutputDeviceInfo("Test Output", outputKind);
+        await h.ViewModel.InitializeAsync();
+        return h;
+    }
+
+    [Fact]
+    public async Task SilenceOffer_NoSystemSource_NotOfferedForSilentMicrophone()
+    {
+        AppSettings settings = BaseSettings();
+        settings.MicrophoneEnabled = true;
+        await using var h = new VmHarness(
+            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(MicrophoneSilent: true)),
+            settings: new InMemorySettingsService(settings),
+            silenceSeconds: 0.2);
+        h.Probe.Device = new OutputDeviceInfo("Test Output", OutputDeviceKind.Speakers);
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+        vm.IsScopeNoneSelected = true;
+
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "microphone silence warning");
+
+        Assert.False(vm.ShowSwitchToMicrophoneOffer);
+        Assert.False(vm.CanOfferSwitchToMicrophone);
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task SilenceOffer_SystemAudioWithSoundAndSilentMicrophone_NotOffered()
+    {
+        AppSettings settings = BaseSettings();
+        settings.MicrophoneEnabled = true;
+        await using var h = new VmHarness(
+            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(MicrophoneSilent: true)),
+            settings: new InMemorySettingsService(settings),
+            silenceSeconds: 0.2);
+        h.Probe.Device = new OutputDeviceInfo("Test Output", OutputDeviceKind.Speakers);
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "microphone silence warning");
+        await Wait.UntilAsync(
+            () => vm.Tracks.Any(t => t.Key == "system" && t.Level > 0),
+            what: "system audio level");
+
+        Assert.False(vm.ShowSwitchToMicrophoneOffer);
+        Assert.False(vm.CanOfferSwitchToMicrophone);
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task SilenceOffer_WholeSystemWithoutMicrophone_IsOfferedOnSpeakers()
+    {
+        await using VmHarness h = await SilentHarnessAsync(microphoneEnabled: false, OutputDeviceKind.Speakers);
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "silence warning");
+
+        Assert.True(vm.ShowSwitchToMicrophoneOffer);
+        Assert.True(vm.CanOfferSwitchToMicrophone);
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task StartFailure_BecauseOfMicrophone_DoesNotOfferMicrophoneMode()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        h.Probe.Device = new OutputDeviceInfo("Test Output", OutputDeviceKind.Speakers);
+        MainWindowViewModel vm = h.ViewModel;
+        h.Backend.NextCreateFailure = new CaptureUnavailableException("Microphone capture is unavailable right now.");
+        h.Backend.NextCreateFailureForKind = RecordingSourceKind.Microphone;
+
+        await vm.StartCommand.ExecuteAsync(null);
+
+        Assert.True(vm.HasError);
+        Assert.False(vm.ShowSwitchToMicrophoneOffer);
+        Assert.False(vm.CanOfferSwitchToMicrophone);
+    }
+
+    [Fact]
+    public async Task StartFailure_OnHeadphones_DoesNotOfferMicrophoneMode()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        h.Probe.Device = new OutputDeviceInfo("Test Headphones", OutputDeviceKind.Headphones);
+        MainWindowViewModel vm = h.ViewModel;
+        h.Backend.NextCreateFailure = new CaptureUnavailableException("System audio recording permission was denied.");
+
+        await vm.StartCommand.ExecuteAsync(null);
+
+        Assert.True(vm.HasError);
+        Assert.False(vm.ShowSwitchToMicrophoneOffer);
+        Assert.False(vm.CanOfferSwitchToMicrophone);
+    }
+
+    [Fact]
+    public async Task SilenceOffer_Headphones_NeverOffered_EvenForApplicationScope()
+    {
+        await using VmHarness h = await SilentHarnessAsync(microphoneEnabled: true, OutputDeviceKind.Headphones);
+        MainWindowViewModel vm = h.ViewModel;
+        vm.IsScopeApplicationSelected = true;
+        await Wait.UntilAsync(() => !vm.IsLoadingApps && vm.Apps.Count > 0, what: "app list");
+        vm.SelectedApp = vm.Apps.First();
+
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "silence warning");
+
+        Assert.False(vm.CanOfferSwitchToMicrophone);
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task SilenceOffer_Speakers_OfferedForApplicationScopeAndMicrophoneTrack()
+    {
+        await using (VmHarness h = await SilentHarnessAsync(microphoneEnabled: false, OutputDeviceKind.Speakers))
+        {
+            MainWindowViewModel vm = h.ViewModel;
+            vm.IsScopeApplicationSelected = true;
+            await Wait.UntilAsync(() => !vm.IsLoadingApps && vm.Apps.Count > 0, what: "app list");
+            vm.SelectedApp = vm.Apps.First();
+            await StartAndWaitForRecordingAsync(h);
+            await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "silence warning");
+            Assert.True(vm.CanOfferSwitchToMicrophone);
+            await StopAndWaitAsync(h);
+        }
+
+        await using (VmHarness h = await SilentHarnessAsync(microphoneEnabled: true, OutputDeviceKind.Speakers))
+        {
+            MainWindowViewModel vm = h.ViewModel;
+            await StartAndWaitForRecordingAsync(h);
+            await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "silence warning");
+            Assert.True(vm.CanOfferSwitchToMicrophone);
+            await StopAndWaitAsync(h);
+        }
     }
 
     [Fact]
@@ -1402,8 +1738,47 @@ public class MainWindowViewModelTests
         MainWindowViewModel vm = h.ViewModel;
         await vm.InitializeAsync();
 
-        Assert.All(vm.FormatOptions, c => Assert.Contains("MB per hour", c.Label));
-        Assert.All(vm.BitrateChoices, c => Assert.Contains("MB per hour", c.Label));
+        Assert.Equal("WAV (lossless) — ~691 MB per hour per file", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Wav).Label);
+        Assert.Equal("MP3 — ~58 MB per hour per file at 128 kbps", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Mp3).Label);
+        Assert.Equal("Opus — ~29 MB per hour per file at 64 kbps", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Opus).Label);
+
+        vm.SelectedFormatChoice = vm.FormatOptions.First(c => c.Value == RecordingFormat.Mp3);
+        Assert.Equal("128 kbps — ~58 MB per hour per file", vm.BitrateChoices.Single(c => c.Value == 128).Label);
+        Assert.Equal("192 kbps — ~86 MB per hour per file", vm.BitrateChoices.Single(c => c.Value == 192).Label);
+        Assert.Equal("320 kbps — ~144 MB per hour per file", vm.BitrateChoices.Single(c => c.Value == 320).Label);
+
+        vm.SelectedFormatChoice = vm.FormatOptions.First(c => c.Value == RecordingFormat.Opus);
+        Assert.Equal("64 kbps — ~29 MB per hour per file", vm.BitrateChoices.Single(c => c.Value == 64).Label);
+        Assert.Equal("96 kbps — ~43 MB per hour per file", vm.BitrateChoices.Single(c => c.Value == 96).Label);
+    }
+
+    [Fact]
+    public async Task FormatSizeHint_UsesApproximateBytesPerHourAndCountsEveryOutputFile()
+    {
+        AppSettings settings = BaseSettings();
+        settings.Format = RecordingFormat.Wav;
+        settings.OutputMode = OutputMode.Separate;
+        settings.MicrophoneEnabled = true;
+        await using var h = new VmHarness(settings: new InMemorySettingsService(settings));
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+
+        // Whole system + microphone, separate tracks: two files.
+        Assert.Equal("About 1382 MB per hour for 2 files at 48 kHz, 16-bit stereo (WAV).", vm.FormatSizeHint);
+
+        vm.SelectedOutputModeChoice = vm.OutputModes.First(c => c.Value == OutputMode.Both);
+        Assert.Equal("About 2074 MB per hour for 3 files at 48 kHz, 16-bit stereo (WAV).", vm.FormatSizeHint);
+
+        vm.SelectedFormatChoice = vm.FormatOptions.First(c => c.Value == RecordingFormat.Mp3);
+        vm.SelectedBitrateChoice = vm.BitrateChoices.First(c => c.Value == 192);
+        // 86 MB per file at 192 kbps, three files (two tracks and the mix).
+        Assert.Equal("About 259 MB per hour for 3 files at 192 kbps (MP3).", vm.FormatSizeHint);
+
+        vm.SelectedOutputModeChoice = vm.OutputModes.First(c => c.Value == OutputMode.Mixed);
+        Assert.Equal("About 86 MB per hour at 192 kbps (MP3).", vm.FormatSizeHint);
+
+        vm.SelectedFormatChoice = vm.FormatOptions.First(c => c.Value == RecordingFormat.Wav);
+        Assert.Equal("About 691 MB per hour at 48 kHz, 16-bit stereo (WAV).", vm.FormatSizeHint);
     }
 
     [Fact]
@@ -1451,30 +1826,140 @@ public class MainWindowViewModelTests
     }
 
     [Fact]
-    public async Task AppsChanged_RefreshesAppList_ButNotDuringRecording()
+    public async Task AppsChanged_RefreshesAppList_DuringRecording_WithoutChangingRecordedSourceOrSavedSelection()
     {
         await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
         MainWindowViewModel vm = h.ViewModel;
         await vm.InitializeAsync();
+        vm.IsScopeApplicationSelected = true;
+        vm.MicrophoneEnabled = false;
+        await Wait.UntilAsync(() => !vm.IsLoadingApps && vm.Apps.Count == 2, what: "initial app list");
         h.Backend.AppsOverride =
         [
             new AudioAppInfo("fake-c", "Video Call", "video-call", 201, true),
         ];
 
         h.Backend.RaiseAppsChanged();
-        await Wait.UntilAsync(() => vm.Apps.Count == 1 && vm.Apps[0].Name == "Video Call", what: "app list refresh");
-
-        vm.IsScopeApplicationSelected = true;
-        vm.MicrophoneEnabled = false;
+        await Wait.UntilAsync(() => vm.Apps.Any(a => a.Name == "Video Call"), what: "app list refresh");
+        vm.SelectedApp = vm.Apps.First(a => a.Id == "fake-c");
         await StartAndWaitForRecordingAsync(h);
+        Assert.Equal("fake-c", h.Settings.Load().DefaultApplicationId);
+
         h.Backend.AppsOverride =
         [
             new AudioAppInfo("fake-d", "Music Player", "music-player", 202, true),
         ];
         h.Backend.RaiseAppsChanged();
-        await Task.Delay(250);
+        await Wait.UntilAsync(() => vm.Apps.Any(a => a.Name == "Music Player"), what: "app list refresh during recording");
 
-        Assert.DoesNotContain(vm.Apps, a => a.Name == "Music Player");
+        Assert.Contains("1 app is playing audio", vm.AppsStatus);
+        Assert.True(vm.HasAppsStatus);
+        Assert.Equal("fake-c", vm.SelectedApp?.Id);
+        Assert.Equal("fake-c", h.Settings.Load().DefaultApplicationId);
+
+        h.Backend.AppsOverride =
+        [
+            new AudioAppInfo("fake-d", "Music Player", "music-player", 202, true),
+            new AudioAppInfo("fake-e", "Podcast", "podcast", 203, true),
+        ];
+        await StopAndWaitAsync(h);
+        await Wait.UntilAsync(() => vm.Apps.Any(a => a.Name == "Podcast"), what: "app list refresh after recording");
+        Assert.Equal("fake-c", h.Settings.Load().DefaultApplicationId);
+    }
+
+    [Fact]
+    public async Task DevicesChanged_DuringRecording_RefreshesListsButKeepsRunningDevicesSelected()
+    {
+        var settings = new InMemorySettingsService(BaseSettings());
+        await using var h = new VmHarness(settings: settings);
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+        vm.SelectedSpeakerMode = SpeakerCaptureMode.Microphone;
+        vm.SelectedMicrophone = vm.Microphones.Single();
+        Assert.Equal("Headphones (Test Device)", vm.OutputDeviceLabel[8..]);
+
+        await StartAndWaitForRecordingAsync(h);
+        h.Backend.MicrophonesOverride = [new AudioDeviceInfo("fake-mic-2", "Default Mic", true, true)];
+        h.Probe.Device = new OutputDeviceInfo("Laptop Speakers", OutputDeviceKind.Speakers);
+        h.Backend.RaiseDevicesChanged();
+        await Wait.UntilAsync(() => vm.Microphones.Any(m => m.Id == "fake-mic-2"), what: "microphone list refresh");
+
+        Assert.Equal("fake-mic", vm.SelectedMicrophone?.Id);
+        Assert.Contains(vm.Microphones, m => m.Id == "fake-mic");
+        Assert.Contains("Speakers", vm.OutputDeviceLabel);
+
+        await StopAndWaitAsync(h);
+        await Wait.UntilAsync(() => vm.SelectedMicrophone?.Id == "fake-mic-2" && vm.OutputDeviceLabel.Contains("Speakers"), what: "device lists refresh after recording");
+    }
+
+    [Fact]
+    public async Task MissingSavedMicrophone_ShowsNoticeNamingReplacement_WhileIdleAndAfterStart()
+    {
+        var settings = new InMemorySettingsService(new AppSettings
+        {
+            ConsentAcknowledged = true,
+            DefaultMicrophoneId = "mic-missing",
+        });
+        await using var h = new VmHarness(settings: settings);
+        h.Backend.MicrophonesOverride =
+        [
+            new AudioDeviceInfo("mic-default", "Built-in Microphone", true, true),
+            new AudioDeviceInfo("mic-other", "USB Microphone", false, false),
+        ];
+        MainWindowViewModel vm = h.ViewModel;
+
+        await vm.InitializeAsync();
+
+        Assert.Equal("mic-default", vm.SelectedMicrophone?.Id);
+        Assert.Equal("mic-missing", settings.Stored.DefaultMicrophoneId);
+        Assert.Contains("not connected", vm.MicrophoneStatus, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Built-in Microphone", vm.MicrophoneStatus);
+
+        await StartAndWaitForRecordingAsync(h);
+        Assert.Contains("not connected", vm.MicrophoneStatus, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Built-in Microphone", vm.MicrophoneStatus);
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task NewlyConnectedDefaultMicrophone_DoesNotReplaceCurrentSelectionWithoutSavedChoice()
+    {
+        var settings = new InMemorySettingsService(new AppSettings
+        {
+            ConsentAcknowledged = true,
+            DefaultMicrophoneId = null,
+        });
+        await using var h = new VmHarness(settings: settings);
+        var microphoneA = new AudioDeviceInfo("mic-a", "Built-in Microphone", true, true);
+        var microphoneB = new AudioDeviceInfo("mic-b", "USB Microphone", true, false);
+        h.Backend.MicrophonesOverride = [microphoneA];
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+        Assert.Equal("mic-a", vm.SelectedMicrophone?.Id);
+
+        h.Backend.MicrophonesOverride = [microphoneB, microphoneA];
+        h.Backend.RaiseDevicesChanged();
+        await Wait.UntilAsync(() => vm.Microphones.Any(m => m.Id == "mic-b"), what: "new microphone loaded");
+
+        Assert.Equal("mic-a", vm.SelectedMicrophone?.Id);
+        Assert.Null(settings.Stored.DefaultMicrophoneId);
+    }
+
+    [Fact]
+    public async Task Start_WhenSelectedMicrophoneDisappeared_ReloadsOnceAndUsesDefault()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+        vm.SelectedSpeakerMode = SpeakerCaptureMode.Microphone;
+        vm.SelectedMicrophone = vm.Microphones.Single();
+
+        h.Backend.MicrophonesOverride = [new AudioDeviceInfo("fake-mic-2", "Default Mic", true, true)];
+        await StartAndWaitForRecordingAsync(h);
+
+        Assert.Equal(RecordingState.Recording, vm.State);
+        Assert.Equal("fake-mic-2", vm.SelectedMicrophone?.Id);
+        Assert.Null(vm.ErrorMessage);
         await StopAndWaitAsync(h);
     }
 
@@ -1560,5 +2045,157 @@ public class MainWindowViewModelTests
 
         Assert.True(vm.ShowSwitchToMicrophoneOffer);
         await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task NoSignalHint_IsSourceSilenceWarning_NotResilience_AndPermissionDeniedStillShown()
+    {
+        await using var h = new VmHarness(
+            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(Silent: true)),
+            settings: new InMemorySettingsService(BaseSettings()),
+            silenceSeconds: 30,
+            zeroSignalSeconds: 30);
+        MainWindowViewModel vm = h.ViewModel;
+        await StartAndWaitForRecordingAsync(h);
+        FakeAudioSource system = h.Backend.CreatedSources.First(s => s.Kind == RecordingSourceKind.System);
+
+        system.SimulateFault(FaultKind.NoSignal, "No audio samples have arrived from system audio.", terminal: false);
+        await Wait.UntilAsync(() => vm.WarningMessage?.Contains("No audio samples") == true, what: "no-signal warning");
+        Assert.Null(vm.ResilienceMessage);
+        Assert.True(vm.HasWarningBanner);
+
+        system.SimulateFault(FaultKind.NoSignal, "Replacement hint for system audio.", terminal: false);
+        await Wait.UntilAsync(() => vm.WarningMessage?.Contains("Replacement hint") == true, what: "replacement hint");
+        Assert.DoesNotContain("No audio samples", vm.WarningMessage ?? string.Empty);
+
+        system.SimulateFault(FaultKind.PermissionDenied, "System audio permission was denied.", terminal: false);
+        await Wait.UntilAsync(() => vm.WarningMessage?.Contains("permission was denied") == true, what: "permission message");
+        Assert.Null(vm.ResilienceMessage);
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task SilenceWarning_KeepsOtherWarnings()
+    {
+        await using var h = new VmHarness(
+            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(Silent: true)),
+            settings: new InMemorySettingsService(BaseSettings()),
+            silenceSeconds: 30,
+            zeroSignalSeconds: 30);
+        MainWindowViewModel vm = h.ViewModel;
+        await StartAndWaitForRecordingAsync(h);
+        FakeAudioSource system = h.Backend.CreatedSources.First(s => s.Kind == RecordingSourceKind.System);
+
+        system.SimulateFault(FaultKind.DiskSpace, "Disk space is low. Free up space soon.", terminal: false);
+        await Wait.UntilAsync(() => vm.WarningMessage?.Contains("Disk space is low") == true, what: "disk warning");
+
+        system.SimulateFault(FaultKind.NoSignal, "No audio samples have arrived from system audio.", terminal: false);
+        await Wait.UntilAsync(() => vm.WarningMessage?.Contains("No audio samples") == true, what: "no-signal warning");
+
+        Assert.Contains("Disk space is low", vm.WarningMessage);
+        Assert.Contains("No audio samples", vm.WarningMessage);
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task SilenceWarning_NotAddedWhenSourcePermissionDenied()
+    {
+        await using var h = new VmHarness(
+            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(Silent: true)),
+            settings: new InMemorySettingsService(BaseSettings()),
+            silenceSeconds: 30,
+            zeroSignalSeconds: 30);
+        MainWindowViewModel vm = h.ViewModel;
+        await StartAndWaitForRecordingAsync(h);
+        FakeAudioSource system = h.Backend.CreatedSources.First(s => s.Kind == RecordingSourceKind.System);
+
+        system.SimulateFault(FaultKind.PermissionDenied, "System audio permission was denied.", terminal: false);
+        await Wait.UntilAsync(() => vm.WarningMessage?.Contains("permission was denied") == true, what: "permission message");
+
+        system.SimulateFault(FaultKind.NoSignal, "No audio samples have arrived from system audio.", terminal: false);
+        system.SimulateFault(FaultKind.DeviceChanged, "System audio is back.", terminal: false, isRecovery: true);
+        await Wait.UntilAsync(() => vm.NoticeMessage?.Contains("System audio is back") == true, what: "recovery notice");
+
+        Assert.Contains("permission was denied", vm.WarningMessage);
+        Assert.DoesNotContain("No audio samples", vm.WarningMessage ?? string.Empty);
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task NoSignalHint_HiddenForMicrophoneThatAlreadyDeliveredSound()
+    {
+        await using var h = new VmHarness(
+            settings: new InMemorySettingsService(BaseSettings()),
+            silenceSeconds: 30,
+            zeroSignalSeconds: 30);
+        MainWindowViewModel vm = h.ViewModel;
+        vm.SelectedSpeakerMode = SpeakerCaptureMode.Microphone;
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => vm.Tracks.Any(t => t.Level > 0), what: "microphone sound");
+        FakeAudioSource microphone = h.Backend.CreatedSources.First(s => s.Kind == RecordingSourceKind.Microphone);
+
+        microphone.SimulateFault(FaultKind.NoSignal, "No audio samples have arrived from \"Microphone (fake)\".", terminal: false);
+        await Task.Delay(250);
+
+        Assert.Null(vm.WarningMessage);
+        Assert.Null(vm.ResilienceMessage);
+
+        microphone.SimulateFault(FaultKind.PermissionDenied, "Microphone permission was denied.", terminal: false);
+        await Wait.UntilAsync(() => vm.WarningMessage?.Contains("permission was denied") == true, what: "microphone permission");
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task NoSignalHint_OnSilentMicrophone_ClearsWhenSoundArrives()
+    {
+        await using var h = new VmHarness(
+            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(MicrophoneInitialDelayMilliseconds: 800)),
+            settings: new InMemorySettingsService(BaseSettings()),
+            silenceSeconds: 30,
+            zeroSignalSeconds: 30);
+        MainWindowViewModel vm = h.ViewModel;
+        vm.SelectedSpeakerMode = SpeakerCaptureMode.Microphone;
+        await StartAndWaitForRecordingAsync(h);
+        FakeAudioSource microphone = h.Backend.CreatedSources.First(s => s.Kind == RecordingSourceKind.Microphone);
+
+        microphone.SimulateFault(FaultKind.NoSignal, "No audio samples have arrived from \"Microphone (fake)\".", terminal: false);
+        await Wait.UntilAsync(() => vm.WarningMessage?.Contains("No audio samples") == true, what: "no-signal warning");
+        Assert.Null(vm.ResilienceMessage);
+
+        await Wait.UntilAsync(
+            () => vm.WarningMessage is null && vm.Tracks.Any(t => t.Level > 0),
+            what: "warning clears when sound arrives");
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task LiveOutageAndRecoveryNotices_ClearWhenRecordingEnds_AndDiskWarningIsNotFinalBanner()
+    {
+        var disk = new FakeDiskSpaceProvider();
+        await using var h = new VmHarness(
+            settings: new InMemorySettingsService(BaseSettings()),
+            diskSpace: disk,
+            lowDiskWarnBytes: 200L * 1024 * 1024,
+            lowDiskStopBytes: 20L * 1024 * 1024,
+            diskCheckInterval: TimeSpan.FromMilliseconds(40));
+        MainWindowViewModel vm = h.ViewModel;
+        await StartAndWaitForRecordingAsync(h);
+        FakeAudioSource system = h.Backend.CreatedSources.First(s => s.Kind == RecordingSourceKind.System);
+
+        system.SimulateFault(FaultKind.DeviceChanged, "System audio is reconnecting.", terminal: false);
+        await Wait.UntilAsync(() => vm.ResilienceMessage?.Contains("reconnecting") == true, what: "system outage");
+        system.SimulateFault(FaultKind.DeviceChanged, "The output device is back.", terminal: false, isRecovery: true);
+        await Wait.UntilAsync(() => vm.NoticeMessage?.Contains("output device is back") == true, what: "recovery notice");
+
+        disk.AvailableBytes = 150L * 1024 * 1024;
+        await Wait.UntilAsync(() => vm.WarningMessage?.Contains("Disk space is low", StringComparison.OrdinalIgnoreCase) == true, what: "low-disk warning");
+        Assert.Null(vm.ResilienceMessage);
+
+        system.SimulateFault(FaultKind.PermissionDenied, "The audio device was removed.", terminal: true);
+        await Wait.UntilAsync(() => !vm.IsActive, what: "recording ended on terminal failure");
+
+        Assert.Contains("device was removed", vm.ResilienceMessage ?? string.Empty);
+        Assert.DoesNotContain("output device is back", vm.NoticeMessage ?? string.Empty);
+        Assert.DoesNotContain("Disk space is low", vm.ResilienceMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
     }
 }

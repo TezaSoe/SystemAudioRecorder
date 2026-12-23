@@ -15,9 +15,9 @@ public sealed record AudioAppInfo(
     bool IsPlaying,
     string? Detail = null);
 
-public sealed record AudioDeviceInfo(string Id, string Name, bool IsDefault);
+public sealed record AudioDeviceInfo(string Id, string Name, bool IsDefault, bool? IsBuiltIn = null);
 
-public sealed record SourceFault(FaultKind Kind, string Message, bool IsTerminal, Exception? Exception = null);
+public sealed record SourceFault(FaultKind Kind, string Message, bool IsTerminal, Exception? Exception = null, bool IsRecovery = false);
 
 public sealed record AudioCaptureRequest(
     string SessionId,

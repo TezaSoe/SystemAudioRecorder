@@ -7,6 +7,7 @@ internal interface IMacAudioNative
     MacCapturePermission MicrophoneAuthorization();
     (uint Numer, uint Denom) GetMachTimebase();
     IReadOnlyList<InputDeviceInfo> ListInputDevices();
+
     string? DefaultOutputUid();
 
     IntPtr TapCreate(int mode, IReadOnlyList<uint> objectIds, out string error);

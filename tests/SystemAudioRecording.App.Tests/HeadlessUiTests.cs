@@ -79,6 +79,39 @@ public class HeadlessUiTests
     }
 
     [AvaloniaFact]
+    public void OutputSizeHint_ShowsTotalForAllFiles_AndUpdatesWhenMicrophoneIsUnticked()
+    {
+        (MainWindow window, MainWindowViewModel vm, VmHarness harness) = ShowWindow();
+        try
+        {
+            Assert.True(vm.IsScopeSystemSelected);
+            Assert.True(vm.MicrophoneEnabled);
+            Assert.Equal(OutputMode.Separate, vm.EffectiveOutputMode);
+            Assert.Equal(RecordingFormat.Wav, vm.SelectedFormatChoice?.Value);
+            Assert.Contains("1382 MB per hour for 2 files", vm.FormatSizeHint);
+
+            TextBlock? hint = window.GetVisualDescendants().OfType<TextBlock>()
+                .FirstOrDefault(t => t.Text == vm.FormatSizeHint);
+            Assert.NotNull(hint);
+            Assert.True(hint!.IsEffectivelyVisible);
+
+            CheckBox microphone = window.GetVisualDescendants().OfType<CheckBox>()
+                .First(c => Equals(c.Content, "Record microphone"));
+            microphone.IsChecked = false;
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.Contains("691 MB per hour", vm.FormatSizeHint);
+            Assert.DoesNotContain("1382", vm.FormatSizeHint);
+            Assert.Equal(vm.FormatSizeHint, hint.Text);
+        }
+        finally
+        {
+            window.Close();
+            harness.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    [AvaloniaFact]
     public void ConsentOverlay_IsShownUntilAccepted()
     {
         (MainWindow window, MainWindowViewModel vm, VmHarness harness) = ShowWindow(new AppSettings());
@@ -138,6 +171,158 @@ public class HeadlessUiTests
             Assert.False(noneRadio.IsEffectivelyVisible);
             Assert.False(vm.IsSystemSourceRadioEnabled);
             Assert.Contains(window.GetVisualDescendants().OfType<TextBlock>(), t => t.Text == "The microphone records speakers and your voice in one track. The system/app source and separate tracks are turned off in this mode.");
+        }
+        finally
+        {
+            window.Close();
+            harness.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private static (MainWindow Window, MainWindowViewModel ViewModel, VmHarness Harness) ShowWindowWithDevices(
+        AudioDeviceInfo[] microphones,
+        AppSettings settings)
+    {
+        var harness = new VmHarness(settings: new InMemorySettingsService(settings));
+        harness.Backend.MicrophonesOverride = microphones;
+        var vm = new MainWindowViewModel(
+            harness.Backend, harness.Settings, harness.Shell, harness.Probe, new AvaloniaUiDispatcher(), harness.Engine);
+        var window = new MainWindow(vm);
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        return (window, vm, harness);
+    }
+
+    [AvaloniaFact]
+    public async Task ConsentReminder_ExactlyOneVisibleInWindow()
+    {
+        (MainWindow window, MainWindowViewModel vm, VmHarness harness) = ShowWindowWithDevices(
+            [],
+            new AppSettings { ConsentAcknowledged = true });
+        try
+        {
+            await vm.InitializeAsync();
+            Dispatcher.UIThread.RunJobs();
+
+            List<TextBlock> reminders = window.GetVisualDescendants().OfType<TextBlock>()
+                .Where(t => t.IsEffectivelyVisible && t.Text?.Contains("Get the consent of everyone being recorded") == true)
+                .ToList();
+            Assert.Single(reminders);
+        }
+        finally
+        {
+            window.Close();
+            harness.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task ReloadingMicrophoneList_KeepsUserSelectionAndSavedDefault()
+    {
+        var microphoneA = new AudioDeviceInfo("mic-a", "Built-in Microphone", true, true);
+        var microphoneB = new AudioDeviceInfo("mic-b", "USB Microphone", false, false);
+        (MainWindow window, MainWindowViewModel vm, VmHarness harness) = ShowWindowWithDevices(
+            [microphoneA, microphoneB],
+            new AppSettings { ConsentAcknowledged = true });
+        try
+        {
+            await vm.InitializeAsync();
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal("mic-a", vm.SelectedMicrophone?.Id);
+
+            ComboBox combo = window.GetVisualDescendants().OfType<ComboBox>()
+                .First(c => c.IsEffectivelyVisible && ReferenceEquals(c.ItemsSource, vm.Microphones));
+            combo.SelectedItem = microphoneB;
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal("mic-b", vm.SelectedMicrophone?.Id);
+            Assert.Equal("mic-b", harness.Settings.Stored.DefaultMicrophoneId);
+
+            harness.Backend.RaiseDevicesChanged();
+            Dispatcher.UIThread.RunJobs();
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.Equal("mic-b", vm.SelectedMicrophone?.Id);
+            Assert.Equal("mic-b", harness.Settings.Stored.DefaultMicrophoneId);
+        }
+        finally
+        {
+            window.Close();
+            harness.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task ReloadingAppList_KeepsUserSelectionAndSavedDefault()
+    {
+        var appA = new AudioAppInfo("app-a", "Music", "Music", 10, false);
+        var appB = new AudioAppInfo("app-b", "Podcasts", "Podcasts", 11, true);
+        (MainWindow window, MainWindowViewModel vm, VmHarness harness) = ShowWindowWithDevices(
+            [],
+            new AppSettings
+            {
+                ConsentAcknowledged = true,
+                DefaultScope = CaptureScope.Application,
+                DefaultApplicationId = "app-b",
+            });
+        harness.Backend.AppsOverride = [appA, appB];
+        try
+        {
+            await vm.InitializeAsync();
+            vm.IsScopeApplicationSelected = true;
+            await vm.RefreshAppsAsync();
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal("app-b", vm.SelectedApp?.Id);
+
+            ComboBox combo = window.GetVisualDescendants().OfType<ComboBox>()
+                .First(c => c.IsEffectivelyVisible && ReferenceEquals(c.ItemsSource, vm.Apps));
+            combo.SelectedItem = appA;
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal("app-a", vm.SelectedApp?.Id);
+            Assert.Equal("app-a", harness.Settings.Stored.DefaultApplicationId);
+
+            harness.Backend.RaiseAppsChanged();
+            Dispatcher.UIThread.RunJobs();
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.Equal("app-a", vm.SelectedApp?.Id);
+            Assert.Equal("app-a", harness.Settings.Stored.DefaultApplicationId);
+        }
+        finally
+        {
+            window.Close();
+            harness.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task MissingChosenMicrophone_FallsBackToDefault_KeepsSavedChoice_AndReturnsWhenBack()
+    {
+        var microphoneA = new AudioDeviceInfo("mic-a", "Built-in Microphone", true, true);
+        var microphoneB = new AudioDeviceInfo("mic-b", "USB Microphone", false, false);
+        (MainWindow window, MainWindowViewModel vm, VmHarness harness) = ShowWindowWithDevices(
+            [microphoneA, microphoneB],
+            new AppSettings { ConsentAcknowledged = true, DefaultMicrophoneId = "mic-b" });
+        try
+        {
+            await vm.InitializeAsync();
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal("mic-b", vm.SelectedMicrophone?.Id);
+
+            harness.Backend.MicrophonesOverride = [microphoneA];
+            harness.Backend.RaiseDevicesChanged();
+            Dispatcher.UIThread.RunJobs();
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.Equal("mic-a", vm.SelectedMicrophone?.Id);
+            Assert.Equal("mic-b", harness.Settings.Stored.DefaultMicrophoneId);
+
+            harness.Backend.MicrophonesOverride = [microphoneA, microphoneB];
+            harness.Backend.RaiseDevicesChanged();
+            Dispatcher.UIThread.RunJobs();
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.Equal("mic-b", vm.SelectedMicrophone?.Id);
+            Assert.Equal("mic-b", harness.Settings.Stored.DefaultMicrophoneId);
         }
         finally
         {

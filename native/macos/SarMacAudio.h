@@ -55,6 +55,8 @@ int sar_list_audio_processes(SarAudioProcessInfo *out, int maxCount);
 int sar_running_app_count(void);
 int sar_list_running_apps(SarRunningAppInfo *out, int maxCount);
 int sar_list_input_devices(SarAudioDeviceInfo *out, int maxCount);
+/* Returns the kAudioDevicePropertyTransportType fourcc for a device ID, or 0 when unknown. */
+int32_t sar_device_transport_type(uint32_t deviceId);
 int sar_default_output_uid(char *out, size_t outSize);
 
 /* 1 when the Core Audio process tap API is available on this Mac, 0 otherwise. */

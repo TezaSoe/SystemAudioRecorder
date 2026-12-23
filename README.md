@@ -22,3 +22,5 @@ dotnet test tests/SystemAudioRecording.Core.Tests/SystemAudioRecording.Core.Test
 ```
 
 Run each test project separately, as CI does.
+
+The manual test steps for a real Mac are in [docs/MACOS_MANUAL_TEST.md](docs/MACOS_MANUAL_TEST.md).
