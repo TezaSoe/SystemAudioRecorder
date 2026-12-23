@@ -9,7 +9,7 @@
         <Border Grid.Row="0" Background="{DynamicResource HeaderBackground}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="0,0,0,1" Padding="22,14">
             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
                 <StackPanel Spacing="2">
-                    <TextBlock Classes="h1" Text="System Audio Recording" />
+                    <TextBlock Classes="h1" Text="{Binding AppName}" />
                     <TextBlock Classes="muted" Text="{Binding SaveFolderLabel}" />
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center" IsVisible="{Binding IsIndicatorVisible}">
@@ -620,7 +620,7 @@
             <Border Classes="card" MaxWidth="520" VerticalAlignment="Center" HorizontalAlignment="Center" Padding="26,22">
                 <StackPanel Spacing="12">
                     <TextBlock FontSize="18" FontWeight="SemiBold" Text="Before you record" />
-                    <TextBlock TextWrapping="Wrap" Text="System Audio Recording records what this computer plays, your microphone, or both. By law and by courtesy, get the consent of everyone whose voice or conversation you record." />
+                    <TextBlock TextWrapping="Wrap" Text="{Binding AppName, StringFormat='{}{0} records what this computer plays, your microphone, or both. By law and by courtesy, get the consent of everyone whose voice or conversation you record.'}" />
                     <TextBlock Classes="muted" Text="Everything stays on this computer. The app does not use the network. While a recording is running, a red indicator stays visible in the app and in the window title." />
                     <Button Classes="primary" HorizontalAlignment="Left" Content="I understand — continue" Command="{Binding AcceptConsentCommand}" />
                 </StackPanel>

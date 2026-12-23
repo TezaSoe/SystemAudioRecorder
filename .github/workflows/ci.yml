@@ -176,7 +176,7 @@ jobs:
       - name: Upload app ${{ matrix.rid }}
         uses: actions/upload-artifact@v4
         with:
-          name: SystemAudioRecording-${{ matrix.rid }}
+          name: SystemAudioRecorder-${{ matrix.rid }}
           path: publish/${{ matrix.rid }}
           if-no-files-found: error
           retention-days: 7
@@ -227,14 +227,33 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          app="dist/System Audio Recording.app"
-          test -x "$app/Contents/MacOS/SystemAudioRecording"
+          app="dist/System Audio Recorder.app"
+          test -x "$app/Contents/MacOS/SystemAudioRecorder"
           test -s "$app/Contents/Info.plist"
-          /usr/libexec/PlistBuddy -c "Print :NSAudioCaptureUsageDescription" "$app/Contents/Info.plist"
-          /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$app/Contents/Info.plist"
-          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Contents/Info.plist"
-          lipo -archs "$app/Contents/MacOS/SystemAudioRecording"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleName" "$app/Contents/Info.plist")" = "System Audio Recorder"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$app/Contents/Info.plist")" = "System Audio Recorder"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$app/Contents/Info.plist")" = "SystemAudioRecorder"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Contents/Info.plist")" = "com.tezasoe.systemaudiorecording"
+          /usr/libexec/PlistBuddy -c "Print :NSAudioCaptureUsageDescription" "$app/Contents/Info.plist" | grep -q "^System Audio Recorder "
+          /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$app/Contents/Info.plist" | grep -q "^System Audio Recorder "
+          lipo -archs "$app/Contents/MacOS/SystemAudioRecorder"
           codesign --verify --deep --strict --verbose=2 "$app"
+
+      - name: Launch desktop app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PWD/dist/System Audio Recorder.app/Contents/MacOS/SystemAudioRecorder" > app-launch.log 2>&1 &
+          pid=$!
+          sleep 8
+          if ! kill -0 "$pid" 2>/dev/null; then
+            echo "Desktop app exited during launch" >&2
+            cat app-launch.log
+            exit 1
+          fi
+          kill "$pid"
+          wait "$pid" 2>/dev/null || true
+          echo "Desktop app launched and stayed running"
 
       - name: Publish diagnostic tool
         run: dotnet publish tools/SystemAudioRecording.MacOS.Diagnostic/SystemAudioRecording.MacOS.Diagnostic.csproj --configuration Release --runtime ${{ matrix.rid }} --self-contained true -p:DebugType=None --output publish/diagnostic-${{ matrix.rid }}
@@ -247,7 +266,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          app="dist/System Audio Recording Diagnostic.app"
+          app="dist/System Audio Recorder Diagnostic.app"
           test -x "$app/Contents/MacOS/SystemAudioRecording.MacOS.Diagnostic"
           "$app/Contents/MacOS/SystemAudioRecording.MacOS.Diagnostic" --list | tee diagnostic-list.txt
           grep -q "Native helper: loaded" diagnostic-list.txt
@@ -260,23 +279,23 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          ditto -c -k --sequesterRsrc --keepParent "dist/System Audio Recording.app" "artifacts/SystemAudioRecording-macos-app-${{ matrix.rid }}.zip"
-          ditto -c -k --sequesterRsrc --keepParent "dist/System Audio Recording Diagnostic.app" "artifacts/SystemAudioRecording-macos-diagnostic-${{ matrix.rid }}.zip"
+          ditto -c -k --sequesterRsrc --keepParent "dist/System Audio Recorder.app" "artifacts/SystemAudioRecorder-macos-app-${{ matrix.rid }}.zip"
+          ditto -c -k --sequesterRsrc --keepParent "dist/System Audio Recorder Diagnostic.app" "artifacts/SystemAudioRecorder-macos-diagnostic-${{ matrix.rid }}.zip"
           ls -l artifacts
 
       - name: Upload macOS .app bundle ${{ matrix.rid }}
         uses: actions/upload-artifact@v4
         with:
-          name: SystemAudioRecording-macos-app-${{ matrix.rid }}
-          path: artifacts/SystemAudioRecording-macos-app-${{ matrix.rid }}.zip
+          name: SystemAudioRecorder-macos-app-${{ matrix.rid }}
+          path: artifacts/SystemAudioRecorder-macos-app-${{ matrix.rid }}.zip
           if-no-files-found: error
           retention-days: 7
 
       - name: Upload macOS diagnostic bundle ${{ matrix.rid }}
         uses: actions/upload-artifact@v4
         with:
-          name: SystemAudioRecording-macos-diagnostic-${{ matrix.rid }}
-          path: artifacts/SystemAudioRecording-macos-diagnostic-${{ matrix.rid }}.zip
+          name: SystemAudioRecorder-macos-diagnostic-${{ matrix.rid }}
+          path: artifacts/SystemAudioRecorder-macos-diagnostic-${{ matrix.rid }}.zip
           if-no-files-found: error
           retention-days: 7
 

@@ -34,7 +34,7 @@ internal static class Program
             return 0;
         }
 
-        Console.WriteLine("System Audio Recording — macOS capture diagnostic");
+        Console.WriteLine("System Audio Recorder Diagnostic — macOS capture diagnostic");
         Console.WriteLine($"OS: {RuntimeInformation.OSDescription} ({RuntimeInformation.ProcessArchitecture})");
         Console.WriteLine($"Application name: {SystemAudioRecording.Core.AppConstants.Name}");
 

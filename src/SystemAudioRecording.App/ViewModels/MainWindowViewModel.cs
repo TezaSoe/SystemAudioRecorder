@@ -1380,6 +1380,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         _ => string.Empty,
     };
 
+    public string AppName => AppConstants.Name;
+
     public string WindowTitle => State switch
     {
         RecordingState.Starting => $"Starting — {AppConstants.Name}",
@@ -2497,9 +2499,9 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
         string statusText = State switch
         {
-            RecordingState.Paused => "Paused - System Audio Recording",
-            RecordingState.Converting => "Converting - System Audio Recording",
-            _ => $"Recording {ElapsedText} - System Audio Recording",
+            RecordingState.Paused => $"Paused - {AppConstants.Name}",
+            RecordingState.Converting => $"Converting - {AppConstants.Name}",
+            _ => $"Recording {ElapsedText} - {AppConstants.Name}",
         };
 
         try

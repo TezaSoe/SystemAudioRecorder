@@ -48,7 +48,7 @@ public class HeadlessUiTests
             var desktopFrame = window.CaptureRenderedFrame();
             Assert.NotNull(desktopFrame);
             Assert.True(desktopFrame!.PixelSize.Width > 0 && desktopFrame.PixelSize.Height > 0);
-            Assert.Equal("System Audio Recording", window.Title);
+            Assert.Equal("System Audio Recorder", window.Title);
             window.Width = 680;
             window.Height = 560;
             Dispatcher.UIThread.RunJobs();
@@ -59,7 +59,7 @@ public class HeadlessUiTests
             List<string> texts = window.GetVisualDescendants().OfType<TextBlock>()
                 .Select(t => t.Text ?? string.Empty)
                 .ToList();
-            Assert.Contains("System Audio Recording", texts);
+            Assert.Contains("System Audio Recorder", texts);
             Assert.Contains("AUDIO SOURCE", texts);
             Assert.Contains("OUTPUT", texts);
             Assert.Contains("RECORDING", texts);
@@ -191,6 +191,35 @@ public class HeadlessUiTests
         window.Show();
         Dispatcher.UIThread.RunJobs();
         return (window, vm, harness);
+    }
+
+    [AvaloniaFact]
+    public async Task WindowTitleAndHeader_ShowAppName_WhenIdleAndWhileRecording()
+    {
+        (MainWindow window, MainWindowViewModel vm, VmHarness harness) = ShowWindow();
+        try
+        {
+            Assert.Equal("System Audio Recorder", window.Title);
+            Assert.Contains(window.GetVisualDescendants().OfType<TextBlock>(), t => t.Text == "System Audio Recorder");
+
+            await vm.StartCommand.ExecuteAsync(null);
+            await Wait.UntilAsync(() => vm.State == RecordingState.Recording, what: "recording to start");
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.Equal("● Recording — System Audio Recorder", window.Title);
+            Assert.Contains(window.GetVisualDescendants().OfType<TextBlock>(), t => t.Text == "System Audio Recorder");
+            Assert.Contains(window.GetVisualDescendants().OfType<TextBlock>(), t => t.Text == "Recording");
+
+            await vm.StopCommand.ExecuteAsync(null);
+            await Wait.UntilAsync(() => vm.State is not (RecordingState.Recording or RecordingState.Paused or RecordingState.Stopping or RecordingState.Converting), what: "recording to stop");
+            Dispatcher.UIThread.RunJobs();
+            Assert.DoesNotContain("System Audio Recording", window.Title);
+        }
+        finally
+        {
+            window.Close();
+            harness.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
     }
 
     [AvaloniaFact]

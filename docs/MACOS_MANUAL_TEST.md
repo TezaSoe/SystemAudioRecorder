@@ -7,23 +7,23 @@ These steps check the macOS capture backend by hand on both an **Apple Silicon**
 
 1. The `.app` artifacts come from a CI run on `main`, or from **Actions → CI → "Run workflow"** with the branch selected. A pull request run has no `.app` artifacts (packaging and Apple Silicon jobs are skipped there). Open that green **CI** run.
 2. Scroll to **Artifacts** and download:
-   - `SystemAudioRecording-macos-app-osx-arm64.zip` on an Apple Silicon Mac, or `SystemAudioRecording-macos-app-osx-x64.zip` on an Intel Mac (the main app);
-   - `SystemAudioRecording-macos-diagnostic-osx-arm64.zip` or `SystemAudioRecording-macos-diagnostic-osx-x64.zip` (the command-line diagnostic tool);
+   - `SystemAudioRecorder-macos-app-osx-arm64.zip` on an Apple Silicon Mac, or `SystemAudioRecorder-macos-app-osx-x64.zip` on an Intel Mac (the main app);
+   - `SystemAudioRecorder-macos-diagnostic-osx-arm64.zip` or `SystemAudioRecorder-macos-diagnostic-osx-x64.zip` (the command-line diagnostic tool);
    - optionally `SystemAudioRecording-macos-diagnostic-list-<rid>.zip`, the text listing printed when CI launched the diagnostic on that architecture.
-3. Unzip both files into your `Downloads` folder. You get `System Audio Recording.app` and `System Audio Recording Diagnostic.app`.
+3. Unzip both files into your `Downloads` folder. You get `System Audio Recorder.app` and `System Audio Recorder Diagnostic.app`.
 4. Browsers and other download tools mark files as quarantined. The bundles are ad-hoc signed (development signing, not a notarized Developer ID), so macOS will not open them by double-click yet. Do one of:
    - right-click the `.app` and choose **Open**, then confirm **Open** in the dialog; or
-   - run `xattr -dr com.apple.quarantine "$HOME/Downloads/System Audio Recording.app"` and the same for the diagnostic app.
+   - run `xattr -dr com.apple.quarantine "$HOME/Downloads/System Audio Recorder.app"` and the same for the diagnostic app.
 
 Expected: both apps launch. If macOS says the app is damaged, re-download the zip and use `ditto -x -k <zip> <folder>` or Finder to unzip it (some third-party unzippers drop code-signature metadata).
 
 ## 1. Permission prompt (repeat on Apple Silicon and Intel)
 
-1. Double-click `System Audio Recording Diagnostic.app` in Finder (it opens a Terminal window and runs the test).
+1. Double-click `System Audio Recorder Diagnostic.app` in Finder (it opens a Terminal window and runs the test).
    - The first run asks for **System Audio Recording** permission only when capture starts; the permission prompt may appear as "…wants to record this computer's audio" or under System Settings > Privacy & Security > Screen & System Audio Recording.
 2. When macOS asks, click **Allow**.
-3. Open **System Settings > Privacy & Security > Screen & System Audio Recording** and confirm *System Audio Recording Diagnostic* is listed and switched on.
-4. Also open **Privacy & Security > Microphone** and confirm *System Audio Recording Diagnostic* is listed (it appears after the microphone prompt, which the diagnostic triggers when it opens the microphone).
+3. Open **System Settings > Privacy & Security > Screen & System Audio Recording** and confirm *System Audio Recorder Diagnostic* is listed and switched on.
+4. Also open **Privacy & Security > Microphone** and confirm *System Audio Recorder Diagnostic* is listed (it appears after the microphone prompt, which the diagnostic triggers when it opens the microphone).
 
 Expected: no crash when the permission is denied or not yet granted. If the permission is skipped, the diagnostic still lists apps and devices and reports silent captures with a warning instead of crashing.
 
@@ -31,13 +31,13 @@ Expected: no crash when the permission is denied or not yet granted. If the perm
 
 1. In Terminal run:
    ```bash
-   "/Applications/System Audio Recording Diagnostic.app/Contents/MacOS/SystemAudioRecording.MacOS.Diagnostic" --list
+   "/Applications/System Audio Recorder Diagnostic.app/Contents/MacOS/SystemAudioRecording.MacOS.Diagnostic" --list
    ```
    (adjust the path if you unzipped elsewhere).
    - Expected: `Native helper: loaded from ...`, `Backend availability: supported`, `System audio capture (tap) API: present`, a list of apps currently playing audio (empty list if nothing is playing), and a list of input devices.
 2. Play some music or a video in one app (for example Music, Safari or Chrome) and speak into the microphone, then run:
    ```bash
-   "/Applications/System Audio Recording Diagnostic.app/Contents/MacOS/SystemAudioRecording.MacOS.Diagnostic" --seconds 5 --output ~/Desktop/sar-diagnostic
+   "/Applications/System Audio Recorder Diagnostic.app/Contents/MacOS/SystemAudioRecording.MacOS.Diagnostic" --seconds 5 --output ~/Desktop/sar-diagnostic
    ```
 3. Expected output:
    - `Apps playing audio`: the playing app is listed (for Chrome/Safari, look for the browser name, not only a "Helper" process).
@@ -49,7 +49,7 @@ Expected: no crash when the permission is denied or not yet granted. If the perm
 
 ## 3. Main app: whole system (repeat on Apple Silicon and Intel)
 
-1. Open `System Audio Recording.app` (right-click → Open on first launch). Allow the audio recording permission when asked; check System Settings > Privacy & Security > Screen & System Audio Recording lists *System Audio Recording* and *SystemAudioRecording* is on.
+1. Open `System Audio Recorder.app` (right-click → Open on first launch). Allow the audio recording permission when asked; check System Settings > Privacy & Security > Screen & System Audio Recording lists *System Audio Recorder* and it is switched on.
 2. Choose **whole system** as the source, start recording, play a video or music for ~15 seconds, then stop.
 3. Expected: elapsed time and the level meter move while audio plays; the recorder saves the output in the chosen folder; playing the file reproduces the audio. No other app is muted while recording.
 
@@ -132,9 +132,9 @@ These switches exist for the owner's test build. They have no UI and are off by 
 when launching the app from Terminal; `open --env` passes the variable to the app process:
 
 ```bash
-open --env SAR_TAP_AUTOSTART=1 "/Applications/System Audio Recording.app"
-open --env SAR_RENDER=software "/Applications/System Audio Recording.app"
-open --env SAR_DIAG_LOG=/tmp/sar-diag.log "/Applications/System Audio Recording.app"
+open --env SAR_TAP_AUTOSTART=1 "/Applications/System Audio Recorder.app"
+open --env SAR_RENDER=software "/Applications/System Audio Recorder.app"
+open --env SAR_DIAG_LOG=/tmp/sar-diag.log "/Applications/System Audio Recorder.app"
 ```
 
 | Variable | Values | Effect |

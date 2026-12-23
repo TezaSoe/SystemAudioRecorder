@@ -184,7 +184,7 @@ public sealed class AvaloniaTrayIndicator : ITrayIndicator
     {
         try
         {
-            using var stream = AssetLoader.Open(new Uri("avares://SystemAudioRecording/Assets/tray-recording.png"));
+            using var stream = AssetLoader.Open(new Uri("avares://SystemAudioRecorder/Assets/tray-recording.png"));
             return new WindowIcon(stream);
         }
         catch
