@@ -32,4 +32,23 @@
   <ItemGroup Condition="'$(RuntimeIdentifier)' == ''">
     <Content Include="..\..\build\native\linux-x64\libmp3lame.so*" Link="runtimes\linux-x64\native\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\build\native\linux-x64')" />
   </ItemGroup>
+  <Target Name="AddBuildMetadata" BeforeTargets="GetAssemblyAttributes;GenerateAssemblyInfo">
+    <Exec Command="git rev-parse --short HEAD" ConsoleToMSBuild="true" ContinueOnError="true" IgnoreExitCode="true" StandardOutputImportance="Low" StandardErrorImportance="Low" WorkingDirectory="$(MSBuildProjectDirectory)">
+      <Output TaskParameter="ConsoleOutput" PropertyName="GitCommitShort" />
+    </Exec>
+    <PropertyGroup>
+      <GitCommitShort>$(GitCommitShort.Trim())</GitCommitShort>
+      <BuildDateUtc>$([System.DateTime]::UtcNow.ToString("yyyy-MM-dd"))</BuildDateUtc>
+    </PropertyGroup>
+    <ItemGroup>
+      <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute" Condition="'$(GitCommitShort)' != ''">
+        <_Parameter1>Commit</_Parameter1>
+        <_Parameter2>$(GitCommitShort)</_Parameter2>
+      </AssemblyAttribute>
+      <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute" Condition="'$(BuildDateUtc)' != ''">
+        <_Parameter1>BuildDate</_Parameter1>
+        <_Parameter2>$(BuildDateUtc)</_Parameter2>
+      </AssemblyAttribute>
+    </ItemGroup>
+  </Target>
 </Project>

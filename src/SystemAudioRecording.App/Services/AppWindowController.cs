@@ -30,6 +30,8 @@ public sealed class AppWindowController : IDisposable
             _lifetime.Activated += OnActivated;
     }
 
+    public event EventHandler? Closed;
+
     public void ShowMainWindow()
     {
         if (_closing || _closed)
@@ -72,6 +74,7 @@ public sealed class AppWindowController : IDisposable
     {
         _closed = true;
         _closing = false;
+        Closed?.Invoke(this, EventArgs.Empty);
     }
 
     private void OnWindowPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)

@@ -1739,17 +1739,21 @@ public class MainWindowViewModelTests
         await vm.InitializeAsync();
 
         Assert.Equal("WAV (lossless) — ~691 MB per hour per file", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Wav).Label);
-        Assert.Equal("MP3 — ~58 MB per hour per file at 128 kbps", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Mp3).Label);
-        Assert.Equal("Opus — ~29 MB per hour per file at 64 kbps", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Opus).Label);
+        Assert.Equal("MP3 — ~86 MB per hour per file at 192 kbps", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Mp3).Label);
+        Assert.Equal("Opus — ~43 MB per hour per file at 96 kbps", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Opus).Label);
 
         vm.SelectedFormatChoice = vm.FormatOptions.First(c => c.Value == RecordingFormat.Mp3);
         Assert.Equal("128 kbps — ~58 MB per hour per file", vm.BitrateChoices.Single(c => c.Value == 128).Label);
         Assert.Equal("192 kbps — ~86 MB per hour per file", vm.BitrateChoices.Single(c => c.Value == 192).Label);
         Assert.Equal("320 kbps — ~144 MB per hour per file", vm.BitrateChoices.Single(c => c.Value == 320).Label);
+        vm.SelectedBitrateChoice = vm.BitrateChoices.Single(c => c.Value == 192);
+        Assert.Equal("MP3 — ~86 MB per hour per file at 192 kbps", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Mp3).Label);
 
         vm.SelectedFormatChoice = vm.FormatOptions.First(c => c.Value == RecordingFormat.Opus);
         Assert.Equal("64 kbps — ~29 MB per hour per file", vm.BitrateChoices.Single(c => c.Value == 64).Label);
         Assert.Equal("96 kbps — ~43 MB per hour per file", vm.BitrateChoices.Single(c => c.Value == 96).Label);
+        vm.SelectedBitrateChoice = vm.BitrateChoices.Single(c => c.Value == 192);
+        Assert.Equal("Opus — ~86 MB per hour per file at 192 kbps", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Opus).Label);
     }
 
     [Fact]

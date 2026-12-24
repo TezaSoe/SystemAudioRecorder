@@ -477,111 +477,8 @@
                     </Border>
 
                     <Border Classes="card">
-                        <StackPanel Spacing="10">
-                            <TextBlock Classes="section-title" Text="RECORDING DEFAULTS" />
-                            <TextBlock Classes="muted" TextWrapping="Wrap" Text="These defaults apply to new recordings. Format and bitrate also change on the Record page before you start." />
-                            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10" RowDefinitions="Auto,Auto,Auto" RowSpacing="10">
-                                <TextBlock Classes="label" Text="Format" />
-                                <ComboBox Grid.Column="1" HorizontalAlignment="Stretch"
-                                          ItemsSource="{Binding FormatOptions}"
-                                          SelectedItem="{Binding SelectedFormatChoice}"
-                                          IsEnabled="{Binding IsFormatEnabled}">
-                                    <ComboBox.ItemTemplate>
-                                        <DataTemplate>
-                                            <TextBlock Text="{Binding Label}" />
-                                        </DataTemplate>
-                                    </ComboBox.ItemTemplate>
-                                </ComboBox>
-                                <TextBlock Grid.Row="1" Classes="label" Text="Bitrate" IsVisible="{Binding IsBitrateVisible}" />
-                                <ComboBox Grid.Row="1" Grid.Column="1" HorizontalAlignment="Stretch"
-                                          ItemsSource="{Binding BitrateChoices}"
-                                          SelectedItem="{Binding SelectedBitrateChoice}"
-                                          IsEnabled="{Binding IsBitrateEnabled}"
-                                          IsVisible="{Binding IsBitrateVisible}">
-                                    <ComboBox.ItemTemplate>
-                                        <DataTemplate>
-                                            <TextBlock Text="{Binding Label}" />
-                                        </DataTemplate>
-                                    </ComboBox.ItemTemplate>
-                                </ComboBox>
-                                <TextBlock Grid.Row="2" Classes="label" Text="Tracks" />
-                                <ComboBox Grid.Row="2" Grid.Column="1" HorizontalAlignment="Stretch"
-                                          ItemsSource="{Binding OutputModes}"
-                                          SelectedItem="{Binding SelectedOutputModeChoice}"
-                                          IsEnabled="{Binding IsOutputModeEnabled}">
-                                    <ComboBox.ItemTemplate>
-                                        <DataTemplate>
-                                            <TextBlock Text="{Binding Label}" />
-                                        </DataTemplate>
-                                    </ComboBox.ItemTemplate>
-                                </ComboBox>
-                            </Grid>
-                            <TextBlock Classes="muted" Text="{Binding OutputSummary}" />
-                        </StackPanel>
-                    </Border>
-
-                    <Border Classes="card">
-                        <StackPanel Spacing="10">
-                            <TextBlock Classes="section-title" Text="DEFAULT SOURCES" />
-                            <TextBlock Classes="muted" TextWrapping="Wrap" Text="These choices are remembered and used the next time you press Start." />
-                            <StackPanel Spacing="4">
-                                <TextBlock Classes="label" Text="Speaker capture mode" />
-                                <RadioButton GroupName="SettingsSpeakerMode" IsChecked="{Binding IsSystemAudioModeSelected}">
-                                    <TextBlock Text="System audio (loopback)" />
-                                </RadioButton>
-                                <RadioButton GroupName="SettingsSpeakerMode" IsChecked="{Binding IsMicrophoneModeSelected}">
-                                    <TextBlock Text="Microphone (acoustic)" />
-                                </RadioButton>
-                                <TextBlock Classes="muted" TextWrapping="Wrap" Text="{Binding MicrophoneModeNotice}" IsVisible="{Binding IsMicrophoneMode}" />
-                            </StackPanel>
-                            <StackPanel Spacing="4" IsVisible="{Binding IsSystemAudioMode}">
-                                <TextBlock Classes="label" Text="Default source" />
-                                <StackPanel Orientation="Horizontal" Spacing="18">
-                                    <RadioButton GroupName="SettingsSource" Content="Whole system" IsChecked="{Binding IsScopeSystemSelected}" />
-                                    <RadioButton GroupName="SettingsSource" Content="One app" IsChecked="{Binding IsScopeApplicationSelected}" />
-                                    <RadioButton GroupName="SettingsSource" Content="None (microphone only)" IsChecked="{Binding IsScopeNoneSelected}" />
-                                </StackPanel>
-                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8" IsVisible="{Binding IsScopeApplicationSelected}">
-                                    <TextBlock Classes="label" Text="Default app" />
-                                    <ComboBox Grid.Column="1" HorizontalAlignment="Stretch"
-                                              ItemsSource="{Binding Apps}"
-                                              SelectedItem="{Binding SelectedApp}"
-                                              IsEnabled="{Binding IsAppsEnabled}"
-                                              PlaceholderText="Choose an app">
-                                        <ComboBox.ItemTemplate>
-                                            <DataTemplate>
-                                                <TextBlock Text="{Binding Name}" />
-                                            </DataTemplate>
-                                        </ComboBox.ItemTemplate>
-                                    </ComboBox>
-                                    <Button Grid.Column="2" Content="Refresh" Command="{Binding RefreshAppsCommand}" IsEnabled="{Binding IsRefreshAppsEnabled}" />
-                                </Grid>
-                                <StackPanel Orientation="Horizontal" Spacing="8">
-                                    <CheckBox Content="Record microphone by default" IsChecked="{Binding MicrophoneEnabled}" IsEnabled="{Binding IsMicrophoneToggleEnabled}" />
-                                </StackPanel>
-                            </StackPanel>
-                            <StackPanel Spacing="4">
-                                <TextBlock Classes="label" Text="Default microphone" />
-                                <ComboBox HorizontalAlignment="Stretch"
-                                          ItemsSource="{Binding Microphones}"
-                                          SelectedItem="{Binding SelectedMicrophone}"
-                                          IsEnabled="{Binding IsMicrophoneSelectionEnabled}"
-                                          PlaceholderText="System default microphone">
-                                    <ComboBox.ItemTemplate>
-                                        <DataTemplate>
-                                            <TextBlock Text="{Binding Name}" />
-                                        </DataTemplate>
-                                    </ComboBox.ItemTemplate>
-                                </ComboBox>
-                            </StackPanel>
-                        </StackPanel>
-                    </Border>
-
-                    <Border Classes="card">
                         <StackPanel Spacing="8">
-                            <TextBlock Classes="section-title" Text="ABOUT" />
-                            <TextBlock Classes="muted" TextWrapping="Wrap" Text="Everything stays on this computer. The app does not use the network. While a recording is running, a red indicator stays visible in the app, in the window title and in the system tray where the desktop has one." />
-                            <TextBlock Classes="muted" TextWrapping="Wrap" Text="MP3 and Opus recordings are converted automatically when you stop. The original WAV is deleted only after the converted file has been checked." />
+                            <Button Content="About System Audio Recorder" Command="{Binding ShowAboutCommand}" HorizontalAlignment="Left" />
                         </StackPanel>
                     </Border>
                 </StackPanel>
@@ -621,7 +518,7 @@
                 <StackPanel Spacing="12">
                     <TextBlock FontSize="18" FontWeight="SemiBold" Text="Before you record" />
                     <TextBlock TextWrapping="Wrap" Text="{Binding AppName, StringFormat='{}{0} records what this computer plays, your microphone, or both. By law and by courtesy, get the consent of everyone whose voice or conversation you record.'}" />
-                    <TextBlock Classes="muted" Text="Everything stays on this computer. The app does not use the network. While a recording is running, a red indicator stays visible in the app and in the window title." />
+                    <TextBlock Classes="muted" TextWrapping="Wrap" Text="Everything stays on this computer. The app uses the network only when you click Check now in the About window. While a recording is running, a red indicator stays visible in the app and in the window title." />
                     <Button Classes="primary" HorizontalAlignment="Left" Content="I understand — continue" Command="{Binding AcceptConsentCommand}" />
                 </StackPanel>
             </Border>

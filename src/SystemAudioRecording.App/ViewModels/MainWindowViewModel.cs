@@ -34,11 +34,11 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 {
     private static readonly IReadOnlyList<int> Mp3Bitrates = [128, 160, 192, 256, 320];
     private static readonly IReadOnlyList<int> OpusBitrates = [64, 96, 128, 160, 192, 256];
-    private static readonly IReadOnlyList<Choice<RecordingFormat>> FormatChoices =
+    private IReadOnlyList<Choice<RecordingFormat>> BuildFormatOptions() =>
     [
         new(RecordingFormat.Wav, $"WAV (lossless) — {FormatInfo.ApproximateSizePerHourText(RecordingFormat.Wav, 0)}"),
-        new(RecordingFormat.Mp3, $"MP3 — {FormatInfo.ApproximateSizePerHourText(RecordingFormat.Mp3, 128)} at 128 kbps"),
-        new(RecordingFormat.Opus, $"Opus — {FormatInfo.ApproximateSizePerHourText(RecordingFormat.Opus, 64)} at 64 kbps"),
+        new(RecordingFormat.Mp3, $"MP3 — {FormatInfo.ApproximateSizePerHourText(RecordingFormat.Mp3, _settings.Mp3BitrateKbps)} at {_settings.Mp3BitrateKbps} kbps"),
+        new(RecordingFormat.Opus, $"Opus — {FormatInfo.ApproximateSizePerHourText(RecordingFormat.Opus, _settings.OpusBitrateKbps)} at {_settings.OpusBitrateKbps} kbps"),
     ];
 
     private readonly IAudioCaptureBackend _backend;
@@ -99,7 +99,6 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     private string? _warningMessage;
     private string? _generalWarningMessage;
     private string? _lastDiskSpaceMessage;
-    private bool _stopRequestedByUser;
     private readonly Dictionary<RecordingSourceKind, string> _silenceWarnings = [];
     private readonly HashSet<RecordingSourceKind> _permissionDeniedSources = [];
     private readonly Dictionary<RecordingSourceKind, string> _outageMessages = [];
@@ -155,7 +154,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
         OutputModes = [];
         BitrateChoices = [];
-        FormatOptions = FormatChoices;
+        FormatOptions = [];
 
         _engine.StateChanged += state => _dispatcher.Post(() => ApplyState(state));
         _engine.StatusUpdated += status => _dispatcher.Post(() => ApplyStatus(status));
@@ -182,6 +181,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         ShowRecordingsPageCommand = new RelayCommand(ShowRecordingsPage);
         ShowConverterPageCommand = new RelayCommand(ShowConverterPage);
         ShowSettingsPageCommand = new RelayCommand(ShowSettingsPage);
+        ShowAboutCommand = new RelayCommand(ShowAbout);
         RefreshRecordingsCommand = new RelayCommand(RefreshRecordings);
         PlayRecordingCommand = new RelayCommand(PlaySelectedRecording, () => SelectedRecording is not null && SelectedRecordingsCount <= 1);
         OpenRecordingFolderCommand = new RelayCommand(OpenRecordingFolder, () => SelectedRecording is not null);
@@ -228,7 +228,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     public ConverterViewModel Converter { get; }
 
-    public IReadOnlyList<Choice<RecordingFormat>> FormatOptions { get; }
+    public IReadOnlyList<Choice<RecordingFormat>> FormatOptions { get; private set; }
 
     public IReadOnlyList<Choice<OutputMode>> OutputModes { get; private set; }
 
@@ -250,6 +250,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public IRelayCommand ShowRecordingsPageCommand { get; }
     public IRelayCommand ShowConverterPageCommand { get; }
     public IRelayCommand ShowSettingsPageCommand { get; }
+    public IRelayCommand ShowAboutCommand { get; }
     public IRelayCommand RefreshRecordingsCommand { get; }
     public IRelayCommand PlayRecordingCommand { get; }
     public IRelayCommand OpenRecordingFolderCommand { get; }
@@ -270,6 +271,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public IRelayCommand DismissRecoveryConversionCommand { get; }
 
     public event Action? ShowMainWindowRequested;
+    public event Action? ShowAboutRequested;
     public event Action? QuitRequested;
     public IAsyncRelayCommand RefreshOutputDeviceCommand { get; }
 
@@ -554,7 +556,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     public Choice<RecordingFormat>? SelectedFormatChoice
     {
-        get => FormatChoices.FirstOrDefault(c => c.Value == _settings.Format);
+        get => FormatOptions.FirstOrDefault(c => c.Value == _settings.Format);
         set
         {
             if (value is null || !CanEditSettings || value.Value == _settings.Format)
@@ -596,9 +598,17 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             else
                 _settings.Mp3BitrateKbps = value.Value;
             SaveSettings();
+            RefreshFormatOptions();
             OnPropertyChanged();
             OnPropertyChanged(nameof(OutputSummary));
         }
+    }
+
+    private void RefreshFormatOptions()
+    {
+        FormatOptions = BuildFormatOptions();
+        OnPropertyChanged(nameof(FormatOptions));
+        OnPropertyChanged(nameof(SelectedFormatChoice));
     }
 
     private void UpdateBitrateChoices()
@@ -615,6 +625,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         }
 
         BitrateChoices = values.Select(v => new Choice<int>(v, $"{v} kbps — {FormatInfo.ApproximateSizePerHourText(_settings.Format, v)}")).ToList();
+        RefreshFormatOptions();
         OnPropertyChanged(nameof(BitrateChoices));
         OnPropertyChanged(nameof(SelectedBitrateChoice));
     }
@@ -740,8 +751,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     public void ShowAbout()
     {
-        ShowSettingsPage();
-        ShowMainWindowRequested?.Invoke();
+        ShowAboutRequested?.Invoke();
     }
 
     private void ShowSettingsPage()
@@ -1822,6 +1832,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         if (!ValidateBeforeStart(out string? validation))
         {
             ErrorMessage = validation;
+            EnsureWindowReachable();
             return;
         }
 
@@ -1845,6 +1856,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         {
             ErrorMessage = ex.Message;
             ShowChangeSaveFolderAction = true;
+            EnsureWindowReachable();
         }
         catch (OperationCanceledException)
         {
@@ -1852,10 +1864,12 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         catch (ArgumentException ex)
         {
             ErrorMessage = ex.Message;
+            EnsureWindowReachable();
         }
         catch (Exception ex)
         {
             ErrorMessage = $"Could not start recording: {ex.Message}";
+            EnsureWindowReachable();
         }
     }
 
@@ -1879,6 +1893,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             && exception.SourceKind != RecordingSourceKind.Microphone
             && _outputDevice.Kind != OutputDeviceKind.Headphones;
         ShowSwitchToMicrophoneOffer = canOffer;
+        EnsureWindowReachable();
     }
 
     public async Task PauseAsync()
@@ -1913,7 +1928,6 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     public async Task StopAsync()
     {
-        _stopRequestedByUser = true;
         RecordingResult? result = null;
         try
         {
@@ -2051,10 +2065,14 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
             // A low-disk stop is the only automatic stop whose message becomes a persistent dialog.
             if (state is RecordingState.Completed or RecordingState.Faulted
-                && ResilienceMessage is null && _lastDiskSpaceMessage is not null)
-                SetPersistentResilience(_lastDiskSpaceMessage);
+                && _lastDiskSpaceMessage is not null)
+            {
+                if (string.IsNullOrWhiteSpace(_persistentResilienceMessage))
+                    SetPersistentResilience(_lastDiskSpaceMessage);
+                else if (!_persistentResilienceMessage.Contains(_lastDiskSpaceMessage, StringComparison.Ordinal))
+                    SetPersistentResilience(_persistentResilienceMessage + Environment.NewLine + _lastDiskSpaceMessage);
+            }
             _lastDiskSpaceMessage = null;
-            _stopRequestedByUser = false;
 
             _silenceWarnings.Clear();
             _permissionDeniedSources.Clear();
@@ -2402,6 +2420,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     private void ClearTransientMessages()
     {
+        _persistentResilienceMessage = null;
         ErrorMessage = null;
         IsPermissionError = false;
         ShowAudioSettingsLink = false;

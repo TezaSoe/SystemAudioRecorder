@@ -58,7 +58,7 @@ public class ApplicationMenuTests
     }
 
     [AvaloniaFact]
-    public async Task AboutMenuItem_OpensSettingsPage_WhenIdleAndWhileRecording()
+    public async Task AboutMenuItem_RequestsAboutWindow_WhenIdleAndWhileRecording()
     {
         NativeMenu menu = NativeMenu.GetMenu(Application.Current!)!;
         NativeMenuItem about = Flatten(menu.Items)
@@ -69,21 +69,25 @@ public class ApplicationMenuTests
             tray: new FakeTrayIndicator());
         MainWindowViewModel vm = harness.ViewModel;
         int showRequests = 0;
+        int aboutRequests = 0;
         vm.ShowMainWindowRequested += () => showRequests++;
+        vm.ShowAboutRequested += () => aboutRequests++;
         app.ViewModel = vm;
         try
         {
             Assert.Equal(AppSection.Record, vm.SelectedSection);
             Click(about);
-            Assert.Equal(AppSection.Settings, vm.SelectedSection);
-            Assert.Equal(1, showRequests);
+            Assert.Equal(AppSection.Record, vm.SelectedSection);
+            Assert.Equal(1, aboutRequests);
+            Assert.Equal(0, showRequests);
 
             vm.SelectedSection = AppSection.Record;
             await vm.StartCommand.ExecuteAsync(null);
             await Wait.UntilAsync(() => vm.State == RecordingState.Recording, what: "recording to start");
             Click(about);
-            Assert.Equal(AppSection.Settings, vm.SelectedSection);
-            Assert.Equal(2, showRequests);
+            Assert.Equal(AppSection.Record, vm.SelectedSection);
+            Assert.Equal(2, aboutRequests);
+            Assert.Equal(0, showRequests);
             Assert.Equal(RecordingState.Recording, vm.State);
 
             await vm.StopAsync();

@@ -11,6 +11,7 @@ namespace SystemAudioRecording.App;
 public partial class App : Application
 {
     private MainWindowViewModel? _viewModel;
+    private AboutWindowController? _aboutWindowController;
 
     internal MainWindowViewModel? ViewModel
     {
@@ -29,22 +30,34 @@ public partial class App : Application
         NativeMenu.SetMenu(this, menu);
     }
 
+    internal static void ConfigureDesktopLifetime(IClassicDesktopStyleApplicationLifetime desktop)
+    {
+        // The About window is not modal and has no owner. With the default OnLastWindowClose
+        // closing About while the main window is hidden during a recording would quit the app.
+        desktop.ShutdownMode = ShutdownMode.OnMainWindowClose;
+    }
+
     public override void OnFrameworkInitializationCompleted()
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
+            ConfigureDesktopLifetime(desktop);
             MainWindow? window = null;
             var tray = new AvaloniaTrayIndicator(this);
+            var shell = new DesktopAppShell(() => window);
             var viewModel = new MainWindowViewModel(
                 BackendFactory.Create(),
                 new JsonSettingsService(),
-                new DesktopAppShell(() => window),
+                shell,
                 new PlatformOutputDeviceProbe(),
                 new AvaloniaUiDispatcher(),
                 tray: tray);
             _viewModel = viewModel;
+            _aboutWindowController = new AboutWindowController(new GitHubUpdateCheckService(), shell);
+            viewModel.ShowAboutRequested += () => _aboutWindowController?.Show();
             window = new MainWindow(viewModel);
             var windowController = new AppWindowController(window, viewModel, TryGetFeature(typeof(IActivatableLifetime)) as IActivatableLifetime);
+            _aboutWindowController.FollowMainWindow(windowController);
             viewModel.QuitRequested += () => desktop.Shutdown();
             desktop.ShutdownRequested += (_, args) =>
             {
@@ -59,6 +72,7 @@ public partial class App : Application
             desktop.MainWindow = window;
             desktop.Exit += async (_, _) =>
             {
+                _aboutWindowController?.Dispose();
                 if (_viewModel is not null)
                     await _viewModel.DisposeAsync();
             };

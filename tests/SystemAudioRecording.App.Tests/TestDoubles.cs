@@ -47,6 +47,7 @@ internal sealed class RecordingShell : IAppShell
     public List<string> OpenedFolders { get; } = [];
     public List<bool> OpenedSettings { get; } = [];
     public List<string> OpenedFiles { get; } = [];
+    public List<string> OpenedUrls { get; } = [];
     public string? FolderToPick { get; set; }
     public List<string> FilesToPick { get; } = [];
 
@@ -55,6 +56,8 @@ internal sealed class RecordingShell : IAppShell
     public void OpenSystemSettings(bool microphone) => OpenedSettings.Add(microphone);
 
     public void OpenFile(string path) => OpenedFiles.Add(path);
+
+    public void OpenUrl(string url) => OpenedUrls.Add(url);
 
     public Task<string?> PickFolderAsync(string? startFolder) => Task.FromResult(FolderToPick);
 

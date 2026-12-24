@@ -3,10 +3,13 @@ namespace SystemAudioRecording.Core;
 public static class AppConstants
 {
     public const string Name = "System Audio Recorder";
+    public const string Version = "1.0.0";
+    public const string License = "MIT";
+    public const string RepositoryUrl = "https://github.com/TezaSoe/SystemAudioRecorder";
+    public const string LatestReleaseApiUrl = "https://api.github.com/repos/TezaSoe/SystemAudioRecorder/releases/latest";
+    public const string ReleasesPageUrl = "https://github.com/TezaSoe/SystemAudioRecorder/releases/latest";
     public const string CopyrightHolder = "Tay Zar (TezaSoe)";
     public const string CopyrightYear = "2026";
-    public const string License = "MIT";
-    public const string Version = "1.0.0";
 
     public const int SampleRate = 48_000;
     public const int Channels = 2;

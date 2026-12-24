@@ -101,7 +101,7 @@ Note: on a MacBook used with an external display and the lid closed (clamshell m
 
 ## 10. Settings, recordings, converter, tray and crash repair (UI milestone 2)
 
-1. **Settings** (nav: Settings). Change the save folder with **Browse** / **Reset to default**, pick a format and bitrate, output mode and default sources, then quit and relaunch. Expected: every value is remembered and the main window header shows the current save folder and format. While recording, change the format: expected — the running recording keeps its original format and only the next one uses the new value. See the approximate size per hour beside each format; MP3/Opus shows a bitrate list.
+1. **Settings** (nav: Settings). The page holds only the **SAVE FOLDER** card and the **About System Audio Recorder** card. Change the save folder with **Change folder…** / **Open folder** / **Use Downloads again**. On the Record page pick a format and bitrate, output mode and sources, then quit and relaunch. Expected: every value is remembered and the main window header shows the current save folder and format. While recording, change the format: expected — the running recording keeps its original format and only the next one uses the new value. See the approximate size per hour in the Format list; MP3/Opus shows a bitrate list and the label uses the chosen bitrate.
 2. **Save folder missing at Start**. Delete or make read-only the save folder, then press **Start**. Expected: a clear message names the problem and lets you pick another folder; no partial or lost recording.
 3. **Recordings** (nav: Recordings). Record two files, return to the list. Expected: newest first, with name, date, duration, size. Use **Play**, **Open folder**, **Rename** (renaming onto an existing name is refused, never overwrites) and **Delete** (asks for confirmation first). Delete a file in Finder behind the app and refresh: the list notices it is gone without crashing.
 4. **Converter** (nav: Convert, or select recordings and **Convert selected**, or drag audio files onto the window, or **Add files…**). Choose MP3 or Opus with a bitrate and an output folder. Expected: per-file progress, **Cancel** stops cleanly and leaves no partial file, a failing file is reported while the rest continue, **Delete the original after a successful conversion** is off by default, existing files are never overwritten, and the note about MP3/Opus → WAV not restoring quality is shown. Start a recording and convert several large files at once: expected — the recording does not drop audio.
@@ -119,7 +119,7 @@ Note: on a MacBook used with an external display and the lid closed (clamshell m
 6. **Microphone mode track (B5)**. Switch Speaker capture mode to Microphone (acoustic). Expected: the Tracks dropdown already shows "Mixed track (microphone only)" without picking it, and a note says this mode does not work with headphones and also records room noise.
 7. **Duplicate messages (B6)**. Trigger a stop with a single message (for example quit the recorded app, or a failed recovery). Expected: the sentence appears once, in one banner only, never repeated in both the red and yellow banners.
 8. **Controls stay visible (B8)**. Produce several warnings and errors (silence warning + terminal fault + result). Expected: Start/Pause/Resume/Stop/Discard remain visible at the bottom of the window while banners show.
-9. **Settings (B9)**. Open Settings. Expected: each format and bitrate shows an approximate size per hour; DEFAULT SOURCES offers speaker capture mode, default source/app, record microphone by default and default microphone, and these are remembered after relaunch.
+9. **Record page options (B9)**. On the Record page, each format in the Format list shows an approximate size per hour and the label uses the selected bitrate. The Record page offers speaker capture mode, the source/app choice, record microphone and the microphone device; these are remembered after relaunch.
 10. **Save folder display (B10)**. Pick a folder path with a trailing slash. Expected: the header and Settings show it without a trailing slash doubling.
 11. **Discard (B11)**. Start a recording, press **Discard**. Expected: a confirmation says it cannot be undone; Cancel returns to recording with files intact; confirming stops the recording, deletes its files, and the Recordings list does not show them. No file is deleted without the confirmation.
 12. **Recordings list (B1, B2)**. Put an unrelated MP3/WAV (for example a download) in the save folder. Expected: it is not listed and cannot be deleted from the app. Check two rows and press **Delete**: expected — the confirmation names "2 recordings (…)" and both files, only those two are deleted, and Play/Rename are disabled while several are checked.
@@ -228,9 +228,9 @@ Console or TextEdit after reproducing a problem.
    that menu: it has "About System Audio Recorder" (no "About Avalonia"), plus the usual Hide and
    Quit items. Press Cmd+Q while idle: the app quits without a question; while recording: the "Stop
    and save" question appears as before.
-2. **About item.** Choose "About System Audio Recorder" while idle: the main window comes forward
-   and shows the Settings page with the ABOUT card. Repeat while recording (also with the window
-   hidden): the window comes forward on Settings and the recording keeps running.
+2. **About item.** Choose "About System Audio Recorder" while idle: a small About window opens
+   (see section 12d), not the Settings page. Repeat while recording (also with the window hidden
+   behind the tray icon): the About window opens and the recording keeps running.
 3. **Window hidden while recording, then Stop and quit.** Start a recording (MP3), close the
    window (it hides; the tray icon stays), choose "Stop and quit" in the tray menu. The tray icon
    stays until the MP3 files exist; the `.wav` intermediate files are gone; the app quits with no
@@ -266,6 +266,30 @@ Console or TextEdit after reproducing a problem.
     example reconnect a microphone while recording): "Stop and quit" still saves the files and
     quits. If the recording stops because the disk is full while "Stop and quit" is chosen, the
     app does not quit and the window appears with the low-disk message visible.
+
+## 12d. About window
+
+1. **Open while idle.** Choose "About System Audio Recorder" in the app menu (or the button on the
+   Settings page). Expected: a small window 520×500 titled "About System Audio Recorder" shows the
+   app name, `Version 1.0.0`, `Built <yyyy-MM-dd> · commit <short hash>`, `.NET <version> ·
+   Avalonia <version>`, `License: MIT`, an **Updates** card with **Check now** and **Open release
+   page**, an **ABOUT** card, and a clickable repository link
+   `https://github.com/TezaSoe/SystemAudioRecorder`. Closing it leaves the main window as it was.
+2. **While recording.** Start a recording and open About from the app menu. Expected: the About
+   window opens and the recording keeps running and unchanged. Opening About again brings the same
+   window forward instead of opening a second one.
+3. **While the main window is hidden.** Hide the main window while recording and choose About from
+   the app menu. Expected: the About window appears without showing the main window, and the
+   recording keeps running.
+4. **Check now, online.** With internet access, press **Check now**. Expected: the status line shows
+   "Checking…" then either "Newer version available: <version>." or "You have the latest version."
+   (or "No release has been published yet." when there is no release). The app never downloads or
+   installs anything. **Open release page** opens the GitHub releases page in the default browser.
+5. **Check now, offline.** Disconnect from the network and press **Check now**. Expected: the status
+   line reports that the update check could not reach GitHub, the window stays usable, and the app
+   does not crash or hang.
+6. **Theme.** Open About in light and dark theme. Expected: the window follows the app's colours and
+   every text is readable in both.
 
 ## 13. What to report
 
