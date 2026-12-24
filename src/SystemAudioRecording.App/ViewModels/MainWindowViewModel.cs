@@ -34,12 +34,19 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 {
     private static readonly IReadOnlyList<int> Mp3Bitrates = [128, 160, 192, 256, 320];
     private static readonly IReadOnlyList<int> OpusBitrates = [64, 96, 128, 160, 192, 256];
-    private IReadOnlyList<Choice<RecordingFormat>> BuildFormatOptions() =>
+    private FormatChoice[] BuildFormatOptions() =>
     [
-        new(RecordingFormat.Wav, $"WAV (lossless) — {FormatInfo.ApproximateSizePerHourText(RecordingFormat.Wav, 0)}"),
-        new(RecordingFormat.Mp3, $"MP3 — {FormatInfo.ApproximateSizePerHourText(RecordingFormat.Mp3, _settings.Mp3BitrateKbps)} at {_settings.Mp3BitrateKbps} kbps"),
-        new(RecordingFormat.Opus, $"Opus — {FormatInfo.ApproximateSizePerHourText(RecordingFormat.Opus, _settings.OpusBitrateKbps)} at {_settings.OpusBitrateKbps} kbps"),
+        new(RecordingFormat.Wav, FormatLabel(RecordingFormat.Wav)),
+        new(RecordingFormat.Mp3, FormatLabel(RecordingFormat.Mp3)),
+        new(RecordingFormat.Opus, FormatLabel(RecordingFormat.Opus)),
     ];
+
+    private string FormatLabel(RecordingFormat format) => format switch
+    {
+        RecordingFormat.Mp3 => $"MP3 — {FormatInfo.ApproximateSizePerHourText(RecordingFormat.Mp3, _settings.Mp3BitrateKbps)} at {_settings.Mp3BitrateKbps} kbps",
+        RecordingFormat.Opus => $"Opus — {FormatInfo.ApproximateSizePerHourText(RecordingFormat.Opus, _settings.OpusBitrateKbps)} at {_settings.OpusBitrateKbps} kbps",
+        _ => $"WAV (lossless) — {FormatInfo.ApproximateSizePerHourText(RecordingFormat.Wav, 0)}",
+    };
 
     private readonly IAudioCaptureBackend _backend;
     private readonly ISettingsService _settingsService;
@@ -94,7 +101,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     private string _microphoneStatus = string.Empty;
     private string? _errorMessage;
     private bool _isPermissionError;
-    private bool _suppressChoiceWrites;
+    private RecordingFormat? _bitrateChoicesFormat;
+    private bool? _outputModesMicrophoneMode;
     private bool _showAudioSettingsLink;
     private bool _showMicrophoneSettingsLink;
     private string? _warningMessage;
@@ -119,6 +127,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     private string? _liveRecoveryNotice;
     private bool _microphoneDeliveredSound;
     private bool _switchOfferFromSilence;
+    private bool _switchOfferFromStartFailure;
+    private string? _missingFolderErrorMessage;
     private List<TrackStatus> _lastTrackStatuses = [];
     private string? _zeroSignalMessage;
     private string? _resultMessage;
@@ -214,6 +224,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         AcceptRecoveryConversionCommand = new RelayCommand(AcceptRecoveryConversion);
         DismissRecoveryConversionCommand = new RelayCommand(DismissRecoveryConversion);
 
+        foreach (FormatChoice choice in BuildFormatOptions())
+            FormatOptions.Add(choice);
         UpdateOutputModeChoices();
         UpdateBitrateChoices();
         OnPropertyChanged(nameof(IsConsentRequired));
@@ -241,7 +253,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     public ConverterViewModel Converter { get; }
 
-    public ObservableCollection<Choice<RecordingFormat>> FormatOptions { get; } = [];
+    public ObservableCollection<FormatChoice> FormatOptions { get; } = [];
 
     public ObservableCollection<Choice<OutputMode>> OutputModes { get; } = [];
 
@@ -532,7 +544,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         get => OutputModes.FirstOrDefault(c => c.Value == EffectiveOutputMode);
         set
         {
-            if (_suppressChoiceWrites || value is null || !CanEditSettings || IsMicrophoneMode)
+            if (value is null || !CanEditSettings || IsMicrophoneMode)
                 return;
             if (value.Value == _settings.OutputMode)
                 return;
@@ -547,16 +559,21 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     private void UpdateOutputModeChoices()
     {
-        ReplaceChoiceList(() =>
-        {
-            ReplaceChoiceItems(OutputModes, IsMicrophoneMode
-                ? [new Choice<OutputMode>(OutputMode.Mixed, "Mixed track (microphone only)")]
-                : [
-                    new Choice<OutputMode>(OutputMode.Separate, "Separate tracks"),
-                    new Choice<OutputMode>(OutputMode.Mixed, "One mixed track"),
-                    new Choice<OutputMode>(OutputMode.Both, "Separate tracks and a mix"),
-                ]);
-        }, nameof(SelectedOutputModeChoice));
+        bool microphoneMode = IsMicrophoneMode;
+        if (_outputModesMicrophoneMode == microphoneMode)
+            return;
+        IReadOnlyList<Choice<OutputMode>> choices = microphoneMode
+            ? [new Choice<OutputMode>(OutputMode.Mixed, "Mixed track (microphone only)")]
+            : [
+                new Choice<OutputMode>(OutputMode.Separate, "Separate tracks"),
+                new Choice<OutputMode>(OutputMode.Mixed, "One mixed track"),
+                new Choice<OutputMode>(OutputMode.Both, "Separate tracks and a mix"),
+            ];
+        OutputModes.Clear();
+        foreach (Choice<OutputMode> choice in choices)
+            OutputModes.Add(choice);
+        _outputModesMicrophoneMode = microphoneMode;
+        OnPropertyChanged(nameof(SelectedOutputModeChoice));
     }
 
     public string MicrophoneModeNotice =>
@@ -564,17 +581,17 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     // Format and bitrate
 
-    public Choice<RecordingFormat>? SelectedFormatChoice
+    public FormatChoice? SelectedFormatChoice
     {
         get => FormatOptions.FirstOrDefault(c => c.Value == _settings.Format);
         set
         {
-            if (_suppressChoiceWrites || value is null || !CanEditSettings || value.Value == _settings.Format)
+            if (value is null || !CanEditSettings || value.Value == _settings.Format)
                 return;
             _settings.Format = value.Value;
             SaveSettings();
             UpdateBitrateChoices();
-            OnPropertyChanged();
+            RefreshFormatLabels();
             OnPropertyChanged(nameof(IsMp3Selected));
             OnPropertyChanged(nameof(IsOpusSelected));
             OnPropertyChanged(nameof(IsBitrateVisible));
@@ -601,73 +618,48 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         }
         set
         {
-            if (_suppressChoiceWrites || value is null || !CanEditSettings || !IsBitrateVisible)
+            if (value is null || !CanEditSettings || !IsBitrateVisible)
                 return;
             if (_settings.Format == RecordingFormat.Opus)
                 _settings.OpusBitrateKbps = value.Value;
             else
                 _settings.Mp3BitrateKbps = value.Value;
             SaveSettings();
-            RefreshFormatOptions();
+            RefreshFormatLabels();
             OnPropertyChanged();
             OnPropertyChanged(nameof(OutputSummary));
         }
     }
 
-    private void ReplaceChoiceList(Action replaceLists, params string[] selectionProperties)
+    private void RefreshFormatLabels()
     {
-        // Changing a ComboBox's items makes the control rewrite its selection back through the
-        // TwoWay binding. Ignore those writes, then push the intended selection afterwards.
-        _suppressChoiceWrites = true;
-        try
-        {
-            replaceLists();
-        }
-        finally
-        {
-            _suppressChoiceWrites = false;
-        }
-        foreach (string property in selectionProperties)
-        {
-            OnPropertyChanged(property);
-            string name = property;
-            _dispatcher.Post(() => OnPropertyChanged(name));
-        }
-    }
-
-    private static void ReplaceChoiceItems<T>(ObservableCollection<T> target, IEnumerable<T> items)
-    {
-        target.Clear();
-        foreach (T item in items)
-            target.Add(item);
-    }
-
-    private void RefreshFormatOptions()
-    {
-        ReplaceChoiceList(() =>
-        {
-            ReplaceChoiceItems(FormatOptions, BuildFormatOptions());
-        }, nameof(SelectedFormatChoice));
+        foreach (FormatChoice choice in FormatOptions)
+            choice.Label = FormatLabel(choice.Value);
     }
 
     private void UpdateBitrateChoices()
     {
-        IReadOnlyList<int> values = _settings.Format == RecordingFormat.Opus ? OpusBitrates : Mp3Bitrates;
-        int current = _settings.Format == RecordingFormat.Opus ? _settings.OpusBitrateKbps : _settings.Mp3BitrateKbps;
+        RecordingFormat format = _settings.Format;
+        if (format is not (RecordingFormat.Mp3 or RecordingFormat.Opus))
+            return;
+        if (_bitrateChoicesFormat == format)
+            return;
+        IReadOnlyList<int> values = format == RecordingFormat.Opus ? OpusBitrates : Mp3Bitrates;
+        int current = format == RecordingFormat.Opus ? _settings.OpusBitrateKbps : _settings.Mp3BitrateKbps;
         if (!values.Contains(current))
         {
             int replacement = values[values.Count / 2];
-            if (_settings.Format == RecordingFormat.Opus)
+            if (format == RecordingFormat.Opus)
                 _settings.OpusBitrateKbps = replacement;
             else
                 _settings.Mp3BitrateKbps = replacement;
         }
 
-        ReplaceChoiceList(() =>
-        {
-            ReplaceChoiceItems(BitrateChoices, values.Select(v => new Choice<int>(v, $"{v} kbps — {FormatInfo.ApproximateSizePerHourText(_settings.Format, v)}")));
-            ReplaceChoiceItems(FormatOptions, BuildFormatOptions());
-        }, nameof(SelectedFormatChoice), nameof(SelectedBitrateChoice));
+        BitrateChoices.Clear();
+        foreach (int v in values)
+            BitrateChoices.Add(new Choice<int>(v, $"{v} kbps — {FormatInfo.ApproximateSizePerHourText(format, v)}"));
+        _bitrateChoicesFormat = format;
+        OnPropertyChanged(nameof(SelectedBitrateChoice));
     }
 
     public string OutputSummary
@@ -884,8 +876,27 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     private void OnSaveFolderReturned()
     {
         ShowChangeSaveFolderAction = false;
+        ClearMissingFolderError();
         DetectPendingRecordings(force: true);
         RefreshRecordings();
+    }
+
+    private void ClearMissingFolderError()
+    {
+        bool wasShowing = _missingFolderErrorMessage is { } missing
+            && string.Equals(ErrorMessage, missing, StringComparison.Ordinal);
+        _missingFolderErrorMessage = null;
+        if (!wasShowing)
+            return;
+        ErrorMessage = null;
+        IsPermissionError = false;
+        ShowAudioSettingsLink = false;
+        ShowMicrophoneSettingsLink = false;
+        _switchOfferFromStartFailure = false;
+        ShowSwitchToMicrophoneOffer = false;
+        OnPropertyChanged(nameof(CanOfferSwitchInErrorBanner));
+        if (State == RecordingState.Faulted)
+            State = RecordingState.Idle;
     }
 
     private void OnDiskSpaceInputsChanged()
@@ -1231,6 +1242,10 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
+    public string PendingDeleteHeading => _pendingDeletes.Count == 1
+        ? "Delete this recording?"
+        : "Delete these recordings?";
+
     public string? PendingDeleteFileName
     {
         get
@@ -1239,7 +1254,12 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
                 return null;
             if (_pendingDeletes.Count == 1)
                 return _pendingDeletes[0].FileName;
-            return $"{_pendingDeletes.Count} recordings ({string.Join(", ", _pendingDeletes.Select(r => r.FileName))})";
+            const int maxNames = 5;
+            string names = string.Join(", ", _pendingDeletes.Take(maxNames).Select(r => r.FileName));
+            int remaining = _pendingDeletes.Count - maxNames;
+            if (remaining > 0)
+                names += $" and {remaining} more";
+            return $"{_pendingDeletes.Count} recordings: {names}";
         }
     }
 
@@ -1285,6 +1305,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         StartRenameCommand.NotifyCanExecuteChanged();
         RequestDeleteCommand.NotifyCanExecuteChanged();
         OnPropertyChanged(nameof(PendingDeleteFileName));
+        OnPropertyChanged(nameof(PendingDeleteHeading));
     }
 
     private void PlaySelectedRecording()
@@ -1348,6 +1369,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         IsDeleteConfirmationVisible = true;
         RecordingsMessage = null;
         OnPropertyChanged(nameof(PendingDeleteFileName));
+        OnPropertyChanged(nameof(PendingDeleteHeading));
         ConfirmDeleteCommand.NotifyCanExecuteChanged();
     }
 
@@ -1377,6 +1399,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         _pendingDeletes = [];
         ConfirmDeleteCommand.NotifyCanExecuteChanged();
         OnPropertyChanged(nameof(PendingDeleteFileName));
+        OnPropertyChanged(nameof(PendingDeleteHeading));
     }
 
     private async Task ConvertSelectedAsync()
@@ -1530,15 +1553,25 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
                 _crashRepairDismissed = true;
                 HasCrashRepairPrompt = false;
                 CrashRepairMessage = null;
-                _library.RegisterAll(summary.Recovered.SelectMany(r =>
-                    r.Outcome.FinalOutputPaths.Count > 0 ? r.Outcome.FinalOutputPaths : r.Outcome.WavOutputPaths));
-                string files = string.Join(", ", summary.Recovered
-                    .SelectMany(r => r.Outcome.FinalOutputPaths.Count > 0 ? r.Outcome.FinalOutputPaths : r.Outcome.WavOutputPaths)
-                    .Select(Path.GetFileName)
-                    .Where(n => n is not null));
-                SetPersistentResilience(summary.Errors.Count == 0
-                    ? $"Recovered unfinished recording: {files}"
-                    : $"Recovered unfinished recording: {files}. Some steps reported: {string.Join("; ", summary.Errors.Select(DedupeMessage))}");
+                List<string> paths = summary.Recovered.SelectMany(r =>
+                    r.Outcome.FinalOutputPaths.Count > 0 ? r.Outcome.FinalOutputPaths : r.Outcome.WavOutputPaths).ToList();
+                _library.RegisterAll(paths);
+                List<string> names = paths.Select(Path.GetFileName).Where(n => n is not null).Select(n => n!).ToList();
+                ClearMissingFolderError();
+                if (summary.Errors.Count == 0)
+                {
+                    SetPersistentResilience(null);
+                    string folder = paths.Count > 0 ? Path.GetDirectoryName(paths[0]) ?? SaveFolder : SaveFolder;
+                    string label = paths.Count == 1 ? "file" : "files";
+                    ResultMessage = $"Recovered {paths.Count} {label} to {folder}:{Environment.NewLine}{string.Join(Environment.NewLine, names)}";
+                }
+                else
+                {
+                    SetPersistentResilience(
+                        $"Recovered unfinished recording: {string.Join(", ", names)}. Some steps reported: {string.Join("; ", summary.Errors.Select(DedupeMessage))}");
+                }
+                if (State == RecordingState.Faulted)
+                    State = RecordingState.Idle;
             }
             else if (summary.Errors.Count > 0)
             {
@@ -1802,9 +1835,12 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             if (SetProperty(ref _showSwitchToMicrophoneOffer, value))
             {
                 OnPropertyChanged(nameof(CanOfferSwitchToMicrophone));
+                OnPropertyChanged(nameof(CanOfferSwitchInErrorBanner));
             }
         }
     }
+
+    public bool CanOfferSwitchInErrorBanner => _switchOfferFromStartFailure && CanOfferSwitchToMicrophone;
 
     // The microphone fallback is not offered when the output is headphones.
     public bool CanOfferSwitchToMicrophone => _showSwitchToMicrophoneOffer && IsSystemAudioMode
@@ -1852,6 +1888,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     private void UpdateEchoWarning()
     {
         OnPropertyChanged(nameof(CanOfferSwitchToMicrophone));
+        OnPropertyChanged(nameof(CanOfferSwitchInErrorBanner));
         OnPropertyChanged(nameof(ShowEchoWarning));
         OnPropertyChanged(nameof(EchoWarningText));
     }
@@ -1871,20 +1908,17 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             _isRebuildingMicrophones = true;
             try
             {
-                Microphones.Clear();
-                foreach (AudioDeviceInfo device in devices)
-                    Microphones.Add(device);
+                // Keep the objects already in the list so the box does not lose its selection.
+                List<AudioDeviceInfo> desired = [.. devices];
+                if (running is not null && !desired.Any(d => d.Id == running.Id))
+                    desired.Insert(0, running);
+                SyncInPlace(Microphones, desired, d => d.Id);
 
                 AudioDeviceInfo? match;
                 if (running is not null)
                 {
                     // The running microphone stays selected and shown even when it left the list.
-                    match = Microphones.FirstOrDefault(d => d.Id == running.Id);
-                    if (match is null)
-                    {
-                        match = running;
-                        Microphones.Insert(0, match);
-                    }
+                    match = Microphones.FirstOrDefault(d => d.Id == running.Id) ?? running;
                 }
                 else if (!string.IsNullOrWhiteSpace(savedId))
                 {
@@ -1964,18 +1998,33 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             _isRebuildingApps = true;
             try
             {
-                Apps.Clear();
-                foreach (AudioAppInfo app in apps)
-                    Apps.Add(app);
+                // Keep the objects already in the list so the box does not lose its selection.
+                List<AudioAppInfo> desired = [.. apps];
+                if (!CanEditSettings && previous is not null && previous.Id == keepId
+                    && !desired.Any(a => a.Id == previous.Id))
+                {
+                    desired.Insert(0, previous);
+                }
+                SyncInPlace(Apps, desired, a => a.Id);
 
                 AudioAppInfo? match = null;
                 if (!string.IsNullOrWhiteSpace(keepId))
                     match = Apps.FirstOrDefault(a => a.Id == keepId);
                 if (match is null && previous is not null && previous.Id == keepId && (apps.Count > 0 || !CanEditSettings))
                 {
-                    match = previous with { IsPlaying = false, Detail = "Not playing audio right now" };
-                    if (apps.Count > 0)
-                        Apps.Insert(0, match);
+                    if (CanEditSettings)
+                    {
+                        match = previous with { IsPlaying = false, Detail = "Not playing audio right now" };
+                        if (Apps.Count > 0)
+                            Apps.Insert(0, match);
+                    }
+                    else
+                    {
+                        // The chosen app keeps its place in the box during a recording.
+                        match = previous;
+                        if (Apps.Count > 0 && !Apps.Contains(previous))
+                            Apps.Insert(0, previous);
+                    }
                 }
                 if (CanEditSettings)
                     match ??= Apps.FirstOrDefault(a => a.IsPlaying);
@@ -1988,7 +2037,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             OnPropertyChanged(nameof(SelectedApp));
             OnPropertyChanged(nameof(HasSelectedApp));
             OnPropertyChanged(nameof(OutputSummary));
-            int playingCount = Apps.Count(a => a.IsPlaying);
+            int playingCount = apps.Count(a => a.IsPlaying);
             AppsStatus = playingCount == 0
                 ? "No apps are playing audio right now. Start playback in an app, then refresh."
                 : playingCount == 1 ? "1 app is playing audio." : $"{playingCount} apps are playing audio.";
@@ -2005,6 +2054,23 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         {
             IsLoadingApps = false;
             RefreshAppsCommand.NotifyCanExecuteChanged();
+        }
+    }
+
+    private static void SyncInPlace<T>(ObservableCollection<T> target, IReadOnlyList<T> desired, Func<T, string> idOf)
+    {
+        HashSet<string> desiredIds = new(desired.Select(idOf), StringComparer.Ordinal);
+        for (int i = target.Count - 1; i >= 0; i--)
+        {
+            if (!desiredIds.Contains(idOf(target[i])))
+                target.RemoveAt(i);
+        }
+        for (int i = 0; i < desired.Count; i++)
+        {
+            string id = idOf(desired[i]);
+            if (target.Any(item => idOf(item) == id))
+                continue;
+            target.Insert(Math.Min(i, target.Count), desired[i]);
         }
     }
 
@@ -2166,7 +2232,10 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             && _systemSourceChoice != SourceChoice.None
             && exception.SourceKind != RecordingSourceKind.Microphone
             && _outputDevice.Kind != OutputDeviceKind.Headphones;
+        _switchOfferFromSilence = false;
+        _switchOfferFromStartFailure = canOffer;
         ShowSwitchToMicrophoneOffer = canOffer;
+        OnPropertyChanged(nameof(CanOfferSwitchInErrorBanner));
         EnsureWindowReachable();
     }
 
@@ -2244,8 +2313,12 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         IsPermissionError = false;
         ShowAudioSettingsLink = false;
         ShowMicrophoneSettingsLink = false;
+        _missingFolderErrorMessage = null;
+        _switchOfferFromSilence = false;
+        _switchOfferFromStartFailure = false;
         ApplySpeakerMode(SpeakerCaptureMode.Microphone);
         ShowSwitchToMicrophoneOffer = false;
+        OnPropertyChanged(nameof(CanOfferSwitchInErrorBanner));
         NoticeMessage = "Switched to microphone mode. Press Start to record speaker output and your voice with one microphone.";
     }
 
@@ -2277,7 +2350,11 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         IsPermissionError = false;
         ShowAudioSettingsLink = false;
         ShowMicrophoneSettingsLink = false;
+        _missingFolderErrorMessage = null;
+        _switchOfferFromSilence = false;
+        _switchOfferFromStartFailure = false;
         ShowSwitchToMicrophoneOffer = false;
+        OnPropertyChanged(nameof(CanOfferSwitchInErrorBanner));
         OnPropertyChanged(nameof(ModeDescription));
     }
 
@@ -2296,7 +2373,11 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         ShowAudioSettingsLink = false;
         ShowMicrophoneSettingsLink = false;
         NoticeMessage = null;
+        _missingFolderErrorMessage = null;
+        _switchOfferFromSilence = false;
+        _switchOfferFromStartFailure = false;
         ShowSwitchToMicrophoneOffer = false;
+        OnPropertyChanged(nameof(CanOfferSwitchInErrorBanner));
     }
 
     // Engine event handlers
@@ -2348,6 +2429,11 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             _lastDiskSpaceMessage = null;
 
             _silenceWarnings.Clear();
+            if (_switchOfferFromSilence)
+            {
+                _switchOfferFromSilence = false;
+                ShowSwitchToMicrophoneOffer = false;
+            }
             _permissionDeniedSources.Clear();
             _microphoneDeliveredSound = false;
             _generalWarningMessage = null;
@@ -2634,6 +2720,18 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         if (failed)
         {
             string failureText = DedupeMessage(result.Error?.Message ?? result.Message ?? "The recording ended with an error.");
+            _switchOfferFromStartFailure = false;
+            OnPropertyChanged(nameof(CanOfferSwitchInErrorBanner));
+            _missingFolderErrorMessage = null;
+            const string missingFolderPrefix = "The save folder is missing: ";
+            if (failureText.StartsWith(missingFolderPrefix, StringComparison.Ordinal))
+            {
+                string folder = failureText[missingFolderPrefix.Length..].Trim().TrimEnd('.');
+                if (string.IsNullOrWhiteSpace(folder))
+                    folder = SaveFolder;
+                failureText = $"The recording stopped because the save folder is no longer available: {folder}. Connect the drive again to recover what was saved.";
+                _missingFolderErrorMessage = failureText;
+            }
             if (result.Error is IOException or UnauthorizedAccessException
                 && !failureText.Contains(SaveFolder, StringComparison.Ordinal))
             {
@@ -2720,7 +2818,10 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         _silenceWarnings.Clear();
         _permissionDeniedSources.Clear();
         _microphoneDeliveredSound = false;
+        _missingFolderErrorMessage = null;
         _switchOfferFromSilence = false;
+        _switchOfferFromStartFailure = false;
+        OnPropertyChanged(nameof(CanOfferSwitchInErrorBanner));
         WarningMessage = null;
         ZeroSignalMessage = null;
         ShowSwitchToMicrophoneOffer = false;
@@ -2772,6 +2873,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(IsFormatEnabled));
         OnPropertyChanged(nameof(IsBitrateEnabled));
         OnPropertyChanged(nameof(CanOfferSwitchToMicrophone));
+        OnPropertyChanged(nameof(CanOfferSwitchInErrorBanner));
         OnPropertyChanged(nameof(ShowEchoWarning));
         RefreshAppsCommand.NotifyCanExecuteChanged();
         SwitchToMicrophoneCommand.NotifyCanExecuteChanged();

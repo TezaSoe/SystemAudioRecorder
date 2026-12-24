@@ -2,16 +2,14 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="SystemAudioRecording.App.AboutWindow"
         Title="{Binding WindowTitle}"
-        Width="520"
-        Height="500"
-        MinWidth="520"
-        MaxWidth="520"
-        MinHeight="500"
-        MaxHeight="500"
+        Width="600"
+        MinWidth="600"
+        MaxWidth="600"
+        SizeToContent="Height"
         CanResize="False"
         WindowStartupLocation="CenterScreen"
         Background="{DynamicResource AppBackground}">
-    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <ScrollViewer x:Name="ContentScroller" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel Margin="20,18,20,20" Spacing="12">
             <StackPanel Spacing="3">
                 <TextBlock Classes="title" Text="{Binding AppName}" />

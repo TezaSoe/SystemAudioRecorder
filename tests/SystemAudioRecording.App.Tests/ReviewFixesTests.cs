@@ -66,11 +66,16 @@ public class ReviewFixesTests
         Assert.True(vm.HasCrashRepairPrompt);
         await vm.RecoverPendingCommand.ExecuteAsync(null);
         Assert.False(vm.HasCrashRepairPrompt);
-        Assert.Contains("Recovered unfinished recording", vm.ResilienceMessage);
+        Assert.Null(vm.ResilienceMessage);
+        Assert.True(vm.HasResult);
+        Assert.StartsWith($"Recovered 1 file to {h.Folder.Path}:", vm.ResultMessage);
+        Assert.Contains("2026-12-17_10-00-00_system", vm.ResultMessage);
+        Assert.Contains(".wav", vm.ResultMessage);
 
         await vm.StartCommand.ExecuteAsync(null);
         await Wait.UntilAsync(() => vm.State == RecordingState.Recording, what: "recording");
         Assert.Null(vm.ResilienceMessage);
+        Assert.Null(vm.ResultMessage);
 
         vm.SetWindowVisible(false);
         int quit = 0;

@@ -132,6 +132,30 @@ public class AboutWindowTests
         Assert.Equal($"Built commit {hash}", BuildInfo.FormatBuildText(null, hash));
     }
 
+    private static Button RepositoryLinkButton(Window window) =>
+        window.GetVisualDescendants().OfType<Button>()
+            .Single(b => b.GetVisualDescendants().OfType<TextBlock>().Any(t => t.Text == AppConstants.RepositoryUrl));
+
+    private static void AssertFitsWithoutScrolling(AboutWindow window)
+    {
+        ScrollViewer scroller = window.GetVisualDescendants().OfType<ScrollViewer>().Single();
+        Assert.True(scroller.Extent.Height <= scroller.Viewport.Height + 0.5,
+            $"content height {scroller.Extent.Height} exceeds viewport {scroller.Viewport.Height}");
+        Assert.Equal(0, scroller.ScrollBarMaximum.Y);
+
+        Button link = RepositoryLinkButton(window);
+        Assert.True(link.IsEffectivelyVisible);
+        Point? topLeft = link.TranslatePoint(new Point(0, 0), window);
+        Point? bottomRight = link.TranslatePoint(new Point(link.Bounds.Width, link.Bounds.Height), window);
+        Assert.NotNull(topLeft);
+        Assert.NotNull(bottomRight);
+        Assert.True(topLeft!.Value.Y >= -0.5, $"link top {topLeft.Value.Y} is above the window");
+        Assert.True(bottomRight!.Value.Y <= window.ClientSize.Height + 0.5,
+            $"link bottom {bottomRight.Value.Y} is below window height {window.ClientSize.Height}");
+        Assert.True(bottomRight.Value.X <= window.ClientSize.Width + 0.5,
+            $"link right {bottomRight.Value.X} is beyond window width {window.ClientSize.Width}");
+    }
+
     [AvaloniaFact]
     public void AboutWindow_HasFixedSize_ShowsContent_AndClosesWithEscape()
     {
@@ -142,9 +166,10 @@ public class AboutWindowTests
         Dispatcher.UIThread.RunJobs();
         try
         {
-            Assert.Equal(520, window.Width);
-            Assert.Equal(500, window.Height);
+            Assert.Equal(600, window.Width);
+            Assert.Equal(SizeToContent.Height, window.SizeToContent);
             Assert.False(window.CanResize);
+            AssertFitsWithoutScrolling(window);
             Assert.True(window.IsVisible);
             Assert.Null(window.Owner);
 
@@ -166,6 +191,29 @@ public class AboutWindowTests
             window.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, null);
             Dispatcher.UIThread.RunJobs();
             Assert.False(window.IsVisible);
+        }
+        finally
+        {
+            if (window.IsVisible)
+                window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public void AboutWindow_ContentFitsWithoutScrolling_WithLongestStatus()
+    {
+        var update = new StubUpdateCheckService();
+        var shell = new RecordingShell();
+        using var controller = new AboutWindowController(update, shell);
+        AboutWindow window = controller.Show();
+        Dispatcher.UIThread.RunJobs();
+        try
+        {
+            AssertFitsWithoutScrolling(window);
+            var viewModel = Assert.IsType<AboutWindowViewModel>(window.DataContext);
+            viewModel.UpdateStatus = "Could not check for updates. Check your connection and try again.";
+            Dispatcher.UIThread.RunJobs();
+            AssertFitsWithoutScrolling(window);
         }
         finally
         {

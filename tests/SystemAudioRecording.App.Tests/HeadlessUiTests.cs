@@ -205,6 +205,25 @@ public class HeadlessUiTests
         Assert.True(combo.IsEffectivelyVisible);
     }
 
+    private static FormatChoice FindFormatChoice(ComboBox combo, Func<FormatChoice, bool> predicate) =>
+        combo.ItemsSource!.Cast<FormatChoice>().First(predicate);
+
+    private static void SelectFormatChoice(ComboBox combo, Func<FormatChoice, bool> predicate)
+    {
+        combo.SelectedItem = FindFormatChoice(combo, predicate);
+        Dispatcher.UIThread.RunJobs();
+    }
+
+    private static void AssertFormatComboShows(ComboBox combo, string expectedLabel)
+    {
+        Dispatcher.UIThread.RunJobs();
+        FormatChoice selected = Assert.IsType<FormatChoice>(combo.SelectedItem);
+        Assert.Equal(expectedLabel, selected.Label);
+        Assert.True(combo.SelectedIndex >= 0);
+        Assert.Contains(selected, combo.ItemsSource!.Cast<FormatChoice>());
+        Assert.True(combo.IsEffectivelyVisible);
+    }
+
     [AvaloniaFact]
     public void FormatAndBitrateComboBoxes_KeepSelectionThroughEveryChange()
     {
@@ -215,33 +234,33 @@ public class HeadlessUiTests
             Assert.Equal(3, combos.Length);
             ComboBox formatCombo = combos[1];
             ComboBox bitrateCombo = combos[2];
-            AssertComboShows<RecordingFormat>(formatCombo, "WAV (lossless) — ~691 MB per hour per file");
+            AssertFormatComboShows(formatCombo, "WAV (lossless) — ~691 MB per hour per file");
             Assert.False(bitrateCombo.IsEffectivelyVisible);
 
-            SelectChoice<RecordingFormat>(formatCombo, c => c.Value == RecordingFormat.Opus);
+            SelectFormatChoice(formatCombo, c => c.Value == RecordingFormat.Opus);
             Assert.Equal(RecordingFormat.Opus, vm.SelectedFormatChoice?.Value);
             Assert.True(bitrateCombo.IsEffectivelyVisible);
-            AssertComboShows<RecordingFormat>(formatCombo, "Opus — ~43 MB per hour per file at 96 kbps");
+            AssertFormatComboShows(formatCombo, "Opus — ~43 MB per hour per file at 96 kbps");
             AssertComboShows<int>(bitrateCombo, "96 kbps — ~43 MB per hour per file");
 
             SelectChoice<int>(bitrateCombo, c => c.Value == 192);
             Assert.Equal(192, vm.SelectedBitrateChoice?.Value);
-            AssertComboShows<RecordingFormat>(formatCombo, "Opus — ~86 MB per hour per file at 192 kbps");
+            AssertFormatComboShows(formatCombo, "Opus — ~86 MB per hour per file at 192 kbps");
             AssertComboShows<int>(bitrateCombo, "192 kbps — ~86 MB per hour per file");
 
-            SelectChoice<RecordingFormat>(formatCombo, c => c.Value == RecordingFormat.Mp3);
+            SelectFormatChoice(formatCombo, c => c.Value == RecordingFormat.Mp3);
             Assert.Equal(RecordingFormat.Mp3, vm.SelectedFormatChoice?.Value);
-            AssertComboShows<RecordingFormat>(formatCombo, "MP3 — ~86 MB per hour per file at 192 kbps");
+            AssertFormatComboShows(formatCombo, "MP3 — ~86 MB per hour per file at 192 kbps");
             AssertComboShows<int>(bitrateCombo, "192 kbps — ~86 MB per hour per file");
 
             SelectChoice<int>(bitrateCombo, c => c.Value == 128);
             Assert.Equal(128, vm.SelectedBitrateChoice?.Value);
-            AssertComboShows<RecordingFormat>(formatCombo, "MP3 — ~58 MB per hour per file at 128 kbps");
+            AssertFormatComboShows(formatCombo, "MP3 — ~58 MB per hour per file at 128 kbps");
             AssertComboShows<int>(bitrateCombo, "128 kbps — ~58 MB per hour per file");
 
-            SelectChoice<RecordingFormat>(formatCombo, c => c.Value == RecordingFormat.Opus);
+            SelectFormatChoice(formatCombo, c => c.Value == RecordingFormat.Opus);
             Assert.Equal(RecordingFormat.Opus, vm.SelectedFormatChoice?.Value);
-            AssertComboShows<RecordingFormat>(formatCombo, "Opus — ~86 MB per hour per file at 192 kbps");
+            AssertFormatComboShows(formatCombo, "Opus — ~86 MB per hour per file at 192 kbps");
             AssertComboShows<int>(bitrateCombo, "192 kbps — ~86 MB per hour per file");
         }
         finally
@@ -462,12 +481,18 @@ public class HeadlessUiTests
             Assert.Equal("mic-b", vm.SelectedMicrophone?.Id);
             Assert.Equal("mic-b", harness.Settings.Stored.DefaultMicrophoneId);
 
+            var freshA = new AudioDeviceInfo("mic-a", "Built-in Microphone", true, true);
+            var freshB = new AudioDeviceInfo("mic-b", "USB Microphone", false, false);
+            harness.Backend.MicrophonesOverride = [freshA, freshB];
             harness.Backend.RaiseDevicesChanged();
             Dispatcher.UIThread.RunJobs();
             Dispatcher.UIThread.RunJobs();
 
             Assert.Equal("mic-b", vm.SelectedMicrophone?.Id);
             Assert.Equal("mic-b", harness.Settings.Stored.DefaultMicrophoneId);
+            Assert.Same(microphoneB, vm.Microphones.Single(m => m.Id == "mic-b"));
+            Assert.Same(microphoneA, vm.Microphones.Single(m => m.Id == "mic-a"));
+            Assert.Contains("USB Microphone", VisibleComboText(combo));
         }
         finally
         {
@@ -505,12 +530,18 @@ public class HeadlessUiTests
             Assert.Equal("app-a", vm.SelectedApp?.Id);
             Assert.Equal("app-a", harness.Settings.Stored.DefaultApplicationId);
 
+            var freshA = new AudioAppInfo("app-a", "Music", "Music", 10, false);
+            var freshB = new AudioAppInfo("app-b", "Podcasts", "Podcasts", 11, true);
+            harness.Backend.AppsOverride = [freshA, freshB];
             harness.Backend.RaiseAppsChanged();
             Dispatcher.UIThread.RunJobs();
             Dispatcher.UIThread.RunJobs();
 
             Assert.Equal("app-a", vm.SelectedApp?.Id);
             Assert.Equal("app-a", harness.Settings.Stored.DefaultApplicationId);
+            Assert.Same(appA, vm.Apps.Single(a => a.Id == "app-a"));
+            Assert.Same(appB, vm.Apps.Single(a => a.Id == "app-b"));
+            Assert.Contains("Music", VisibleComboText(combo));
         }
         finally
         {
@@ -554,5 +585,193 @@ public class HeadlessUiTests
             window.Close();
             harness.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
+    }
+
+    [AvaloniaFact]
+    public async Task MicrophoneBox_KeepsChosenMicrophone_WhileItLeavesAndReturnsDuringRecording_AndFallsBackWhenIdle()
+    {
+        var microphoneA = new AudioDeviceInfo("mic-a", "Built-in Microphone", true, true);
+        var microphoneB = new AudioDeviceInfo("mic-b", "USB Microphone", false, false);
+        (MainWindow window, MainWindowViewModel vm, VmHarness harness) = ShowWindowWithDevices(
+            [microphoneA, microphoneB],
+            new AppSettings
+            {
+                ConsentAcknowledged = true,
+                DefaultMicrophoneId = "mic-b",
+                MicrophoneEnabled = true,
+                SpeakerCaptureMode = SpeakerCaptureMode.SystemAudio,
+            });
+        try
+        {
+            await vm.InitializeAsync();
+            Dispatcher.UIThread.RunJobs();
+            ComboBox combo = window.GetVisualDescendants().OfType<ComboBox>()
+                .First(c => c.IsEffectivelyVisible && ReferenceEquals(c.ItemsSource, vm.Microphones));
+            Assert.Contains("USB Microphone", VisibleComboText(combo));
+
+            await vm.StartCommand.ExecuteAsync(null);
+            await WaitWithUiAsync(() => vm.IsActive, "recording to start");
+            AudioDeviceInfo chosen = vm.SelectedMicrophone!;
+            Assert.Equal("mic-b", chosen.Id);
+
+            harness.Backend.MicrophonesOverride = [microphoneA];
+            harness.Backend.RaiseDevicesChanged();
+            await PumpUiAsync();
+            Assert.Equal("mic-b", vm.SelectedMicrophone?.Id);
+            Assert.Same(chosen, vm.SelectedMicrophone);
+            Assert.Contains("USB Microphone", VisibleComboText(combo));
+
+            harness.Backend.MicrophonesOverride = [microphoneA, microphoneB];
+            harness.Backend.RaiseDevicesChanged();
+            await PumpUiAsync();
+            Assert.Equal("mic-b", vm.SelectedMicrophone?.Id);
+            Assert.Same(chosen, vm.SelectedMicrophone);
+            Assert.Contains("USB Microphone", VisibleComboText(combo));
+
+            await vm.StopCommand.ExecuteAsync(null);
+            await WaitWithUiAsync(() => !vm.IsActive, "recording to stop");
+
+            harness.Backend.MicrophonesOverride = [microphoneA];
+            harness.Backend.RaiseDevicesChanged();
+            await PumpUiAsync();
+            Assert.Equal("mic-a", vm.SelectedMicrophone?.Id);
+            Assert.Contains("Built-in Microphone", VisibleComboText(combo));
+
+            harness.Backend.MicrophonesOverride = [microphoneA, microphoneB];
+            harness.Backend.RaiseDevicesChanged();
+            await PumpUiAsync();
+            Assert.Equal("mic-b", vm.SelectedMicrophone?.Id);
+            Assert.Contains("USB Microphone", VisibleComboText(combo));
+        }
+        finally
+        {
+            window.Close();
+            harness.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task AppBox_KeepsChosenApp_WhenItStopsPlayingDuringRecording_AndBackAfterwards()
+    {
+        var appA = new AudioAppInfo("app-a", "Music", "Music", 10, false);
+        var appB = new AudioAppInfo("app-b", "Podcasts", "Podcasts", 11, true);
+        (MainWindow window, MainWindowViewModel vm, VmHarness harness) = ShowWindowWithDevices(
+            [],
+            new AppSettings
+            {
+                ConsentAcknowledged = true,
+                DefaultScope = CaptureScope.Application,
+                DefaultApplicationId = "app-b",
+            });
+        harness.Backend.AppsOverride = [appA, appB];
+        try
+        {
+            await vm.InitializeAsync();
+            vm.IsScopeApplicationSelected = true;
+            await vm.RefreshAppsAsync();
+            Dispatcher.UIThread.RunJobs();
+            ComboBox combo = window.GetVisualDescendants().OfType<ComboBox>()
+                .First(c => c.IsEffectivelyVisible && ReferenceEquals(c.ItemsSource, vm.Apps));
+            Assert.Contains("Podcasts", VisibleComboText(combo));
+
+            await vm.StartCommand.ExecuteAsync(null);
+            await WaitWithUiAsync(() => vm.IsActive, "recording to start");
+            Assert.Equal("app-b", vm.SelectedApp?.Id);
+
+            harness.Backend.AppsOverride = [appA];
+            harness.Backend.RaiseAppsChanged();
+            await PumpUiAsync();
+            Assert.Equal("app-b", vm.SelectedApp?.Id);
+            Assert.Same(appB, vm.SelectedApp);
+            Assert.Same(appB, vm.Apps.Single(a => a.Id == "app-b"));
+            Assert.Contains("Podcasts", VisibleComboText(combo));
+
+            harness.Backend.AppsOverride = [new AudioAppInfo("app-a", "Music", "Music", 10, false), new AudioAppInfo("app-b", "Podcasts", "Podcasts", 11, true)];
+            harness.Backend.RaiseAppsChanged();
+            await PumpUiAsync();
+            Assert.Equal("app-b", vm.SelectedApp?.Id);
+            Assert.Same(appB, vm.Apps.Single(a => a.Id == "app-b"));
+            Assert.Contains("Podcasts", VisibleComboText(combo));
+
+            await vm.StopCommand.ExecuteAsync(null);
+            await WaitWithUiAsync(() => !vm.IsActive, "recording to stop");
+        }
+        finally
+        {
+            window.Close();
+            harness.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task ConverterPage_ShowsQualityNoteAndHeading_AsVisibleText()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "sar-ui-conv-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            string mp3 = Path.Combine(folder, "music.mp3");
+            File.WriteAllText(mp3, "audio");
+            (MainWindow window, MainWindowViewModel vm, VmHarness harness) = ShowWindowWithDevices(
+                [],
+                new AppSettings { ConsentAcknowledged = true });
+            try
+            {
+                await vm.InitializeAsync();
+                vm.OpenConverterWithFiles([mp3]);
+                vm.Converter.SelectedTargetFormat = vm.Converter.TargetFormatChoices.Single(c => c.Value == RecordingFormat.Wav);
+                Dispatcher.UIThread.RunJobs();
+
+                Assert.True(HasVisibleText(window, "Convert recordings to WAV, MP3 or Opus"));
+                Assert.True(HasVisibleText(window, "Converting MP3 or Opus to WAV does not restore lost quality. The file only gets larger."));
+
+                vm.Converter.SelectedTargetFormat = vm.Converter.TargetFormatChoices.Single(c => c.Value == RecordingFormat.Opus);
+                Dispatcher.UIThread.RunJobs();
+
+                Assert.False(HasVisibleText(window, "Converting MP3 or Opus to WAV does not restore lost quality. The file only gets larger."));
+                Assert.True(HasVisibleText(window, "Converting a compressed file again lowers the quality a little."));
+            }
+            finally
+            {
+                window.Close();
+                await harness.DisposeAsync();
+            }
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    private static bool HasVisibleText(Window window, string text) =>
+        window.GetVisualDescendants().OfType<TextBlock>().Any(t => t.IsEffectivelyVisible && t.Text?.Contains(text, StringComparison.Ordinal) == true);
+
+    private static string VisibleComboText(ComboBox combo)
+    {
+        Dispatcher.UIThread.RunJobs();
+        return string.Join(" ", combo.GetVisualDescendants().OfType<TextBlock>()
+            .Where(t => t.IsEffectivelyVisible && !string.IsNullOrWhiteSpace(t.Text))
+            .Select(t => t.Text!.Trim()));
+    }
+
+    private static async Task PumpUiAsync(int rounds = 6)
+    {
+        for (int i = 0; i < rounds; i++)
+        {
+            Dispatcher.UIThread.RunJobs();
+            await Task.Delay(15);
+        }
+        Dispatcher.UIThread.RunJobs();
+    }
+
+    private static async Task WaitWithUiAsync(Func<bool> condition, string what)
+    {
+        for (int i = 0; i < 400 && !condition(); i++)
+        {
+            Dispatcher.UIThread.RunJobs();
+            await Task.Delay(10);
+        }
+        Dispatcher.UIThread.RunJobs();
+        Assert.True(condition(), $"Timed out waiting for {what}");
     }
 }

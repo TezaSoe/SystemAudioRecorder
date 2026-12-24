@@ -33,7 +33,7 @@
             </StackPanel>
         </Border>
 
-        <ScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Disabled">
+        <ScrollViewer x:Name="PageScrollViewer" Grid.Row="2" HorizontalScrollBarVisibility="Disabled">
             <StackPanel MaxWidth="940" Margin="20,16,20,96" Spacing="14">
 
                 <Border Classes="banner info" IsVisible="{Binding !IsBackendSupported}">
@@ -50,7 +50,7 @@
                             <Button Content="Open System Settings › Screen &amp; System Audio" Command="{Binding OpenAudioSettingsCommand}" IsVisible="{Binding ShowAudioSettingsLink}" />
                             <Button Content="Open System Settings › Microphone" Command="{Binding OpenMicrophoneSettingsCommand}" IsVisible="{Binding ShowMicrophoneSettingsLink}" />
                         </StackPanel>
-                        <Button Classes="primary" Content="{Binding SwitchToMicrophoneLabel}" Command="{Binding SwitchToMicrophoneCommand}" IsVisible="{Binding CanOfferSwitchToMicrophone}" HorizontalAlignment="Left" />
+                        <Button Classes="primary" Content="{Binding SwitchToMicrophoneLabel}" Command="{Binding SwitchToMicrophoneCommand}" IsVisible="{Binding CanOfferSwitchInErrorBanner}" HorizontalAlignment="Left" />
                         <Button Classes="primary" Content="Change folder…" Command="{Binding ChooseSaveFolderCommand}" IsVisible="{Binding ShowChangeSaveFolderAction}" HorizontalAlignment="Left" />
                         <Button Content="Dismiss" Command="{Binding DismissErrorCommand}" HorizontalAlignment="Left" />
                     </StackPanel>
@@ -121,6 +121,36 @@
                 </Border>
 
                 <StackPanel Spacing="14" IsVisible="{Binding IsRecordPage}">
+                    <Border Classes="card" IsVisible="{Binding IsActive}">
+                        <StackPanel Spacing="12">
+                            <TextBlock Classes="section-title" Text="RECORDING" />
+
+                            <ItemsControl ItemsSource="{Binding Tracks}" IsVisible="{Binding HasTracks}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <StackPanel Spacing="10" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <StackPanel Spacing="4">
+                                            <Grid ColumnDefinitions="*,Auto">
+                                                <TextBlock Text="{Binding DisplayName}" FontWeight="Medium" TextTrimming="CharacterEllipsis" />
+                                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                                                    <TextBlock Classes="muted" Text="Silent" Foreground="{DynamicResource WarningBorder}" IsVisible="{Binding IsSilent}" />
+                                                    <TextBlock Classes="muted" Text="No signal" IsVisible="{Binding ZeroSignal}" FontWeight="SemiBold" />
+                                                    <TextBlock Classes="muted" Text="Fault" IsVisible="{Binding HasFault}" FontWeight="SemiBold" />
+                                                </StackPanel>
+                                            </Grid>
+                                            <ProgressBar Classes="meter" Value="{Binding Level}" />
+                                            <TextBlock Classes="muted" Text="{Binding FaultText}" IsVisible="{Binding HasFault}" />
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </Border>
+
                     <Border Classes="card">
                         <StackPanel Spacing="10">
                             <TextBlock Classes="section-title" Text="AUDIO SOURCE" />
@@ -264,36 +294,6 @@
                             </Border>
                         </StackPanel>
                     </Border>
-
-                    <Border Classes="card">
-                        <StackPanel Spacing="12">
-                            <TextBlock Classes="section-title" Text="RECORDING" />
-
-                            <ItemsControl ItemsSource="{Binding Tracks}" IsVisible="{Binding HasTracks}">
-                                <ItemsControl.ItemsPanel>
-                                    <ItemsPanelTemplate>
-                                        <StackPanel Spacing="10" />
-                                    </ItemsPanelTemplate>
-                                </ItemsControl.ItemsPanel>
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate>
-                                        <StackPanel Spacing="4">
-                                            <Grid ColumnDefinitions="*,Auto">
-                                                <TextBlock Text="{Binding DisplayName}" FontWeight="Medium" TextTrimming="CharacterEllipsis" />
-                                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
-                                                    <TextBlock Classes="muted" Text="Silent" Foreground="{DynamicResource WarningBorder}" IsVisible="{Binding IsSilent}" />
-                                                    <TextBlock Classes="muted" Text="No signal" IsVisible="{Binding ZeroSignal}" FontWeight="SemiBold" />
-                                                    <TextBlock Classes="muted" Text="Fault" IsVisible="{Binding HasFault}" FontWeight="SemiBold" />
-                                                </StackPanel>
-                                            </Grid>
-                                            <ProgressBar Classes="meter" Value="{Binding Level}" />
-                                            <TextBlock Classes="muted" Text="{Binding FaultText}" IsVisible="{Binding HasFault}" />
-                                        </StackPanel>
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
-                        </StackPanel>
-                    </Border>
                 </StackPanel>
 
                 <StackPanel Spacing="14" IsVisible="{Binding IsRecordingsPage}">
@@ -309,6 +309,22 @@
                                     <Button Classes="primary" Content="{Binding ConvertSelectedLabel}" Command="{Binding ConvertSelectedCommand}" IsEnabled="{Binding HasSelectedRecordings}" />
                                 </StackPanel>
                             </Grid>
+
+                            <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding HasRecordings}">
+                                <Button Content="Play" Command="{Binding PlayRecordingCommand}" />
+                                <Button Content="Open folder" Command="{Binding OpenRecordingFolderCommand}" />
+                                <Button Content="Rename" Command="{Binding StartRenameCommand}" />
+                                <Button Classes="danger" Content="Delete" Command="{Binding RequestDeleteCommand}" />
+                            </StackPanel>
+
+                            <StackPanel Spacing="8" IsVisible="{Binding IsRenameVisible}">
+                                <TextBlock Classes="label" Text="New file name" />
+                                <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                                    <TextBox Text="{Binding RenameText}" />
+                                    <Button Grid.Column="1" Classes="primary" Content="Rename" Command="{Binding ConfirmRenameCommand}" />
+                                    <Button Grid.Column="2" Content="Cancel" Command="{Binding CancelRenameCommand}" />
+                                </Grid>
+                            </StackPanel>
 
                             <Border Classes="banner warning" IsVisible="{Binding HasRecordingsMessage}">
                                 <TextBlock Text="{Binding RecordingsMessage}" TextWrapping="Wrap" />
@@ -345,39 +361,6 @@
                             </ListBox>
                         </StackPanel>
                     </Border>
-
-                    <Border Classes="card" IsVisible="{Binding HasRecordings}">
-                        <StackPanel Spacing="10">
-                            <TextBlock Classes="section-title" Text="SELECTED RECORDING" />
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Button Content="Play" Command="{Binding PlayRecordingCommand}" />
-                                <Button Content="Open folder" Command="{Binding OpenRecordingFolderCommand}" />
-                                <Button Content="Rename" Command="{Binding StartRenameCommand}" />
-                                <Button Classes="danger" Content="Delete" Command="{Binding RequestDeleteCommand}" />
-                            </StackPanel>
-
-                            <StackPanel Spacing="8" IsVisible="{Binding IsRenameVisible}">
-                                <TextBlock Classes="label" Text="New file name" />
-                                <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
-                                    <TextBox Text="{Binding RenameText}" />
-                                    <Button Grid.Column="1" Classes="primary" Content="Rename" Command="{Binding ConfirmRenameCommand}" />
-                                    <Button Grid.Column="2" Content="Cancel" Command="{Binding CancelRenameCommand}" />
-                                </Grid>
-                            </StackPanel>
-
-                            <Border Classes="banner warning" IsVisible="{Binding IsDeleteConfirmationVisible}">
-                                <StackPanel Spacing="8">
-                                    <TextBlock TextWrapping="Wrap">
-                                        <Run Text="Delete " /><Run Text="{Binding PendingDeleteFileName}" FontWeight="SemiBold" /><Run Text="? This cannot be undone." />
-                                    </TextBlock>
-                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Button Classes="danger" Content="Delete recording" Command="{Binding ConfirmDeleteCommand}" />
-                                        <Button Content="Cancel" Command="{Binding CancelDeleteCommand}" />
-                                    </StackPanel>
-                                </StackPanel>
-                            </Border>
-                        </StackPanel>
-                    </Border>
                 </StackPanel>
 
                 <StackPanel Spacing="14" IsVisible="{Binding IsConverterPage}">
@@ -385,7 +368,7 @@
                         <StackPanel Spacing="12">
                             <StackPanel Spacing="2">
                                 <TextBlock Classes="section-title" Text="CONVERTER" />
-                                <TextBlock Classes="muted" TextWrapping="Wrap" Text="Convert recordings to MP3 or Opus. Drag audio files onto this window, use Add files, or pick recordings on the Recordings page and choose Convert selected." />
+                                <TextBlock Classes="muted" TextWrapping="Wrap" Text="Convert recordings to WAV, MP3 or Opus. Drag audio files onto this window, use Add files, or pick recordings on the Recordings page and choose Convert selected." />
                             </StackPanel>
 
                             <Border Classes="banner info" IsVisible="{Binding Converter.HasNoItems}">
@@ -417,6 +400,7 @@
                                 </ComboBox>
                             </Grid>
                             <TextBlock Classes="muted" Text="{Binding Converter.OutputFolderSummary}" />
+                            <TextBlock Classes="muted" TextWrapping="Wrap" Text="{Binding Converter.QualityNote}" IsVisible="{Binding Converter.HasQualityNote}" />
 
                             <StackPanel Spacing="6">
                                 <TextBlock Classes="label" Text="Output folder" />
@@ -518,6 +502,20 @@
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <Button Classes="danger" Content="Stop and delete recording" Command="{Binding ConfirmDiscardCommand}" />
                         <Button Content="Cancel" Command="{Binding CancelDiscardCommand}" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+        </Border>
+
+        <Border Grid.RowSpan="3" Background="#99000000" IsVisible="{Binding IsDeleteConfirmationVisible}" Padding="24" ZIndex="20">
+            <Border Classes="card" MaxWidth="520" VerticalAlignment="Center" HorizontalAlignment="Center" Padding="26,22">
+                <StackPanel Spacing="12">
+                    <TextBlock FontSize="18" FontWeight="SemiBold" Text="{Binding PendingDeleteHeading}" />
+                    <TextBlock TextWrapping="Wrap" Text="{Binding PendingDeleteFileName}" />
+                    <TextBlock TextWrapping="Wrap" Text="This cannot be undone." />
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="ConfirmDeleteButton" Classes="danger" Content="Delete" Command="{Binding ConfirmDeleteCommand}" />
+                        <Button x:Name="CancelDeleteButton" Content="Cancel" Command="{Binding CancelDeleteCommand}" />
                     </StackPanel>
                 </StackPanel>
             </Border>

@@ -19,6 +19,7 @@ public sealed class ConverterViewModel : ObservableObject
     private readonly IAppShell _shell;
     private readonly IUiDispatcher _dispatcher;
     private RecordingFormat _targetFormat = RecordingFormat.Mp3;
+    private RecordingFormat? _bitrateChoicesFormat;
     private int _bitrateKbps = 192;
     private string _outputFolder;
     private bool _isConverting;
@@ -43,8 +44,6 @@ public sealed class ConverterViewModel : ObservableObject
             new Choice<RecordingFormat>(RecordingFormat.Mp3, "MP3"),
             new Choice<RecordingFormat>(RecordingFormat.Opus, "Opus"),
         ];
-        BitrateChoices = [];
-
         AddFilesCommand = new AsyncRelayCommand(AddFilesFromPickerAsync);
         ChooseOutputFolderCommand = new AsyncRelayCommand(ChooseOutputFolderAsync);
         StartCommand = new AsyncRelayCommand(StartAsync, () => CanStart);
@@ -61,7 +60,7 @@ public sealed class ConverterViewModel : ObservableObject
 
     public IReadOnlyList<Choice<RecordingFormat>> TargetFormatChoices { get; }
 
-    public IReadOnlyList<Choice<int>> BitrateChoices { get; private set; }
+    public ObservableCollection<Choice<int>> BitrateChoices { get; } = [];
 
     public IAsyncRelayCommand AddFilesCommand { get; }
 
@@ -83,6 +82,8 @@ public sealed class ConverterViewModel : ObservableObject
             OnPropertyChanged();
             OnPropertyChanged(nameof(IsBitrateEnabled));
             OnPropertyChanged(nameof(OutputFolderSummary));
+            OnPropertyChanged(nameof(QualityNote));
+            OnPropertyChanged(nameof(HasQualityNote));
         }
     }
 
@@ -159,6 +160,22 @@ public sealed class ConverterViewModel : ObservableObject
 
     public bool HasSummaryMessage => !string.IsNullOrWhiteSpace(_summaryMessage);
 
+    public string? QualityNote
+    {
+        get
+        {
+            bool hasPendingCompressed = Items.Any(i => i.State == ConversionItemState.Pending
+                && AudioCodecFactory.DetectFormat(i.SourcePath) is RecordingFormat.Mp3 or RecordingFormat.Opus);
+            if (!hasPendingCompressed)
+                return null;
+            return _targetFormat == RecordingFormat.Wav
+                ? "Converting MP3 or Opus to WAV does not restore lost quality. The file only gets larger."
+                : "Converting a compressed file again lowers the quality a little.";
+        }
+    }
+
+    public bool HasQualityNote => QualityNote is not null;
+
     public void SetDefaultOutputFolder(string folder)
     {
         if (!string.IsNullOrWhiteSpace(folder))
@@ -191,7 +208,10 @@ public sealed class ConverterViewModel : ObservableObject
         }
 
         if (added)
+        {
+            SummaryMessage = null;
             NotifyItemsChanged();
+        }
         return added;
     }
 
@@ -310,6 +330,7 @@ public sealed class ConverterViewModel : ObservableObject
             return;
         foreach (ConversionItemViewModel item in Items.Where(i => i.State is ConversionItemState.Succeeded or ConversionItemState.Failed or ConversionItemState.Cancelled).ToList())
             Items.Remove(item);
+        SummaryMessage = null;
         NotifyItemsChanged();
     }
 
@@ -318,22 +339,26 @@ public sealed class ConverterViewModel : ObservableObject
         OnPropertyChanged(nameof(HasItems));
         OnPropertyChanged(nameof(HasNoItems));
         OnPropertyChanged(nameof(CanStart));
+        OnPropertyChanged(nameof(QualityNote));
+        OnPropertyChanged(nameof(HasQualityNote));
         StartCommand.NotifyCanExecuteChanged();
         ClearCompletedCommand.NotifyCanExecuteChanged();
     }
 
     private void UpdateBitrateChoices()
     {
-        IReadOnlyList<int> values = _targetFormat switch
+        if (_targetFormat is not (RecordingFormat.Mp3 or RecordingFormat.Opus))
+            return;
+        if (_bitrateChoicesFormat != _targetFormat)
         {
-            RecordingFormat.Opus => OpusBitrates,
-            RecordingFormat.Mp3 => Mp3Bitrates,
-            _ => Mp3Bitrates,
-        };
-        if (_targetFormat != RecordingFormat.Wav && !values.Contains(_bitrateKbps))
-            _bitrateKbps = values[values.Count / 2];
-        BitrateChoices = values.Select(v => new Choice<int>(v, $"{v} kbps")).ToList();
-        OnPropertyChanged(nameof(BitrateChoices));
+            IReadOnlyList<int> values = _targetFormat == RecordingFormat.Opus ? OpusBitrates : Mp3Bitrates;
+            if (!values.Contains(_bitrateKbps))
+                _bitrateKbps = values[values.Count / 2];
+            BitrateChoices.Clear();
+            foreach (int v in values)
+                BitrateChoices.Add(new Choice<int>(v, $"{v} kbps"));
+            _bitrateChoicesFormat = _targetFormat;
+        }
         OnPropertyChanged(nameof(SelectedBitrate));
     }
 

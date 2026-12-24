@@ -162,7 +162,9 @@ Console or TextEdit after reproducing a problem.
    microphone such as a USB or Bluetooth microphone. Unplug or disconnect that microphone while
    recording. Expected: the recording does not stop; the app falls back to the default input
    device (built-in microphone), shows a notice, and the saved file contains audio again once it
-   connects. Reconnecting the original microphone does not end the recording.
+   connects. The microphone level meter names the microphone in use (the built-in microphone)
+   while the selected one is away, and shows the selected microphone's name again when it
+   returns. Reconnecting the original microphone does not end the recording.
 4. **A4 — Hardened tap callback.** Record system audio while switching output devices and while
    quitting the recorded app. Expected: no crash; recording continues until Stop. The native
    AddressSanitizer test runs in CI on macOS (step in the CI workflow); report any sanitizer
@@ -201,7 +203,10 @@ Console or TextEdit after reproducing a problem.
    choice, a newly connected default microphone does not replace the current selection while it is
    still in the list. After Stop, the lists settle on the new defaults. Unplug the selected
    microphone: the notice names the microphone that will be used instead, both while idle and
-   after Start, and the saved choice is kept. Plug it back in: the saved microphone returns.
+   after Start, and the saved choice is kept. Plug it back in: the saved microphone returns. While a
+   recording runs, the Microphone box and the App box keep showing the chosen device or app —
+   never the placeholder — when it leaves the list and when it returns; while idle the Microphone
+   box falls back to the default microphone as before.
 4. **B4 — Silent microphone hint.** Record microphone mode with the selected microphone being the
    built-in microphone and the lid closed (or input muted): the "No microphone signal for 2 seconds"
    warning appears only after about two seconds. With an external microphone silent, it does not
@@ -270,11 +275,13 @@ Console or TextEdit after reproducing a problem.
 ## 12d. About window
 
 1. **Open while idle.** Choose "About System Audio Recorder" in the app menu (or the button on the
-   Settings page). Expected: a small window 520×500 titled "About System Audio Recorder" shows the
-   app name, `Version 1.0.0`, `Built <yyyy-MM-dd> · commit <short hash>`, `.NET <version> ·
-   Avalonia <version>`, `License: MIT`, an **Updates** card with **Check now** and **Open release
-   page**, an **ABOUT** card, and a clickable repository link
-   `https://github.com/TezaSoe/SystemAudioRecorder`. Closing it leaves the main window as it was.
+   Settings page). Expected: a small window 600 wide, as tall as its content, titled "About System
+   Audio Recorder" shows the app name, `Version 1.0.0`, `Built <yyyy-MM-dd> · commit <short hash>`,
+   `.NET <version> · Avalonia <version>`, `License: MIT`, an **Updates** card with **Check now**
+   and **Open release page**, an **ABOUT** card, and a clickable repository link
+   `https://github.com/TezaSoe/SystemAudioRecorder`. All of it is visible without scrolling, also
+   after a status line appears below the buttons; only on a very small screen the window stops at
+   the screen edge and scrolls. Closing it leaves the main window as it was.
 2. **While recording.** Start a recording and open About from the app menu. Expected: the About
    window opens and the recording keeps running and unchanged. Opening About again brings the same
    window forward instead of opening a second one.
@@ -306,9 +313,11 @@ setting under Settings is still the folder you chose.
    it, quit, launch again) and check the Tracks box is filled. Then use "Stop and switch to
    microphone mode" while recording and switch between system audio and microphone several times.
    The Tracks box is filled and selected every time.
-3. **Format and bitrate boxes.** With microphone mode on, change Format and Bitrate through the
-   drop-downs: WAV -> Opus -> another bitrate -> MP3 -> another bitrate -> Opus. After each change
-   both boxes still show a selected value, and the size hint matches the format and bitrate shown.
+3. **Format and bitrate boxes.** On the Record page with microphone mode on, change Format and
+   Bitrate through the drop-downs with the mouse, repeating and going back and forth:
+   WAV -> Opus -> another bitrate -> MP3 -> another bitrate -> Opus. After every change both boxes
+   still show the chosen value (never blank), the size hint matches the format and bitrate shown,
+   and the OUTPUT line below (for example "Opus 192 kbps") matches too.
 
 ### Free disk space line (point 9)
 
@@ -354,10 +363,49 @@ setting under Settings is still the folder you chose.
    the new folder.
 5. **Drive removed during a recording (test recordings only).** Start a short test recording to
    the USB drive and, while it is recording, unplug the drive. Expected: the app does not crash or
-   hang, leaves the recording state and shows an error that names the save folder. Connect the
-   drive again with the Record page visible: wait about 5 seconds and accept the repair offer; if
-   no offer appears, restart the app. The part of the recording the file system kept is recovered.
-   If the drive lost the files, the app simply reports that nothing could be repaired.
+   hang, leaves the recording state, and the red banner says
+   `The recording stopped because the save folder is no longer available: <path>. Connect the
+   drive again to recover what was saved.` There is no "Switch to microphone mode" button in that
+   banner. Connect the drive again with the Record page visible: within about 5 seconds the red
+   banner disappears by itself, the free-space line returns and the yellow repair offer appears
+   (if no offer appears, restart the app). Accept the repair: expected — a green banner like
+   `Recovered 2 files to <path>:` lists the recovered files with an **Open folder** button, the
+   state text next to the buttons reads **Ready**, and the yellow notice in the OUTPUT card stays
+   as it was. If some repair steps failed, a warning banner stays and names them. The part of the
+   recording the file system kept is recovered; if the drive lost the files, the app reports that
+   nothing could be repaired.
+
+## 12f. PR #30 Mac check retest (record card, delete dialog, converter notes, recorder meter)
+
+1. **Recording card and scroll (Record page).** With the HIGHEST card in the window, the
+   **RECORDING** card is the first card on the Record page and is hidden while idle. Start a
+   recording while the page is scrolled all the way down (for example with a warning or low-disk
+   box showing): expected — the page jumps to the top at once, the RECORDING card appears there
+   with the level meters above its controls. Pause and resume: the page does not jump again.
+   Stop: the card disappears and the page stays usable.
+2. **Delete recordings from a long list.** With 30 or more recordings on the Recordings page,
+   press **Delete** for one recording and then for two checked recordings. Expected: the question
+   appears in a centered dialog over the dimmed page ("Delete this recording?" with the name, or
+   "Delete these recordings?" with up to five names and "N more"), the Play / Open folder / Rename
+   / Delete buttons and the Rename field sit above the list, **Cancel** has focus, Esc cancels,
+   Enter only confirms while **Delete** in the dialog has focus. Cancel deletes nothing.
+3. **Converter heading and quality note.** Open **Convert** and add one WAV file, one MP3 file and
+   one Opus file (WAV only first): the heading reads "Convert recordings to WAV, MP3 or Opus…".
+   With only WAV files there is no note under the format line for MP3, Opus or WAV. Add an MP3 or
+   Opus file: for MP3 or Opus target the note says "Converting a compressed file again lowers the
+   quality a little."; for WAV target it says "Converting MP3 or Opus to WAV does not restore lost
+   quality. The file only gets larger." The note appears as soon as one compressed file is in the
+   list and disappears when only WAV files remain or those files finish converting; changing the
+   target format updates it at once.
+4. **Converter summary clears.** Convert one file; the summary line says "1 converted." Add
+   another file: the summary disappears. Convert it, then press **Clear finished**: the summary
+   disappears with the rows.
+5. **Silence warning offer gone when the recording ends.** Record system audio with nothing
+   playing until the "No audio has been detected" warning and its **Stop and switch to microphone
+   mode** button appear, then press **Stop**. Expected: the offer is gone (it does not stay in
+   the next error banner). Start recording and pull out the USB save drive as in 12e step 5: the
+   error banner has no switch button. Start a system-audio recording when capture cannot start:
+   the offer is still shown there until **Dismiss**.
 
 ## 13. What to report
 

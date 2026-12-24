@@ -332,6 +332,61 @@ public class MainWindowViewModelTests
     }
 
     [Fact]
+    public async Task SilenceOffer_NotShownInErrorBanner_AndClearedWhenRecordingEndsNormally()
+    {
+        await using VmHarness h = await SilentHarnessAsync(microphoneEnabled: false, OutputDeviceKind.Speakers);
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => vm.CanOfferSwitchToMicrophone, what: "silence switch offer");
+        Assert.True(vm.ShowSwitchToMicrophoneOffer);
+        Assert.False(vm.CanOfferSwitchInErrorBanner);
+
+        await StopAndWaitAsync(h);
+
+        Assert.False(vm.ShowSwitchToMicrophoneOffer);
+        Assert.False(vm.CanOfferSwitchToMicrophone);
+        Assert.False(vm.CanOfferSwitchInErrorBanner);
+    }
+
+    [Fact]
+    public async Task SwitchOffer_ShownInErrorBanner_OnlyAfterFailedSystemAudioStart()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        h.Probe.Device = new OutputDeviceInfo("Test Speakers", OutputDeviceKind.Speakers);
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+        h.Backend.NextCreateFailure = new CaptureUnavailableException("System audio capture is unavailable right now.");
+
+        await vm.StartCommand.ExecuteAsync(null);
+
+        Assert.NotNull(vm.ErrorMessage);
+        Assert.True(vm.ShowSwitchToMicrophoneOffer);
+        Assert.True(vm.CanOfferSwitchInErrorBanner);
+
+        vm.DismissErrorCommand.Execute(null);
+        Assert.False(vm.ShowSwitchToMicrophoneOffer);
+        Assert.False(vm.CanOfferSwitchInErrorBanner);
+    }
+
+    [Fact]
+    public async Task MicrophoneMeter_FollowsCurrentDeviceName_WhenTheDeviceChanges()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        await h.ViewModel.InitializeAsync();
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => h.ViewModel.Tracks.Any(t => t.Key == "microphone"), what: "microphone meter");
+        TrackLevelViewModel track = h.ViewModel.Tracks.Single(t => t.Key == "microphone");
+        FakeAudioSource microphoneSource = h.Backend.CreatedSources.Last(s => s.Kind == RecordingSourceKind.Microphone);
+
+        microphoneSource.SimulateMicrophoneFallback("Built-in Microphone", isBuiltIn: true);
+        await Wait.UntilAsync(() => track.DisplayName == "Built-in Microphone", what: "meter to show the built-in microphone");
+
+        microphoneSource.SimulateMicrophoneFallback("Tay Zar's AirPods Pro", isBuiltIn: false);
+        await Wait.UntilAsync(() => track.DisplayName == "Tay Zar's AirPods Pro", what: "meter to show the AirPods again");
+    }
+
+    [Fact]
     public async Task Start_ClearsPreviousNotice()
     {
         await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
@@ -1104,7 +1159,9 @@ public class MainWindowViewModelTests
 
         await vm.RecoverPendingCommand.ExecuteAsync(null);
         Assert.False(vm.HasCrashRepairPrompt);
-        Assert.NotNull(vm.ResilienceMessage);
+        Assert.Null(vm.ResilienceMessage);
+        Assert.True(vm.HasResult);
+        Assert.StartsWith($"Recovered 1 file to {h.Folder.Path}:", vm.ResultMessage);
         Assert.True(vm.HasRecoveryConversionOffer);
         Assert.Contains("Opus", vm.RecoveryConversionOfferMessage);
         Assert.Contains("96", vm.RecoveryConversionOfferMessage);
@@ -1605,8 +1662,10 @@ public class MainWindowViewModelTests
         Assert.Contains(remaining, p => p.Manifest.Id == activeManifestId);
         Assert.DoesNotContain(remaining, p => p.Manifest.Id == "crashed-before");
         Assert.Equal(RecordingState.Recording, vm.State);
-        Assert.NotNull(vm.ResilienceMessage);
-        Assert.DoesNotContain("Some steps reported", vm.ResilienceMessage);
+        Assert.Null(vm.ResilienceMessage);
+        Assert.True(vm.HasResult);
+        Assert.StartsWith($"Recovered 1 file to {h.Folder.Path}:", vm.ResultMessage);
+        Assert.DoesNotContain("Some steps reported", vm.ResultMessage);
 
         await StopAndWaitAsync(h);
     }

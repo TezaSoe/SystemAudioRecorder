@@ -174,14 +174,20 @@ public class SaveFolderAvailabilityTests
         await vm.StopCommand.ExecuteAsync(null);
         await Wait.UntilAsync(() => !vm.IsActive, what: "recording to leave active state after drive removal");
 
-        Assert.NotNull(vm.ErrorMessage);
-        Assert.Contains(folder, vm.ErrorMessage, StringComparison.Ordinal);
+        Assert.Equal(
+            $"The recording stopped because the save folder is no longer available: {folder}. Connect the drive again to recover what was saved.",
+            vm.ErrorMessage);
+        Assert.False(vm.ShowSwitchToMicrophoneOffer);
+        Assert.False(vm.CanOfferSwitchInErrorBanner);
+        Assert.Equal("Stopped with an error", vm.StateText);
 
         File.Delete(folder);
         Directory.Move(moved, folder);
         time.Advance(TimeSpan.FromSeconds(5));
         await vm.DiskSpaceRefreshTask;
         Assert.False(vm.ShowSaveFolderMissingNotice);
+        Assert.False(vm.HasError);
+        Assert.Null(vm.ErrorMessage);
         await Wait.UntilAsync(() => vm.HasCrashRepairPrompt, what: "unfinished recording offered for repair after drive returns");
 
         await vm.RecoverPendingCommand.ExecuteAsync(null);
@@ -194,6 +200,55 @@ public class SaveFolderAvailabilityTests
             Assert.True(File.Exists(repairedPath), repairedPath + " is missing");
             Assert.True(new FileInfo(repairedPath).Length > 0, repairedPath + " is empty");
         }
+        Assert.False(vm.HasError);
+        Assert.Equal("Ready", vm.StateText);
+        Assert.True(vm.HasResult);
+        Assert.StartsWith($"Recovered 2 files to {folder}:", vm.ResultMessage);
+        foreach (string name in repairedNames)
+            Assert.Contains(name, vm.ResultMessage);
+        Assert.Null(vm.ResilienceMessage);
+        vm.OpenSaveFolderCommand.Execute(null);
+        Assert.Equal(folder, h.Shell.OpenedFolders.Last());
+    }
+
+    [Fact]
+    public async Task FolderBack_RemovesOnlyTheMissingFolderError()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // Windows refuses to rename a folder while the recording still has files open in it.
+            return;
+        }
+
+        (VmHarness h, FakeTimeProvider time) = await CreateAsync();
+        await using var guard = h;
+        MainWindowViewModel vm = h.ViewModel;
+        string folder = h.Folder.Path;
+        string moved = folder + "-moved";
+        await vm.InitializeAsync();
+        await vm.StartCommand.ExecuteAsync(null);
+        await Wait.UntilAsync(() => vm.State == RecordingState.Recording, what: "recording");
+        await Wait.UntilAsync(
+            () => Directory.EnumerateFiles(folder).Any(f => new FileInfo(f).Length > 0),
+            what: "first audio written to disk");
+
+        Directory.Move(folder, moved);
+        File.WriteAllText(folder, "drive removed");
+        await vm.StopCommand.ExecuteAsync(null);
+        await Wait.UntilAsync(() => !vm.IsActive, what: "recording to stop after drive removal");
+        Assert.Equal(
+            $"The recording stopped because the save folder is no longer available: {folder}. Connect the drive again to recover what was saved.",
+            vm.ErrorMessage);
+
+        await vm.StartCommand.ExecuteAsync(null);
+        string otherError = $"The save folder does not exist: {folder}. Choose another folder, then press Start again.";
+        Assert.Equal(otherError, vm.ErrorMessage);
+
+        File.Delete(folder);
+        Directory.Move(moved, folder);
+        time.Advance(TimeSpan.FromSeconds(5));
+        await vm.DiskSpaceRefreshTask;
+        Assert.Equal(otherError, vm.ErrorMessage);
     }
 
     private static string WriteWav(string folder, string fileName, int seconds = 1, int sampleRate = 48_000, int channels = 1)
