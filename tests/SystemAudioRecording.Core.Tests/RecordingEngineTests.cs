@@ -360,11 +360,12 @@ public class RecordingEngineTests
             await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Mp3,
                 new RecordingSourceRequest(RecordingSourceKind.System)));
             await WaitUntilElapsedAsync(() => latest, 1.0, timeoutMilliseconds: 6_000);
-            double engineSeconds = latest!.Elapsed.TotalSeconds;
             RecordingResult result = await engine.StopAsync();
 
             Assert.True(result.Succeeded, result.Message);
             Assert.Empty(result.ConversionErrors);
+            Assert.NotNull(latest);
+            double engineSeconds = latest!.Elapsed.TotalSeconds;
             string mp3 = Assert.Single(result.OutputPaths);
             Assert.EndsWith(".mp3", mp3);
             Assert.True(File.Exists(mp3));
@@ -392,11 +393,12 @@ public class RecordingEngineTests
             await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Opus,
                 new RecordingSourceRequest(RecordingSourceKind.System)));
             await WaitUntilElapsedAsync(() => latest, 1.0, timeoutMilliseconds: 6_000);
-            double engineSeconds = latest!.Elapsed.TotalSeconds;
             RecordingResult result = await engine.StopAsync();
 
             Assert.True(result.Succeeded, result.Message);
             Assert.Empty(result.ConversionErrors);
+            Assert.NotNull(latest);
+            double engineSeconds = latest!.Elapsed.TotalSeconds;
             string opus = Assert.Single(result.OutputPaths);
             Assert.EndsWith(".opus", opus);
             Assert.True(File.Exists(opus));
@@ -592,11 +594,12 @@ public class RecordingEngineTests
                 new RecordingSourceRequest(RecordingSourceKind.System),
                 new RecordingSourceRequest(RecordingSourceKind.Microphone)));
             await WaitUntilElapsedAsync(() => latest, 1.2, timeoutMilliseconds: 6_000);
-            double engineSeconds = latest!.Elapsed.TotalSeconds;
             Assert.Equal(RecordingState.Recording, engine.State);
             RecordingResult result = await engine.StopAsync();
 
             Assert.True(result.Succeeded, result.Message);
+            Assert.NotNull(latest);
+            double engineSeconds = latest!.Elapsed.TotalSeconds;
             Assert.DoesNotContain(messages, m => m.Text.Contains("stopped", StringComparison.OrdinalIgnoreCase) || m.Text.Contains("recovered", StringComparison.OrdinalIgnoreCase));
             foreach (string path in result.OutputPaths)
             {

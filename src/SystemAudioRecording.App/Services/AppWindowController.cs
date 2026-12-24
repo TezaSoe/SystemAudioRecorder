@@ -11,6 +11,8 @@ public sealed class AppWindowController : IDisposable
     private readonly MainWindowViewModel _viewModel;
     private readonly IActivatableLifetime? _lifetime;
     private bool _disposed;
+    private bool _closing;
+    private bool _closed;
 
     public AppWindowController(
         Window window,
@@ -21,6 +23,7 @@ public sealed class AppWindowController : IDisposable
         _viewModel = viewModel;
         _lifetime = activatableLifetime;
         _window.Closing += OnClosing;
+        _window.Closed += OnClosed;
         _window.PropertyChanged += OnWindowPropertyChanged;
         _viewModel.ShowMainWindowRequested += ShowMainWindow;
         if (_lifetime is not null)
@@ -29,6 +32,8 @@ public sealed class AppWindowController : IDisposable
 
     public void ShowMainWindow()
     {
+        if (_closing || _closed)
+            return;
         if (!_window.IsVisible)
             _window.Show();
         if (_window.WindowState == WindowState.Minimized)
@@ -47,7 +52,10 @@ public sealed class AppWindowController : IDisposable
     private void OnClosing(object? sender, WindowClosingEventArgs e)
     {
         if (!_viewModel.IsActive)
+        {
+            _closing = true;
             return;
+        }
         e.Cancel = true;
         if (_viewModel.CanHideWindowWhileRecording)
         {
@@ -58,6 +66,12 @@ public sealed class AppWindowController : IDisposable
             _viewModel.NotifyTrayUnavailable();
             ShowMainWindow();
         }
+    }
+
+    private void OnClosed(object? sender, EventArgs e)
+    {
+        _closed = true;
+        _closing = false;
     }
 
     private void OnWindowPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
@@ -72,6 +86,7 @@ public sealed class AppWindowController : IDisposable
             return;
         _disposed = true;
         _window.Closing -= OnClosing;
+        _window.Closed -= OnClosed;
         _window.PropertyChanged -= OnWindowPropertyChanged;
         _viewModel.ShowMainWindowRequested -= ShowMainWindow;
         if (_lifetime is not null)

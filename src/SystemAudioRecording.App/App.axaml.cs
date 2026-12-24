@@ -26,7 +26,7 @@ public partial class App : Application
         aboutItem.Click += (_, _) => _viewModel?.ShowAbout();
         var menu = new NativeMenu();
         menu.Items.Add(aboutItem);
-        NativeDock.SetMenu(this, menu);
+        NativeMenu.SetMenu(this, menu);
     }
 
     public override void OnFrameworkInitializationCompleted()

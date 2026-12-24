@@ -255,6 +255,17 @@ Console or TextEdit after reproducing a problem.
 9. **Menu item chosen twice.** Choose "Stop and quit" (or "Stop and show window") twice quickly,
    and also after the recording has already stopped: nothing is duplicated and the app does not
    crash.
+10. **Close and quit while idle.** With no recording running (also right after a finished
+    recording), click the red close button: the window closes and the app exits with no error,
+    no dialog and no window coming back. Launch again and press Cmd+Q (or choose Quit): the app
+    exits the same way.
+11. **"Stop and quit" while nothing is playing.** Start a recording with nothing playing (the
+    silence warning "No audio has been detected" appears), close the window and choose "Stop and
+    quit" in the tray menu: the files are saved and the app quits; it does not come back to the
+    window with the silence warning. Repeat after a live "Recording continues" notice (for
+    example reconnect a microphone while recording): "Stop and quit" still saves the files and
+    quits. If the recording stops because the disk is full while "Stop and quit" is chosen, the
+    app does not quit and the window appears with the low-disk message visible.
 
 ## 13. What to report
 

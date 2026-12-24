@@ -47,8 +47,9 @@ public class ApplicationMenuTests
     [AvaloniaFact]
     public void ApplicationMenu_HasAboutItem_AndNoAvaloniaText()
     {
-        NativeMenu? menu = NativeDock.GetMenu(Application.Current!);
+        NativeMenu? menu = NativeMenu.GetMenu(Application.Current!);
         Assert.NotNull(menu);
+        Assert.Null(NativeDock.GetMenu(Application.Current!));
         List<string> headers = Flatten(menu!.Items)
             .Select(i => i.Header?.ToString() ?? string.Empty)
             .ToList();
@@ -59,7 +60,7 @@ public class ApplicationMenuTests
     [AvaloniaFact]
     public async Task AboutMenuItem_OpensSettingsPage_WhenIdleAndWhileRecording()
     {
-        NativeMenu menu = NativeDock.GetMenu(Application.Current!)!;
+        NativeMenu menu = NativeMenu.GetMenu(Application.Current!)!;
         NativeMenuItem about = Flatten(menu.Items)
             .Single(i => i.Header?.ToString() == $"About {AppConstants.Name}");
         var app = (App)Application.Current!;

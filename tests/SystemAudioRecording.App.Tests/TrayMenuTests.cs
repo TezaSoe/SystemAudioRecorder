@@ -172,7 +172,7 @@ public class TrayMenuTests
         try
         {
             tray.OnStopAndQuit!();
-            await Wait.UntilAsync(() => !vm.IsActive, what: "failed save to end recording");
+            await Wait.UntilAsync(() => !vm.IsActive && (shows > 0 || quit > 0), what: "failed save to end recording");
 
             Assert.Equal(0, quit);
             Assert.Equal(1, shows);
@@ -212,7 +212,7 @@ public class TrayMenuTests
         vm.SetWindowVisible(false);
 
         tray.OnStopAndQuit!();
-        await Wait.UntilAsync(() => !vm.IsActive, what: "failed conversion to end recording");
+        await Wait.UntilAsync(() => !vm.IsActive && (shows > 0 || quit > 0), what: "failed conversion to end recording");
 
         Assert.Equal(0, quit);
         Assert.Equal(1, shows);
@@ -267,12 +267,200 @@ public class TrayMenuTests
 
         tray.OnStopAndQuit!();
         releaseConversion.TrySetResult();
-        await Wait.UntilAsync(() => !vm.IsActive, what: "recording to finish");
+        await Wait.UntilAsync(() => !vm.IsActive && (shows > 0 || quit > 0), what: "recording to finish");
 
         Assert.Equal(0, quit);
         Assert.True(shows >= 1);
         Assert.True(vm.HasResilienceMessage || vm.HasError || !string.IsNullOrWhiteSpace(vm.WarningMessage));
         Assert.False(tray.IsVisible);
+    }
+
+    [Fact]
+    public async Task StopAndQuit_SilenceWarning_QuitsAndSavesFiles()
+    {
+        var tray = new FakeTrayIndicator();
+        await using var h = new VmHarness(
+            backend: new FakeAudioCaptureBackend(new FakeBackendOptions(Silent: true, MicrophoneIsBuiltIn: true)),
+            settings: new InMemorySettingsService(Settings()),
+            silenceSeconds: 0.25,
+            zeroSignalSeconds: 10,
+            tray: tray);
+        MainWindowViewModel vm = h.ViewModel;
+        int quit = 0;
+        int shows = 0;
+        vm.QuitRequested += () => quit++;
+        vm.ShowMainWindowRequested += () => shows++;
+        await StartAsync(vm);
+        await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "silence warning");
+        vm.SetWindowVisible(false);
+
+        tray.OnStopAndQuit!();
+        await Wait.UntilAsync(() => !vm.IsActive && (quit > 0 || shows > 0), what: "stop and quit with silence warning");
+
+        Assert.Equal(1, quit);
+        Assert.Equal(0, shows);
+        Assert.NotNull(vm.LastResult);
+        Assert.True(vm.LastResult!.Succeeded);
+        Assert.NotEmpty(vm.LastResult.OutputPaths);
+        Assert.All(vm.LastResult.OutputPaths, path => Assert.True(File.Exists(path)));
+        Assert.Null(vm.WarningMessage);
+    }
+
+    [Fact]
+    public async Task StopAndQuit_LiveRecoveryNotice_QuitsAndSavesFiles()
+    {
+        var tray = new FakeTrayIndicator();
+        await using var h = new VmHarness(settings: new InMemorySettingsService(Settings()), tray: tray);
+        MainWindowViewModel vm = h.ViewModel;
+        int quit = 0;
+        int shows = 0;
+        vm.QuitRequested += () => quit++;
+        vm.ShowMainWindowRequested += () => shows++;
+        await StartAsync(vm);
+        FakeAudioSource system = h.Backend.CreatedSources.First(s => s.Kind == RecordingSourceKind.System);
+        system.SimulateFault(FaultKind.DeviceChanged, "Output switched. Attempting to reconnect.", terminal: false);
+        await Wait.UntilAsync(() => vm.ResilienceMessage is not null, what: "device outage");
+        system.SimulateFault(FaultKind.DeviceChanged, "The output device is back. Recording continues.", terminal: false, isRecovery: true);
+        await Wait.UntilAsync(
+            () => vm.ResilienceMessage is null && !string.IsNullOrWhiteSpace(vm.NoticeMessage),
+            what: "live recovery notice");
+        Assert.Contains("Recording continues", vm.NoticeMessage);
+        vm.SetWindowVisible(false);
+
+        tray.OnStopAndQuit!();
+        await Wait.UntilAsync(() => !vm.IsActive && (quit > 0 || shows > 0), what: "stop and quit with live recovery notice");
+
+        Assert.Equal(1, quit);
+        Assert.Equal(0, shows);
+        Assert.NotNull(vm.LastResult);
+        Assert.True(vm.LastResult!.Succeeded);
+        Assert.All(vm.LastResult.OutputPaths, path => Assert.True(File.Exists(path)));
+        Assert.Null(vm.NoticeMessage);
+    }
+
+    [Fact]
+    public async Task StopAndQuit_LowDiskStopWhileConversionRuns_BlocksQuitAndShowsPersistentMessage()
+    {
+        var tray = new FakeTrayIndicator();
+        using var folder = new TestFolder();
+        var settingsService = new InMemorySettingsService(Settings(RecordingFormat.Mp3));
+        AppSettings loaded = settingsService.Load();
+        loaded.SaveFolder = folder.Path;
+        settingsService.Save(loaded);
+        var backend = new FakeAudioCaptureBackend();
+        var shell = new RecordingShell();
+        var probe = new FakeOutputDeviceProbe();
+        var disk = new FakeDiskSpaceProvider();
+        var conversionStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseConversion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var converter = new FakeConversionService
+        {
+            Handler = async (request, _, cancellationToken) =>
+            {
+                conversionStarted.TrySetResult();
+                await releaseConversion.Task.WaitAsync(cancellationToken);
+                string extension = request.TargetFormat.ToString().ToLowerInvariant();
+                string output = Path.Combine(
+                    request.OutputDirectory,
+                    Path.GetFileNameWithoutExtension(request.SourcePath) + "." + extension);
+                await File.WriteAllTextAsync(output, "converted", cancellationToken);
+                bool originalDeleted = false;
+                if (request.DeleteOriginalAfterSuccess && File.Exists(request.SourcePath))
+                {
+                    File.Delete(request.SourcePath);
+                    originalDeleted = true;
+                }
+                return new ConversionResult(request.SourcePath, output, true, false, null, originalDeleted);
+            },
+        };
+        await using var engine = new RecordingEngine(
+            backend,
+            converter,
+            silenceSeconds: 10,
+            zeroSignalSeconds: 2,
+            diskSpace: disk,
+            diskCheckInterval: TimeSpan.FromMilliseconds(20));
+        var vm = new MainWindowViewModel(backend, settingsService, shell, probe, new InlineDispatcher(), engine, tray);
+        int quit = 0;
+        int shows = 0;
+        vm.QuitRequested += () => quit++;
+        vm.ShowMainWindowRequested += () => shows++;
+        await StartAsync(vm);
+        vm.SetWindowVisible(false);
+
+        disk.AvailableBytes = 5L * 1024 * 1024;
+        await conversionStarted.Task.WaitAsync(TimeSpan.FromSeconds(8));
+        await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "low disk stop warning");
+
+        tray.OnStopAndQuit!();
+        releaseConversion.TrySetResult();
+        await Wait.UntilAsync(() => !vm.IsActive && (shows > 0 || quit > 0), what: "recording to finish");
+
+        Assert.Equal(0, quit);
+        Assert.True(shows >= 1);
+        Assert.True(vm.HasResilienceMessage);
+        Assert.Contains("disk space is low", vm.ResilienceMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.True(vm.LastResult!.Succeeded, vm.LastResult.Message);
+        Assert.False(tray.IsVisible);
+    }
+
+    [Fact]
+    public async Task StopAndQuit_WhenStopThrows_ShowsWindowWithErrorAndLaterStopAndQuitWorks()
+    {
+        var tray = new FakeTrayIndicator();
+        await using var h = new VmHarness(settings: new InMemorySettingsService(Settings()), tray: tray);
+        MainWindowViewModel vm = h.ViewModel;
+        int quit = 0;
+        int shows = 0;
+        vm.QuitRequested += () => quit++;
+        vm.ShowMainWindowRequested += () => shows++;
+        await StartAsync(vm);
+        vm.SetWindowVisible(false);
+
+        FieldInfo engineField = typeof(MainWindowViewModel).GetField("_engine", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        engineField.SetValue(vm, System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(RecordingEngine)));
+        tray.OnStopAndQuit!();
+        await Wait.UntilAsync(() => vm.ErrorMessage is not null, what: "stop exception message");
+
+        Assert.Equal(0, quit);
+        Assert.True(shows >= 1);
+        Assert.Contains("Could not stop cleanly", vm.ErrorMessage);
+
+        engineField.SetValue(vm, h.Engine);
+        int showsBeforeNormalStop = shows;
+        await vm.StopAsync();
+        await Wait.UntilAsync(
+            () => !vm.IsActive && (shows > showsBeforeNormalStop || quit > 0),
+            what: "normal stop after failed stop and quit");
+        Assert.Equal(0, quit);
+
+        await StartAsync(vm);
+        vm.SetWindowVisible(false);
+        tray.OnStopAndQuit!();
+        await Wait.UntilAsync(() => quit == 1, what: "later stop and quit");
+        Assert.Equal(1, quit);
+        Assert.NotNull(vm.LastResult);
+        Assert.True(vm.LastResult!.Succeeded);
+        Assert.All(vm.LastResult.OutputPaths, path => Assert.True(File.Exists(path)));
+    }
+
+    [Fact]
+    public async Task StopAsync_WhenNoRecordingActive_ShowsHiddenWindowWithoutTray()
+    {
+        var tray = new FakeTrayIndicator();
+        await using var h = new VmHarness(settings: new InMemorySettingsService(Settings()), tray: tray);
+        MainWindowViewModel vm = h.ViewModel;
+        int quit = 0;
+        int shows = 0;
+        vm.QuitRequested += () => quit++;
+        vm.ShowMainWindowRequested += () => shows++;
+        vm.SetWindowVisible(false);
+        Assert.False(tray.IsVisible);
+
+        await vm.StopAsync();
+
+        Assert.True(shows >= 1);
+        Assert.Equal(0, quit);
     }
 
     [Fact]

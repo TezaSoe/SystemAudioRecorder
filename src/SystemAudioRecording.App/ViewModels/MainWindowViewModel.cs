@@ -1921,13 +1921,23 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         }
         catch (InvalidOperationException)
         {
+            ResetStopRequests();
+            EnsureWindowReachable();
         }
         catch (Exception ex)
         {
             ErrorMessage = $"Could not stop cleanly: {ex.Message}";
+            ResetStopRequests();
+            ShowMainWindowRequested?.Invoke();
         }
         if (result is not null)
             ApplyCompleted(result, engineStopReturned: true);
+    }
+
+    private void ResetStopRequests()
+    {
+        _stopAndQuitRequested = false;
+        _showWindowAfterStop = false;
     }
 
     private async Task SwitchToMicrophoneAsync()
@@ -2040,7 +2050,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
                 Elapsed = TimeSpan.Zero;
 
             // A low-disk stop is the only automatic stop whose message becomes a persistent dialog.
-            if (state is RecordingState.Completed or RecordingState.Faulted && !_stopRequestedByUser
+            if (state is RecordingState.Completed or RecordingState.Faulted
                 && ResilienceMessage is null && _lastDiskSpaceMessage is not null)
                 SetPersistentResilience(_lastDiskSpaceMessage);
             _lastDiskSpaceMessage = null;
@@ -2242,7 +2252,6 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         ApplyCompletedResult(result);
         if (_pendingTerminalState is { } terminal)
         {
-            bool hasBlockingMessage = HasQuitBlockingMessage(result);
             if (_stopAndQuitRequested)
             {
                 if (!engineStopReturned)
@@ -2250,15 +2259,14 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
                 _pendingTerminalState = null;
                 _stopAndQuitRequested = false;
                 _showWindowAfterStop = false;
-                if (!hasBlockingMessage)
+                ApplyStateCore(terminal);
+                if (!HasQuitBlockingMessage(result))
                 {
-                    ApplyStateCore(terminal);
                     _quitRaised = true;
                     RaiseQuit();
                     return;
                 }
                 ShowMainWindowRequested?.Invoke();
-                ApplyStateCore(terminal);
                 return;
             }
             _pendingTerminalState = null;
@@ -2276,11 +2284,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         || result.ConversionErrors.Count > 0
         || !string.IsNullOrWhiteSpace(result.Message)
         || !string.IsNullOrWhiteSpace(ErrorMessage)
-        || ResilienceMessage is not null
-        || !string.IsNullOrWhiteSpace(WarningMessage)
-        || !string.IsNullOrWhiteSpace(NoticeMessage)
-        || !string.IsNullOrWhiteSpace(TrayUnavailableMessage)
-        || _lastDiskSpaceMessage is not null;
+        || !string.IsNullOrWhiteSpace(ResilienceMessage)
+        || !string.IsNullOrWhiteSpace(NoticeMessage);
 
     private void ApplyCompletedResult(RecordingResult result)
     {
@@ -2491,7 +2496,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(IsWindowVisible));
         if (IsActive)
             UpdateTrayIndicator();
-        if (!visible && (!_trayShown || _tray is not { IsAvailable: true }))
+        if (!visible && IsActive && (!_trayShown || _tray is not { IsAvailable: true }))
             ShowMainWindowRequested?.Invoke();
     }
 

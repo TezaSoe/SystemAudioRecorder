@@ -213,6 +213,95 @@ public class WindowLifecycleTests
     }
 
     [AvaloniaFact]
+    public async Task CloseWhileIdle_ClosesWindowWithoutShowRequest()
+    {
+        await using var harness = new VmHarness(settings: new InMemorySettingsService(Settings()));
+        (MainWindow window, MainWindowViewModel vm, AppWindowController controller) = Open(harness, new FakeTrayIndicator());
+        int shows = 0;
+        vm.ShowMainWindowRequested += () => shows++;
+        try
+        {
+            Exception? error = Record.Exception(() => window.Close());
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.Null(error);
+            Assert.False(window.IsVisible);
+            Assert.Equal(0, shows);
+            Assert.False(vm.IsWindowVisible);
+        }
+        finally
+        {
+            controller.Dispose();
+            if (window.IsVisible)
+                window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task CloseAfterFinishedRecording_ClosesWindowWithoutShowRequest()
+    {
+        await using var harness = new VmHarness(settings: new InMemorySettingsService(Settings()));
+        (MainWindow window, MainWindowViewModel vm, AppWindowController controller) = Open(harness, new FakeTrayIndicator());
+        try
+        {
+            await StartRecordingAsync(vm);
+            await vm.StopAsync();
+            await Wait.UntilAsync(() => vm.State == RecordingState.Completed, what: "recording to finish");
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(window.IsVisible);
+
+            int shows = 0;
+            vm.ShowMainWindowRequested += () => shows++;
+            Exception? error = Record.Exception(() => window.Close());
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.Null(error);
+            Assert.False(window.IsVisible);
+            Assert.Equal(0, shows);
+            Assert.False(vm.IsWindowVisible);
+        }
+        finally
+        {
+            controller.Dispose();
+            if (window.IsVisible)
+                window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task DesktopLifetimeShutdownWhileIdle_ClosesWindowWithoutShowRequest()
+    {
+        await using var harness = new VmHarness(settings: new InMemorySettingsService(Settings()));
+        using var lifetime = new ClassicDesktopStyleApplicationLifetime();
+        Type setup = typeof(ClassicDesktopStyleApplicationLifetime).GetInterfaces().Single(i => i.Name == "ISetupApplicationLifetime");
+        setup.GetMethod("BeforeAppInit")!.Invoke(lifetime, null);
+        setup.GetMethod("AfterAppInit")!.Invoke(lifetime, null);
+        (MainWindow window, MainWindowViewModel vm, AppWindowController controller) = Open(harness, new FakeTrayIndicator());
+        lifetime.MainWindow = window;
+        int shows = 0;
+        vm.ShowMainWindowRequested += () => shows++;
+        try
+        {
+            Exception? error = Record.Exception(() =>
+            {
+                lifetime.Shutdown();
+                Dispatcher.UIThread.RunJobs();
+            });
+
+            Assert.Null(error);
+            Assert.False(window.IsVisible);
+            Assert.Equal(0, shows);
+            Assert.False(vm.IsWindowVisible);
+        }
+        finally
+        {
+            controller.Dispose();
+            if (window.IsVisible)
+                window.Close();
+        }
+    }
+
+    [AvaloniaFact]
     public async Task Reopen_RestoresMinimizedWindow()
     {
         var tray = new FakeTrayIndicator();
