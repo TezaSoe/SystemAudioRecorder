@@ -108,6 +108,30 @@ public class AboutWindowTests
         Assert.Equal(expected, BuildInfo.FormatBuildText(date, commit));
     }
 
+    [Theory]
+    [InlineData("fatal: not a git repository (or any of the parent directories): .git")]
+    [InlineData("/bin/sh: git: not found")]
+    [InlineData("git: not found")]
+    [InlineData("abc123")]
+    [InlineData("ABCDEF1234567")]
+    [InlineData("fatal: detected dubious ownership in repository at '/x'")]
+    public void BuildText_IgnoresNonHashCommitText(string text)
+    {
+        Assert.Null(BuildInfo.NormalizeCommit(text));
+        Assert.Equal("Built 2026-12-24", BuildInfo.FormatBuildText("2026-12-24", text));
+        Assert.Null(BuildInfo.FormatBuildText(null, text));
+    }
+
+    [Theory]
+    [InlineData("abc1234")]
+    [InlineData("0123456789abcdef0123456789abcdef01234567")]
+    public void BuildText_KeepsHashCommit(string hash)
+    {
+        Assert.Equal(hash, BuildInfo.NormalizeCommit(hash));
+        Assert.Equal($"Built 2026-12-24 · commit {hash}", BuildInfo.FormatBuildText("2026-12-24", hash));
+        Assert.Equal($"Built commit {hash}", BuildInfo.FormatBuildText(null, hash));
+    }
+
     [AvaloniaFact]
     public void AboutWindow_HasFixedSize_ShowsContent_AndClosesWithEscape()
     {
@@ -175,6 +199,19 @@ public class AboutWindowTests
             Assert.True(vm.CheckNowCommand.CanExecute(null));
         }
         Assert.Equal(cases.Length, update.Calls);
+    }
+
+    [AvaloniaFact]
+    public void CheckNow_NewerVersionStatusEndsWithFullStop()
+    {
+        var update = new StubUpdateCheckService
+        {
+            Result = new UpdateCheckResult(UpdateCheckOutcome.NewerVersionAvailable, "1.10.0"),
+        };
+        var vm = new AboutWindowViewModel(update, new RecordingShell());
+        vm.CheckNowCommand.Execute(null);
+        Wait.UntilAsync(() => !vm.IsCheckingUpdates).GetAwaiter().GetResult();
+        Assert.Equal("Newer version available: 1.10.0.", vm.UpdateStatus);
     }
 
     [AvaloniaFact]
@@ -384,36 +421,37 @@ public class AboutWindowTests
     [AvaloniaFact]
     public async Task About_MainWindowClosedWhileIdle_ClosesAboutAndEndsLifetime()
     {
-        (MainWindow main, MainWindowViewModel vm, VmHarness harness, AppWindowController mainController) = OpenMainWindow(new FakeTrayIndicator());
-        using var aboutController = new AboutWindowController(new StubUpdateCheckService(), harness.Shell);
-        aboutController.FollowMainWindow(mainController);
-        AboutWindow about = aboutController.Show();
-        Dispatcher.UIThread.RunJobs();
         using var lifetime = new ClassicDesktopStyleApplicationLifetime();
         Type setup = typeof(ClassicDesktopStyleApplicationLifetime).GetInterfaces().Single(i => i.Name == "ISetupApplicationLifetime");
         setup.GetMethod("BeforeAppInit")!.Invoke(lifetime, null);
         setup.GetMethod("AfterAppInit")!.Invoke(lifetime, null);
         App.ConfigureDesktopLifetime(lifetime);
         Assert.Equal(ShutdownMode.OnMainWindowClose, lifetime.ShutdownMode);
+
+        (MainWindow main, MainWindowViewModel vm, VmHarness harness, AppWindowController mainController) = OpenMainWindow(new FakeTrayIndicator());
+        using var aboutController = new AboutWindowController(new StubUpdateCheckService(), harness.Shell);
+        aboutController.FollowMainWindow(mainController);
+        AboutWindow about = aboutController.Show();
+        Dispatcher.UIThread.RunJobs();
         lifetime.MainWindow = main;
         bool exited = false;
         lifetime.Exit += (_, _) => exited = true;
         try
         {
+            Assert.Contains(main, lifetime.Windows);
+            Assert.Contains(about, lifetime.Windows);
             main.Close();
             Dispatcher.UIThread.RunJobs();
-            if (!exited)
-            {
-                lifetime.Shutdown();
-                Dispatcher.UIThread.RunJobs();
-            }
             Assert.False(main.IsVisible);
             Assert.False(about.IsVisible);
             Assert.True(exited);
         }
         finally
         {
+            aboutController.Dispose();
             mainController.Dispose();
+            if (main.IsVisible)
+                main.Close();
             await harness.DisposeAsync();
         }
     }

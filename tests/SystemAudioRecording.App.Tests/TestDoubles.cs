@@ -171,9 +171,176 @@ internal sealed class FakeConversionService : IAudioConversionService
 
 internal sealed class FakeDiskSpaceProvider : IDiskSpaceProvider
 {
-    public long AvailableBytes { get; set; } = 50L * 1024 * 1024 * 1024;
+    private readonly object _gate = new();
+    private readonly List<string> _requestedFolders = [];
+    private long _availableBytes = 50L * 1024 * 1024 * 1024;
+    private int _activeReads;
+    private int _maxConcurrentReads;
 
-    public long GetAvailableBytes(string folder) => AvailableBytes;
+    public long AvailableBytes
+    {
+        get => Volatile.Read(ref _availableBytes);
+        set => Volatile.Write(ref _availableBytes, value);
+    }
+
+    public ManualResetEventSlim? Gate { get; set; }
+
+    public int ReadCount
+    {
+        get { lock (_gate) return _requestedFolders.Count; }
+    }
+
+    public int MaxConcurrentReads
+    {
+        get { lock (_gate) return _maxConcurrentReads; }
+    }
+
+    public IReadOnlyList<string> RequestedFolders
+    {
+        get { lock (_gate) return _requestedFolders.ToArray(); }
+    }
+
+    public long GetAvailableBytes(string folder)
+    {
+        lock (_gate)
+        {
+            _requestedFolders.Add(folder);
+            _activeReads++;
+            _maxConcurrentReads = Math.Max(_maxConcurrentReads, _activeReads);
+        }
+        try
+        {
+            Gate?.Wait();
+            return AvailableBytes;
+        }
+        finally
+        {
+            lock (_gate)
+                _activeReads--;
+        }
+    }
+}
+
+internal sealed class FakeTimeProvider : TimeProvider
+{
+    private readonly object _gate = new();
+    private readonly List<FakeTimer> _timers = [];
+    private DateTimeOffset _now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+    public int ActiveTimerCount
+    {
+        get { lock (_gate) return _timers.Count(t => t.Enabled); }
+    }
+
+    public override DateTimeOffset GetUtcNow()
+    {
+        lock (_gate)
+            return _now;
+    }
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        var timer = new FakeTimer(this, callback, state);
+        lock (_gate)
+            _timers.Add(timer);
+        timer.Change(dueTime, period);
+        return timer;
+    }
+
+    public void Advance(TimeSpan delta)
+    {
+        DateTimeOffset target;
+        lock (_gate)
+            target = _now + delta;
+        while (true)
+        {
+            FakeTimer? next = null;
+            lock (_gate)
+            {
+                foreach (FakeTimer timer in _timers)
+                {
+                    if (timer.Enabled && timer.NextDue <= target && (next is null || timer.NextDue < next.NextDue))
+                        next = timer;
+                }
+                if (next is null)
+                    _now = target;
+            }
+            if (next is null)
+                return;
+            DateTimeOffset fireAt;
+            lock (_gate)
+            {
+                fireAt = next.NextDue;
+                _now = fireAt;
+                next.MarkFired(fireAt);
+            }
+            next.Fire();
+        }
+    }
+
+    private void Remove(FakeTimer timer)
+    {
+        lock (_gate)
+            _timers.Remove(timer);
+    }
+
+    private sealed class FakeTimer : ITimer
+    {
+        private readonly FakeTimeProvider _owner;
+        private readonly TimerCallback _callback;
+        private readonly object? _state;
+        private TimeSpan _period = Timeout.InfiniteTimeSpan;
+
+        public FakeTimer(FakeTimeProvider owner, TimerCallback callback, object? state)
+        {
+            _owner = owner;
+            _callback = callback;
+            _state = state;
+        }
+
+        public bool Enabled { get; private set; }
+        public DateTimeOffset NextDue { get; private set; }
+
+        public bool Change(TimeSpan dueTime, TimeSpan period)
+        {
+            lock (_owner._gate)
+            {
+                _period = period;
+                if (dueTime == Timeout.InfiniteTimeSpan || dueTime < TimeSpan.Zero)
+                {
+                    Enabled = false;
+                }
+                else
+                {
+                    Enabled = true;
+                    NextDue = _owner._now + dueTime;
+                }
+            }
+            return true;
+        }
+
+        public void MarkFired(DateTimeOffset at)
+        {
+            if (_period == Timeout.InfiniteTimeSpan || _period <= TimeSpan.Zero)
+                Enabled = false;
+            else
+                NextDue = at + _period;
+        }
+
+        public void Fire() => _callback(_state);
+
+        public void Dispose()
+        {
+            Enabled = false;
+            _owner.Remove(this);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Dispose();
+            return ValueTask.CompletedTask;
+        }
+    }
 }
 
 internal static class Wait
@@ -205,7 +372,8 @@ internal sealed class VmHarness : IAsyncDisposable
         IDiskSpaceProvider? diskSpace = null,
         long lowDiskWarnBytes = RecordingEngine.DefaultLowDiskWarnBytes,
         long lowDiskStopBytes = RecordingEngine.DefaultLowDiskStopBytes,
-        TimeSpan? diskCheckInterval = null)
+        TimeSpan? diskCheckInterval = null,
+        TimeProvider? timeProvider = null)
     {
         Backend = backend ?? new FakeAudioCaptureBackend();
         Settings = settings ?? new InMemorySettingsService();
@@ -232,7 +400,9 @@ internal sealed class VmHarness : IAsyncDisposable
             diskCheckInterval: diskCheckInterval);
         ViewModel = new SystemAudioRecording.App.ViewModels.MainWindowViewModel(
             Backend, Settings, Shell, Probe, new InlineDispatcher(), Engine, tray, conversionService,
-            new SystemAudioRecording.App.Services.RecordingLibrary(Path.Combine(Folder.Path, ".recording-index.json")));
+            new SystemAudioRecording.App.Services.RecordingLibrary(Path.Combine(Folder.Path, ".recording-index.json")),
+            diskSpace,
+            timeProvider);
     }
 
     public FakeAudioCaptureBackend Backend { get; }

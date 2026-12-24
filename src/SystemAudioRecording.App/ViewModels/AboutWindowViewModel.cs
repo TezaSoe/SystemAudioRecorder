@@ -75,7 +75,7 @@ public sealed partial class AboutWindowViewModel : ObservableObject
             UpdateStatus = result.Outcome switch
             {
                 UpdateCheckOutcome.NewerVersionAvailable when !string.IsNullOrWhiteSpace(result.LatestVersion) =>
-                    $"Newer version available: {result.LatestVersion}",
+                    $"Newer version available: {result.LatestVersion}.",
                 UpdateCheckOutcome.NewerVersionAvailable => "Newer version available.",
                 UpdateCheckOutcome.UpToDate => "You have the latest version.",
                 UpdateCheckOutcome.NoReleaseYet => "No release has been published yet.",

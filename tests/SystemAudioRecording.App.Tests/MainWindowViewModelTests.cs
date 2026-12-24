@@ -1348,6 +1348,7 @@ public class MainWindowViewModelTests
 
         await StartAndWaitForRecordingAsync(h);
         await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "silence warning");
+        await Wait.UntilAsync(() => vm.CanOfferSwitchToMicrophone, what: "switch offer");
 
         Assert.True(vm.ShowSwitchToMicrophoneOffer);
         Assert.True(vm.CanOfferSwitchToMicrophone);
@@ -1412,6 +1413,7 @@ public class MainWindowViewModelTests
             vm.SelectedApp = vm.Apps.First();
             await StartAndWaitForRecordingAsync(h);
             await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "silence warning");
+            await Wait.UntilAsync(() => vm.CanOfferSwitchToMicrophone, what: "switch offer");
             Assert.True(vm.CanOfferSwitchToMicrophone);
             await StopAndWaitAsync(h);
         }
@@ -1421,6 +1423,7 @@ public class MainWindowViewModelTests
             MainWindowViewModel vm = h.ViewModel;
             await StartAndWaitForRecordingAsync(h);
             await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "silence warning");
+            await Wait.UntilAsync(() => vm.CanOfferSwitchToMicrophone, what: "switch offer");
             Assert.True(vm.CanOfferSwitchToMicrophone);
             await StopAndWaitAsync(h);
         }

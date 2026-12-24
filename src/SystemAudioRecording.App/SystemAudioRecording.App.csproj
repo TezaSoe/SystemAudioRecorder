@@ -34,10 +34,12 @@
   </ItemGroup>
   <Target Name="AddBuildMetadata" BeforeTargets="GetAssemblyAttributes;GenerateAssemblyInfo">
     <Exec Command="git rev-parse --short HEAD" ConsoleToMSBuild="true" ContinueOnError="true" IgnoreExitCode="true" StandardOutputImportance="Low" StandardErrorImportance="Low" WorkingDirectory="$(MSBuildProjectDirectory)">
-      <Output TaskParameter="ConsoleOutput" PropertyName="GitCommitShort" />
+      <Output TaskParameter="ExitCode" PropertyName="GitExitCode" />
+      <Output TaskParameter="ConsoleOutput" PropertyName="GitCommitOutput" />
     </Exec>
     <PropertyGroup>
-      <GitCommitShort>$(GitCommitShort.Trim())</GitCommitShort>
+      <GitCommitShort Condition="'$(GitExitCode)' == '0'">$(GitCommitOutput.Trim())</GitCommitShort>
+      <GitCommitShort Condition="'$(GitCommitShort)' != '' And !$([System.Text.RegularExpressions.Regex]::IsMatch('$(GitCommitShort)', '^[0-9a-f]{7,40}$'))"></GitCommitShort>
       <BuildDateUtc>$([System.DateTime]::UtcNow.ToString("yyyy-MM-dd"))</BuildDateUtc>
     </PropertyGroup>
     <ItemGroup>

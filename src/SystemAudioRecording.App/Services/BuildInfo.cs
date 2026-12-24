@@ -1,27 +1,39 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 
 namespace SystemAudioRecording.App.Services;
 
 public static class BuildInfo
 {
-    public static string? Commit => ReadMetadata("Commit");
+    private static readonly Regex CommitHashPattern = new("^[0-9a-f]{7,40}$", RegexOptions.Compiled);
+
+    public static string? Commit => NormalizeCommit(ReadMetadata("Commit"));
 
     public static string? BuildDate => ReadMetadata("BuildDate");
 
     public static string? BuildText => FormatBuildText(BuildDate, Commit);
 
+    public static string? NormalizeCommit(string? commit)
+    {
+        string? trimmed = commit?.Trim();
+        if (string.IsNullOrEmpty(trimmed) || !CommitHashPattern.IsMatch(trimmed))
+            return null;
+        return trimmed;
+    }
+
     public static string FormatBuildText(string? buildDate, string? commit)
     {
+        string? validCommit = NormalizeCommit(commit);
         bool hasDate = !string.IsNullOrWhiteSpace(buildDate);
-        bool hasCommit = !string.IsNullOrWhiteSpace(commit);
+        bool hasCommit = validCommit is not null;
         if (!hasDate && !hasCommit)
             return null;
         if (hasDate && hasCommit)
-            return $"Built {buildDate!.Trim()} · commit {commit!.Trim()}";
+            return $"Built {buildDate!.Trim()} · commit {validCommit}";
         if (hasDate)
             return $"Built {buildDate!.Trim()}";
-        return $"Built commit {commit!.Trim()}";
+        return $"Built commit {validCommit}";
     }
 
     public static string RuntimeText

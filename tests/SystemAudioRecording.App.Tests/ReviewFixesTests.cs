@@ -117,13 +117,15 @@ public class ReviewFixesTests
         await Wait.UntilAsync(() => vm.State == RecordingState.Recording, what: "recording");
 
         FakeAudioSource system = h.Backend.CreatedSources.Single(s => s.Kind == RecordingSourceKind.System);
-        system.SimulateFault(FaultKind.DeviceChanged, "The output device changed. Recording continues on the new device.", terminal: false);
-        await Wait.UntilAsync(() => vm.ResilienceMessage?.Contains("device changed", StringComparison.OrdinalIgnoreCase) == true, what: "device change message");
+        const string persistentMessage = "A capture problem was reported and stays visible.";
+        system.SimulateFault(FaultKind.Other, persistentMessage, terminal: false);
+        await Wait.UntilAsync(() => vm.ResilienceMessage?.Contains(persistentMessage, StringComparison.Ordinal) == true, what: "persistent fault message");
 
         disk.AvailableBytes = 5L * 1024 * 1024;
         await Wait.UntilAsync(() => vm.State == RecordingState.Completed, what: "low-disk stop");
 
         Assert.NotNull(vm.ResilienceMessage);
+        Assert.Contains(persistentMessage, vm.ResilienceMessage, StringComparison.Ordinal);
         Assert.Contains("disk space is low", vm.ResilienceMessage, StringComparison.OrdinalIgnoreCase);
     }
 

@@ -291,6 +291,74 @@ Console or TextEdit after reproducing a problem.
 6. **Theme.** Open About in light and dark theme. Expected: the window follows the app's colours and
    every text is readable in both.
 
+## 12e. Tracks list, free disk space, missing save folder and USB drive (PR #30 review)
+
+Use test recordings only for every step that pulls out a drive. After each step, check the saved
+setting under Settings is still the folder you chose.
+
+### Tracks, format and bitrate lists (point 7 and point 4)
+
+1. **Microphone mode Tracks list.** On the Record page choose "Microphone (acoustic)". Expected:
+   the Tracks box shows "Mixed track (microphone only)" as the selected, visible item — not a blank
+   box. Switch back to system audio: your earlier choice ("Separate tracks", "One mixed track" or
+   "Separate tracks and a mix") is selected again and Settings still shows that saved choice.
+2. **Switch through menu and repeatedly.** Start the app in microphone mode from the start (choose
+   it, quit, launch again) and check the Tracks box is filled. Then use "Stop and switch to
+   microphone mode" while recording and switch between system audio and microphone several times.
+   The Tracks box is filled and selected every time.
+3. **Format and bitrate boxes.** With microphone mode on, change Format and Bitrate through the
+   drop-downs: WAV -> Opus -> another bitrate -> MP3 -> another bitrate -> Opus. After each change
+   both boxes still show a selected value, and the size hint matches the format and bitrate shown.
+
+### Free disk space line (point 9)
+
+1. **Line on the Record page.** Under the size estimate in the OUTPUT card there is a line like
+   `Free on this disk: 45.2 GB, enough for about 21 hours`. Compare the GB figure with Finder's
+   "Get Info" for the save folder's volume (allow for the customary unit difference).
+2. **Live updates.** Change the format and bitrate: the time estimate updates at once. Start a
+   recording and keep the window visible: the line keeps updating about every 5 seconds. When a
+   recording ends, the line updates again. Close the window (hidden): nothing changes on disk; show
+   the window again and the line refreshes at once.
+3. **Unknown value.** Point the save folder at a drive that disappears (see below): the line is
+   hidden, never showing an invented number.
+4. **Low space warning.** Fill a small test volume (for example a USB stick) until about 180 MB is
+   free. Expected: the line is replaced by a red highlighted box with bold text such as
+   `Low disk space: 180 MB free. Recording stops automatically at 20 MB.` It is readable in light
+   and dark theme and appears even before Start. While recording, the same low-disk warning does
+   not appear a second time in the general warning banner on the Record page (it still appears in
+   the banner on other pages and while the window is hidden). Free space and the normal line return
+   as soon as there is enough room.
+5. **Calculations.** On a WAV, separate-track recording the estimate counts one WAV per track; for
+   MP3 and Opus it counts the WAV tracks plus the converted files; for "Separate tracks and a mix"
+   it also counts the mixed file. Under one hour the time reads in minutes; over 100 hours it reads
+   "more than 100 hours".
+
+### Save folder on a USB drive (points 8 and 10)
+
+1. **Free space on the USB volume (point 8).** Put the save folder on an external USB drive, then
+   on the Record page check the free-space line matches the USB drive's free space, not the
+   internal disk's (compare with Finder). Choose the internal disk again and confirm the line
+   follows the internal disk.
+2. **Drive not connected at launch.** Quit the app. Unplug the USB drive (eject it first) and
+   launch the app again. Expected on the Record page, in place of the free-space line:
+   `The save folder is not available: <path>. Connect the drive or choose another folder.` with a
+   **Change folder…** button. Settings still shows the USB folder, no folder was recreated and the
+   app did not switch to Downloads. Pressing Start shows the same error as before.
+3. **Drive removed while idle, then back.** With the app idle and the window visible, eject the USB
+   drive. Within about 5 seconds the same message and button appear. Connect the drive again: the
+   message disappears by itself, the free-space line returns, Start works, the Recordings page
+   lists the files on the drive, and any unfinished recording on the drive is offered for repair as
+   at launch.
+4. **Change folder from the message.** With the drive missing, press **Change folder…**, pick a
+   folder on the internal disk. The message is replaced by the free-space line and Settings shows
+   the new folder.
+5. **Drive removed during a recording (test recordings only).** Start a short test recording to
+   the USB drive and, while it is recording, unplug the drive. Expected: the app does not crash or
+   hang, leaves the recording state and shows an error that names the save folder. Connect the
+   drive again: use "Check now"/reopen the Record page and accept the repair offer; the part of
+   the recording the file system kept is recovered. If the drive lost the files, the app simply
+   reports that nothing could be repaired.
+
 ## 13. What to report
 
 For each step that fails, note: Mac model and macOS version, which artifact (arm64/x64, app or diagnostic), the exact step number, the text of any error or the Terminal output, and whether other audio kept playing. Attach the diagnostic Terminal output if the capture was silent.
