@@ -9,7 +9,7 @@ These steps check the macOS capture backend by hand on both an **Apple Silicon**
 2. Scroll to **Artifacts** and download:
    - `SystemAudioRecorder-macos-app-osx-arm64.zip` on an Apple Silicon Mac, or `SystemAudioRecorder-macos-app-osx-x64.zip` on an Intel Mac (the main app);
    - `SystemAudioRecorder-macos-diagnostic-osx-arm64.zip` or `SystemAudioRecorder-macos-diagnostic-osx-x64.zip` (the command-line diagnostic tool);
-   - optionally `SystemAudioRecording-macos-diagnostic-list-<rid>.zip`, the text listing printed when CI launched the diagnostic on that architecture.
+   - optionally `SystemAudioRecorder-macos-diagnostic-list-<rid>.zip`, the text listing printed when CI launched the diagnostic on that architecture.
 3. Unzip both files into your `Downloads` folder. You get `System Audio Recorder.app` and `System Audio Recorder Diagnostic.app`.
 4. Browsers and other download tools mark files as quarantined. The bundles are ad-hoc signed (development signing, not a notarized Developer ID), so macOS will not open them by double-click yet. Do one of:
    - right-click the `.app` and choose **Open**, then confirm **Open** in the dialog; or
@@ -220,6 +220,41 @@ Console or TextEdit after reproducing a problem.
 7. **B7 — Consent reminder.** Accept consent: exactly one reminder shows under the Start button
    whenever the app is ready to record. Press Start: it is hidden while recording and returns after
    Stop.
+
+## 12c. Menu bar, hidden window and tray menu (PR #29 follow-up)
+
+1. **Application menu name.** Launch the app from the Dock or `open "System Audio Recorder.app"`. The
+   menu bar shows "System Audio Recorder" next to the Apple menu, not "Avalonia Application". Open
+   that menu: it has "About System Audio Recorder" (no "About Avalonia"), plus the usual Hide and
+   Quit items. Press Cmd+Q while idle: the app quits without a question; while recording: the "Stop
+   and save" question appears as before.
+2. **About item.** Choose "About System Audio Recorder" while idle: the main window comes forward
+   and shows the Settings page with the ABOUT card. Repeat while recording (also with the window
+   hidden): the window comes forward on Settings and the recording keeps running.
+3. **Window hidden while recording, then Stop and quit.** Start a recording (MP3), close the
+   window (it hides; the tray icon stays), choose "Stop and quit" in the tray menu. The tray icon
+   stays until the MP3 files exist; the `.wav` intermediate files are gone; the app quits with no
+   question and the files are in the save folder.
+4. **Hidden recording ends by itself.** Start a recording, close the window, and let the recorded
+   app exit or the recording stop itself (or choose "Stop recording" only when it is offered, i.e.
+   with the window visible): the window appears again with the result or error message. The app
+   never stays running with neither a window nor a tray icon.
+5. **Reopen while hidden.** While recording with the window hidden (and also when minimized),
+   click the Dock icon or run `open "System Audio Recorder.app"`: the window comes back (a
+   minimized window is restored) and the recording continues.
+6. **Tray menu follows visibility.** With the window visible (or minimized) the tray menu shows
+   "Show window", "Stop recording", "Quit". Close the window: the menu now shows "Show window",
+   "Stop and show window", "Stop and quit", with the status line still at the top. Click the
+   tray icon again to confirm the new items are really there; reopen the window and confirm the
+   original items return.
+7. **Stop and show window.** With the window hidden and recording, choose "Stop and show window":
+   the files are saved and the window appears with the result.
+8. **Failed save or conversion does not quit.** With the window hidden and recording to a folder
+   that becomes unwritable or full (or a conversion failure), choose "Stop and quit": the app does
+   not quit; the window appears with the error or low-disk message.
+9. **Menu item chosen twice.** Choose "Stop and quit" (or "Stop and show window") twice quickly,
+   and also after the recording has already stopped: nothing is duplicated and the app does not
+   crash.
 
 ## 13. What to report
 

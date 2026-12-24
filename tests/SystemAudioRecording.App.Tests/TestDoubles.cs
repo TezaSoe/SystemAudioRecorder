@@ -92,14 +92,22 @@ internal sealed class FakeTrayIndicator : ITrayIndicator
     public bool IsAvailable { get; set; } = true;
     public bool IsVisible { get; private set; }
     public bool FailShow { get; set; }
+    public bool FailUpdate { get; set; }
     public int ShowCount { get; private set; }
     public int HideCount { get; private set; }
     public string? LastStatusText { get; private set; }
+    public bool WindowVisible { get; private set; } = true;
     public Action? OnShowWindow { get; private set; }
     public Action? OnStopRecording { get; private set; }
     public Action? OnQuit { get; private set; }
+    public Action? OnStopAndShowWindow { get; private set; }
+    public Action? OnStopAndQuit { get; private set; }
 
-    public void ShowRecording(string statusText, Action onShowWindow, Action onStopRecording, Action onQuit)
+    public IReadOnlyList<string> MenuItems => WindowVisible
+        ? ["Show window", "Stop recording", "Quit"]
+        : ["Show window", "Stop and show window", "Stop and quit"];
+
+    public void ShowRecording(string statusText, TrayMenuActions actions, bool windowVisible)
     {
         if (!IsAvailable)
             throw new InvalidOperationException("Tray is not available.");
@@ -107,15 +115,21 @@ internal sealed class FakeTrayIndicator : ITrayIndicator
             throw new InvalidOperationException("Tray creation failed transiently.");
         ShowCount++;
         LastStatusText = statusText;
-        OnShowWindow = onShowWindow;
-        OnStopRecording = onStopRecording;
-        OnQuit = onQuit;
+        WindowVisible = windowVisible;
+        OnShowWindow = actions.ShowWindow;
+        OnStopRecording = actions.StopRecording;
+        OnQuit = actions.Quit;
+        OnStopAndShowWindow = actions.StopAndShowWindow;
+        OnStopAndQuit = actions.StopAndQuit;
         IsVisible = true;
     }
 
-    public void UpdateRecording(string statusText)
+    public void UpdateRecording(string statusText, bool windowVisible)
     {
+        if (FailUpdate)
+            throw new InvalidOperationException("Tray update failed.");
         LastStatusText = statusText;
+        WindowVisible = windowVisible;
         IsVisible = true;
     }
 

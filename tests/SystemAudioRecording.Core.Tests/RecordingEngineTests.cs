@@ -23,6 +23,21 @@ public class RecordingEngineTests
         }
     }
 
+    private static async Task WaitUntilElapsedAsync(
+        Func<RecordingStatus?> latest,
+        double minimumSeconds,
+        int timeoutMilliseconds)
+    {
+        long deadline = Environment.TickCount64 + timeoutMilliseconds;
+        while (latest() is not { } status || status.Elapsed.TotalSeconds < minimumSeconds)
+        {
+            if (Environment.TickCount64 > deadline)
+                throw new TimeoutException(
+                    $"Engine clock was only {latest()?.Elapsed.TotalSeconds:0.00} s after {timeoutMilliseconds} ms; expected at least {minimumSeconds:0.0} s.");
+            await Task.Delay(20);
+        }
+    }
+
     [Fact]
     public async Task SeparateRecording_WritesAlignedTracksWithIndependentTones_AndPauseExcludesTime()
     {
@@ -338,11 +353,14 @@ public class RecordingEngineTests
         using var folder = new TempFolder();
         var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(Amplitude: 0.4));
         var engine = new RecordingEngine(backend, new AudioConversionService());
+        RecordingStatus? latest = null;
+        engine.StatusUpdated += s => latest = s;
         try
         {
             await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Mp3,
                 new RecordingSourceRequest(RecordingSourceKind.System)));
-            await Task.Delay(1000);
+            await WaitUntilElapsedAsync(() => latest, 1.0, timeoutMilliseconds: 6_000);
+            double engineSeconds = latest!.Elapsed.TotalSeconds;
             RecordingResult result = await engine.StopAsync();
 
             Assert.True(result.Succeeded, result.Message);
@@ -352,7 +370,7 @@ public class RecordingEngineTests
             Assert.True(File.Exists(mp3));
             Assert.Empty(Directory.GetFiles(folder.Path, "*.wav"));
             Assert.Empty(Directory.GetFiles(folder.Path, "*.part"));
-            Assert.InRange(TestAudio.DurationSeconds(mp3), 0.65, 1.5);
+            Assert.InRange(TestAudio.DurationSeconds(mp3), engineSeconds - 0.35, engineSeconds + 0.35);
             Assert.True(TestAudio.AmplitudeAt(TestAudio.ReadAll(mp3), 440) > 0.3);
         }
         finally
@@ -367,11 +385,14 @@ public class RecordingEngineTests
         using var folder = new TempFolder();
         var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(Amplitude: 0.4));
         var engine = new RecordingEngine(backend, new AudioConversionService());
+        RecordingStatus? latest = null;
+        engine.StatusUpdated += s => latest = s;
         try
         {
             await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Opus,
                 new RecordingSourceRequest(RecordingSourceKind.System)));
-            await Task.Delay(1000);
+            await WaitUntilElapsedAsync(() => latest, 1.0, timeoutMilliseconds: 6_000);
+            double engineSeconds = latest!.Elapsed.TotalSeconds;
             RecordingResult result = await engine.StopAsync();
 
             Assert.True(result.Succeeded, result.Message);
@@ -381,7 +402,7 @@ public class RecordingEngineTests
             Assert.True(File.Exists(opus));
             Assert.Empty(Directory.GetFiles(folder.Path, "*.wav"));
             Assert.Empty(Directory.GetFiles(folder.Path, "*.part"));
-            Assert.InRange(TestAudio.DurationSeconds(opus), 0.65, 1.5);
+            Assert.InRange(TestAudio.DurationSeconds(opus), engineSeconds - 0.35, engineSeconds + 0.35);
             Assert.True(TestAudio.AmplitudeAt(TestAudio.ReadAll(opus), 440) > 0.25);
         }
         finally
@@ -563,12 +584,15 @@ public class RecordingEngineTests
         var engine = new RecordingEngine(backend, new AudioConversionService(), silenceSeconds: 10, zeroSignalSeconds: 10);
         var messages = new List<RecordingMessage>();
         engine.Message += messages.Add;
+        RecordingStatus? latest = null;
+        engine.StatusUpdated += s => latest = s;
         try
         {
             await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
                 new RecordingSourceRequest(RecordingSourceKind.System),
                 new RecordingSourceRequest(RecordingSourceKind.Microphone)));
-            await Task.Delay(1200);
+            await WaitUntilElapsedAsync(() => latest, 1.2, timeoutMilliseconds: 6_000);
+            double engineSeconds = latest!.Elapsed.TotalSeconds;
             Assert.Equal(RecordingState.Recording, engine.State);
             RecordingResult result = await engine.StopAsync();
 
@@ -577,7 +601,7 @@ public class RecordingEngineTests
             foreach (string path in result.OutputPaths)
             {
                 using var reader = new WavReader(path);
-                Assert.InRange(reader.Duration.TotalSeconds, 1.0, 1.8);
+                Assert.InRange(reader.Duration.TotalSeconds, engineSeconds - 0.35, engineSeconds + 0.35);
                 float[] samples = reader.ReadAllForTests();
                 Assert.All(samples, s => Assert.Equal(0f, s));
             }
@@ -659,10 +683,12 @@ public class RecordingEngineTests
             FakeAudioSource systemSource = Assert.Single(backend.CreatedSources, s => s.Kind == RecordingSourceKind.System);
 
             // The system source has produced nothing yet, but the clock must already run from Start.
-            await Task.Delay(1500);
+            // The timeout ends before the 10 s silent phase does, so a frozen clock fails here.
+            await WaitUntilElapsedAsync(() => latest, 1.2, timeoutMilliseconds: 6_000);
             Assert.Equal(RecordingState.Recording, engine.State);
             Assert.NotNull(latest);
             Assert.True(latest!.Elapsed.TotalSeconds >= 1.2, $"Elapsed was only {latest.Elapsed.TotalSeconds:0.00} s while the system source was silent.");
+            Assert.False(systemSource.IsRunning, "The system source started before the silent phase ended.");
 
             await WaitUntilAsync(() => latest?.Elapsed.TotalSeconds >= silentSeconds + 10, timeoutMilliseconds: 20_000);
             Assert.True(systemSource.DeliveryStartedTicks > 0, "The system source never started delivering audio.");
@@ -676,8 +702,10 @@ public class RecordingEngineTests
             using var systemReader = new WavReader(systemPath);
             using var micReader = new WavReader(micPath);
 
-            Assert.InRange(systemReader.Duration.TotalSeconds, 19.3, 21.2);
-            Assert.InRange(micReader.Duration.TotalSeconds, 19.3, 21.2);
+            Assert.NotNull(latest);
+            double engineSeconds = latest!.Elapsed.TotalSeconds;
+            Assert.InRange(systemReader.Duration.TotalSeconds, engineSeconds - 0.35, engineSeconds + 0.35);
+            Assert.InRange(micReader.Duration.TotalSeconds, engineSeconds - 0.35, engineSeconds + 0.35);
             Assert.True(Math.Abs(systemReader.FrameCount - micReader.FrameCount) / 48.0 < 50,
                 $"System ({systemReader.Duration.TotalSeconds:0.000} s) and microphone ({micReader.Duration.TotalSeconds:0.000} s) tracks must have the same length.");
 
@@ -733,7 +761,8 @@ public class RecordingEngineTests
                 new RecordingSourceRequest(RecordingSourceKind.Microphone)));
             FakeAudioSource systemSource = Assert.Single(backend.CreatedSources, s => s.Kind == RecordingSourceKind.System);
 
-            await Task.Delay(1_000);
+            // The timeout ends before the 4 s blocked Start returns, so a frozen clock fails here.
+            await WaitUntilElapsedAsync(() => latest, 0.7, timeoutMilliseconds: 2_500);
             Assert.False(systemSource.IsRunning);
             Assert.True(latest?.Elapsed.TotalSeconds >= 0.7, $"Elapsed was only {latest?.Elapsed.TotalSeconds:0.00} s.");
             var stopwatch = System.Diagnostics.Stopwatch.StartNew();
@@ -744,7 +773,8 @@ public class RecordingEngineTests
             Assert.True(stopwatch.Elapsed.TotalSeconds < 2.5, $"Stop waited {stopwatch.Elapsed.TotalSeconds:0.00} s for the source whose Start had not returned.");
             string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
             using var micReader = new WavReader(micPath);
-            Assert.InRange(micReader.Duration.TotalSeconds, 0.7, 2.5);
+            double engineSeconds = latest?.Elapsed.TotalSeconds ?? 0;
+            Assert.InRange(micReader.Duration.TotalSeconds, engineSeconds - 0.35, engineSeconds + 0.35);
 
             Assert.Equal(0, systemSource.StopCount);
             Assert.Equal(0, systemSource.DisposeCount);
@@ -768,7 +798,7 @@ public class RecordingEngineTests
         await engine.StartAsync(Request(folder.Path, OutputMode.Separate, RecordingFormat.Wav,
             new RecordingSourceRequest(RecordingSourceKind.System),
             new RecordingSourceRequest(RecordingSourceKind.Microphone)));
-        await Task.Delay(600);
+        await WaitUntilAsync(() => Directory.GetFiles(folder.Path).Count(f => new FileInfo(f).Length > 2000) >= 2, 5_000);
 
         // App exit without an explicit Stop (crash, kill, OS termination) must not finalize or delete
         // the in-progress recording; it stays pending so the next launch can repair it.
@@ -961,8 +991,10 @@ public class RecordingEngineTests
             FakeAudioSource systemSource = Assert.Single(backend.CreatedSources, s => s.Kind == RecordingSourceKind.System);
             FakeAudioSource micSource = Assert.Single(backend.CreatedSources, s => s.Kind == RecordingSourceKind.Microphone);
 
-            await Task.Delay(1_500);
+            // The timeout ends before the 3 s blocked Start returns, so a frozen clock fails here.
+            await WaitUntilElapsedAsync(() => latest, 1.2, timeoutMilliseconds: 2_500);
             Assert.True(latest is not null && latest.Elapsed.TotalSeconds >= 1.2, $"Elapsed was only {latest?.Elapsed.TotalSeconds:0.00} s while microphone Start was blocked.");
+            Assert.False(micSource.IsRunning, "Microphone Start returned before the clock reached the minimum.");
             Assert.True(systemSource.IsRunning, "The system source did not start within the microphone start timeout.");
 
             var stopwatch = System.Diagnostics.Stopwatch.StartNew();

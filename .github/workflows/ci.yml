@@ -302,7 +302,7 @@ jobs:
       - name: Upload diagnostic listing
         uses: actions/upload-artifact@v4
         with:
-          name: SystemAudioRecording-macos-diagnostic-list-${{ matrix.rid }}
+          name: SystemAudioRecorder-macos-diagnostic-list-${{ matrix.rid }}
           path: diagnostic-list.txt
           if-no-files-found: error
           retention-days: 7
