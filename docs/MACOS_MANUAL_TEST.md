@@ -355,9 +355,9 @@ setting under Settings is still the folder you chose.
 5. **Drive removed during a recording (test recordings only).** Start a short test recording to
    the USB drive and, while it is recording, unplug the drive. Expected: the app does not crash or
    hang, leaves the recording state and shows an error that names the save folder. Connect the
-   drive again: use "Check now"/reopen the Record page and accept the repair offer; the part of
-   the recording the file system kept is recovered. If the drive lost the files, the app simply
-   reports that nothing could be repaired.
+   drive again with the Record page visible: wait about 5 seconds and accept the repair offer; if
+   no offer appears, restart the app. The part of the recording the file system kept is recovered.
+   If the drive lost the files, the app simply reports that nothing could be repaired.
 
 ## 13. What to report
 

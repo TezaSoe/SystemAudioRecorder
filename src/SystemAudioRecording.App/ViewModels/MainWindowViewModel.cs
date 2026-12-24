@@ -848,7 +848,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             }
             lock (_diskSpaceLock)
             {
-                if (_diskSpaceRequestedFolder is not null)
+                if (_diskSpaceRequestedFolder is not null
+                    && !string.Equals(_diskSpaceRequestedFolder, folder, StringComparison.Ordinal))
                     continue;
             }
             _dispatcher.Post(() => ApplyDiskSpaceReading(folder, folderExists, bytes));

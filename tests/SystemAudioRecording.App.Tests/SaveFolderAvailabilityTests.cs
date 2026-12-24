@@ -150,6 +150,12 @@ public class SaveFolderAvailabilityTests
     [Fact]
     public async Task DriveRemovedDuringRecording_LeavesRecordingStateWithFolderError_AndOffersRepairWhenBack()
     {
+        if (OperatingSystem.IsWindows())
+        {
+            // Windows refuses to rename a folder while the recording still has files open in it.
+            return;
+        }
+
         (VmHarness h, FakeTimeProvider time) = await CreateAsync();
         await using var guard = h;
         MainWindowViewModel vm = h.ViewModel;
@@ -161,6 +167,7 @@ public class SaveFolderAvailabilityTests
         await Wait.UntilAsync(
             () => Directory.EnumerateFiles(folder).Any(f => new FileInfo(f).Length > 0),
             what: "first audio written to disk");
+        string baseName = new PendingRecordingStore(folder).LoadAll().Single().Manifest.BaseName;
 
         Directory.Move(folder, moved);
         File.WriteAllText(folder, "drive removed");
@@ -179,7 +186,14 @@ public class SaveFolderAvailabilityTests
 
         await vm.RecoverPendingCommand.ExecuteAsync(null);
         await Wait.UntilAsync(() => !vm.HasCrashRepairPrompt, what: "repair to finish");
-        Assert.Contains(vm.Recordings, r => r.FileName.Contains("2026-", StringComparison.Ordinal) || r.FileName.EndsWith(".wav", StringComparison.Ordinal));
+        string[] repairedNames = vm.Recordings.Select(r => r.FileName).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+        Assert.Equal([baseName + "_microphone.wav", baseName + "_system.wav"], repairedNames);
+        foreach (string name in repairedNames)
+        {
+            string repairedPath = Path.Combine(folder, name);
+            Assert.True(File.Exists(repairedPath), repairedPath + " is missing");
+            Assert.True(new FileInfo(repairedPath).Length > 0, repairedPath + " is empty");
+        }
     }
 
     private static string WriteWav(string folder, string fileName, int seconds = 1, int sampleRate = 48_000, int channels = 1)

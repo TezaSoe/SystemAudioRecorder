@@ -276,4 +276,85 @@ public class DiskSpaceLineTests
             await Wait.UntilAsync(() => !vm.IsActive, what: "recording to stop");
         }
     }
+
+    private static List<string?> RecordDiskSpaceTexts(MainWindowViewModel vm)
+    {
+        var seen = new List<string?>();
+        vm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(MainWindowViewModel.DiskSpaceText))
+                lock (seen)
+                    seen.Add(vm.DiskSpaceText);
+        };
+        return seen;
+    }
+
+    [Fact]
+    public async Task SlowDrive_HeldReadIsShownAfterRelease_AndReadsNeverOverlap()
+    {
+        var disk = new FakeDiskSpaceProvider { AvailableBytes = 50_000_000_000 };
+        await using Setup s = await CreateAsync(disk: disk);
+        MainWindowViewModel vm = s.Vm;
+        List<string?> seen = RecordDiskSpaceTexts(vm);
+        using var gate = new ManualResetEventSlim(false);
+        disk.Gate = gate;
+        disk.AvailableBytes = 20_000_000_000;
+        int reads = disk.ReadCount;
+
+        s.Time.Advance(TimeSpan.FromSeconds(5));
+        await Wait.UntilAsync(() => disk.ReadCount == reads + 1, what: "held read to start");
+        s.Time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(reads + 1, disk.ReadCount);
+
+        disk.AvailableBytes = 30_000_000_000;
+        gate.Set();
+        const string second = "Free on this disk: 30.0 GB, enough for about 43 hours";
+        await Wait.UntilAsync(
+            () => disk.ReadCount >= reads + 2 && vm.DiskSpaceText == second,
+            what: "first value shown and second read finished (text=" + vm.DiskSpaceText + ", reads=" + disk.ReadCount + ")");
+        lock (seen)
+        {
+            Assert.NotEmpty(seen);
+            Assert.Equal("Free on this disk: 20.0 GB, enough for about 28 hours", seen[0]);
+        }
+        Assert.Equal(1, disk.MaxConcurrentReads);
+    }
+
+    [Fact]
+    public async Task SlowDrive_FolderChangedDuringHeldRead_OldFolderValueIsNeverShown()
+    {
+        var disk = new FakeDiskSpaceProvider { AvailableBytes = 50_000_000_000 };
+        await using Setup s = await CreateAsync(disk: disk);
+        MainWindowViewModel vm = s.Vm;
+        List<string?> seen = RecordDiskSpaceTexts(vm);
+        string otherFolder = Path.Combine(Path.GetTempPath(), "sar-held-read-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(otherFolder);
+        try
+        {
+            using var gate = new ManualResetEventSlim(false);
+            disk.Gate = gate;
+            disk.AvailableBytes = 10_000_000_000;
+            int reads = disk.ReadCount;
+            s.Time.Advance(TimeSpan.FromSeconds(5));
+            await Wait.UntilAsync(() => disk.ReadCount == reads + 1, what: "held read to start for the old folder");
+
+            s.Harness.Shell.FolderToPick = otherFolder;
+            await vm.ChooseSaveFolderCommand.ExecuteAsync(null);
+            Assert.Equal(otherFolder, vm.SaveFolder);
+            disk.AvailableBytes = 40_000_000_000;
+            gate.Set();
+            const string expected = "Free on this disk: 40.0 GB, enough for about 57 hours";
+            await Wait.UntilAsync(
+                () => disk.ReadCount >= reads + 2 && vm.DiskSpaceText == expected,
+                what: "new folder value (text=" + vm.DiskSpaceText + ", reads=" + disk.ReadCount + ")");
+            Assert.Equal(otherFolder, disk.RequestedFolders[^1]);
+            lock (seen)
+                Assert.DoesNotContain(seen, t => t is not null && t.StartsWith("Free on this disk: 10.0 GB", StringComparison.Ordinal));
+            Assert.Equal(1, disk.MaxConcurrentReads);
+        }
+        finally
+        {
+            Directory.Delete(otherFolder, recursive: true);
+        }
+    }
 }

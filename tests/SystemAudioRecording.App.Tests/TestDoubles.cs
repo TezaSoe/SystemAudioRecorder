@@ -202,6 +202,7 @@ internal sealed class FakeDiskSpaceProvider : IDiskSpaceProvider
 
     public long GetAvailableBytes(string folder)
     {
+        long bytes = AvailableBytes;
         lock (_gate)
         {
             _requestedFolders.Add(folder);
@@ -211,7 +212,7 @@ internal sealed class FakeDiskSpaceProvider : IDiskSpaceProvider
         try
         {
             Gate?.Wait();
-            return AvailableBytes;
+            return bytes;
         }
         finally
         {
