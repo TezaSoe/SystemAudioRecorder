@@ -4,6 +4,7 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using SystemAudioRecording.App.Services;
 using SystemAudioRecording.App.ViewModels;
+using SystemAudioRecording.Core;
 
 namespace SystemAudioRecording.App;
 
@@ -11,9 +12,21 @@ public partial class App : Application
 {
     private MainWindowViewModel? _viewModel;
 
+    internal MainWindowViewModel? ViewModel
+    {
+        get => _viewModel;
+        set => _viewModel = value;
+    }
+
     public override void Initialize()
     {
+        Name = AppConstants.Name;
         AvaloniaXamlLoader.Load(this);
+        var aboutItem = new NativeMenuItem($"About {AppConstants.Name}");
+        aboutItem.Click += (_, _) => _viewModel?.ShowAbout();
+        var menu = new NativeMenu();
+        menu.Items.Add(aboutItem);
+        NativeMenu.SetMenu(this, menu);
     }
 
     public override void OnFrameworkInitializationCompleted()
@@ -31,14 +44,7 @@ public partial class App : Application
                 tray: tray);
             _viewModel = viewModel;
             window = new MainWindow(viewModel);
-
-            viewModel.ShowMainWindowRequested += () =>
-            {
-                window.Show();
-                if (window.WindowState == WindowState.Minimized)
-                    window.WindowState = WindowState.Normal;
-                window.Activate();
-            };
+            var windowController = new AppWindowController(window, viewModel, TryGetFeature(typeof(IActivatableLifetime)) as IActivatableLifetime);
             viewModel.QuitRequested += () => desktop.Shutdown();
             desktop.ShutdownRequested += (_, args) =>
             {
@@ -48,23 +54,6 @@ public partial class App : Application
                     return;
                 args.Cancel = true;
                 _ = viewModel.RequestQuitAsync();
-            };
-
-            window.Closing += (_, args) =>
-            {
-                if (!viewModel.IsActive)
-                    return;
-                args.Cancel = true;
-                if (viewModel.CanHideWindowWhileRecording)
-                {
-                    window.Hide();
-                }
-                else
-                {
-                    viewModel.NotifyTrayUnavailable();
-                    window.Show();
-                    window.Activate();
-                }
             };
 
             desktop.MainWindow = window;

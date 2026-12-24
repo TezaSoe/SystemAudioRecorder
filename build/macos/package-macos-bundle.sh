@@ -38,7 +38,7 @@ plutil -lint "$OUTPUT_APP/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$OUTPUT_APP/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$VERSION" "$OUTPUT_APP/Contents/Info.plist"
 
-for key in CFBundleIdentifier CFBundleExecutable CFBundleName NSHighResolutionCapable \
+for key in CFBundleIdentifier CFBundleExecutable CFBundleName CFBundleDisplayName NSHighResolutionCapable \
            NSAudioCaptureUsageDescription NSMicrophoneUsageDescription; do
   value="$(/usr/libexec/PlistBuddy -c "Print :$key" "$OUTPUT_APP/Contents/Info.plist")"
   if [ -z "$value" ]; then
@@ -46,6 +46,12 @@ for key in CFBundleIdentifier CFBundleExecutable CFBundleName NSHighResolutionCa
     exit 1
   fi
 done
+
+PLIST_EXECUTABLE="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$OUTPUT_APP/Contents/Info.plist")"
+if [ "$PLIST_EXECUTABLE" != "$EXECUTABLE" ]; then
+  echo "Info.plist CFBundleExecutable '$PLIST_EXECUTABLE' does not match '$EXECUTABLE'" >&2
+  exit 1
+fi
 
 EXEC_PATH="$OUTPUT_APP/Contents/MacOS/$EXECUTABLE"
 test -x "$EXEC_PATH"

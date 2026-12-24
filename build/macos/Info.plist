@@ -5,15 +5,15 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleExecutable</key>
-    <string>SystemAudioRecording</string>
+    <string>SystemAudioRecorder</string>
     <key>CFBundleIdentifier</key>
     <string>com.tezasoe.systemaudiorecording</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>System Audio Recording</string>
+    <string>System Audio Recorder</string>
     <key>CFBundleDisplayName</key>
-    <string>System Audio Recording</string>
+    <string>System Audio Recorder</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -29,8 +29,8 @@
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>System Audio Recording records audio that apps play on this Mac, either the whole system or a single app, when you start a recording.</string>
+    <string>System Audio Recorder records audio that apps play on this Mac, either the whole system or a single app, when you start a recording.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>System Audio Recording records your microphone when you add a microphone source to a recording.</string>
+    <string>System Audio Recorder records your microphone when you add a microphone source to a recording.</string>
 </dict>
 </plist>

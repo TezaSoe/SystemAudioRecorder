@@ -75,6 +75,10 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     private bool _trayShown;
     private int _trayElapsedSeconds;
     private string? _trayUnavailableMessage;
+    private bool _windowVisible = true;
+    private bool _showWindowAfterStop;
+    private bool _stopAndQuitRequested;
+    private bool _quitRaised;
 
     private SourceChoice _systemSourceChoice;
     private bool _systemMicrophoneEnabled;
@@ -156,7 +160,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         _engine.StateChanged += state => _dispatcher.Post(() => ApplyState(state));
         _engine.StatusUpdated += status => _dispatcher.Post(() => ApplyStatus(status));
         _engine.Message += message => _dispatcher.Post(() => ApplyMessage(message));
-        _engine.Completed += result => _dispatcher.Post(() => ApplyCompleted(result));
+        _engine.Completed += result => _dispatcher.Post(() => ApplyCompleted(result, engineStopReturned: false));
 
         AcceptConsentCommand = new RelayCommand(AcceptConsent, () => IsConsentRequired);
         RefreshAppsCommand = new AsyncRelayCommand(RefreshAppsAsync, () => IsRefreshAppsEnabled);
@@ -732,6 +736,12 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         if (string.IsNullOrWhiteSpace(Converter.OutputFolder))
             Converter.SetDefaultOutputFolder(SaveFolder);
         SelectedSection = AppSection.Convert;
+    }
+
+    public void ShowAbout()
+    {
+        ShowSettingsPage();
+        ShowMainWindowRequested?.Invoke();
     }
 
     private void ShowSettingsPage()
@@ -1380,6 +1390,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         _ => string.Empty,
     };
 
+    public string AppName => AppConstants.Name;
+
     public string WindowTitle => State switch
     {
         RecordingState.Starting => $"Starting — {AppConstants.Name}",
@@ -1902,17 +1914,30 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public async Task StopAsync()
     {
         _stopRequestedByUser = true;
+        RecordingResult? result = null;
         try
         {
-            await _engine.StopAsync();
+            result = await _engine.StopAsync();
         }
         catch (InvalidOperationException)
         {
+            ResetStopRequests();
+            EnsureWindowReachable();
         }
         catch (Exception ex)
         {
             ErrorMessage = $"Could not stop cleanly: {ex.Message}";
+            ResetStopRequests();
+            ShowMainWindowRequested?.Invoke();
         }
+        if (result is not null)
+            ApplyCompleted(result, engineStopReturned: true);
+    }
+
+    private void ResetStopRequests()
+    {
+        _stopAndQuitRequested = false;
+        _showWindowAfterStop = false;
     }
 
     private async Task SwitchToMicrophoneAsync()
@@ -2025,7 +2050,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
                 Elapsed = TimeSpan.Zero;
 
             // A low-disk stop is the only automatic stop whose message becomes a persistent dialog.
-            if (state is RecordingState.Completed or RecordingState.Faulted && !_stopRequestedByUser
+            if (state is RecordingState.Completed or RecordingState.Faulted
                 && ResilienceMessage is null && _lastDiskSpaceMessage is not null)
                 SetPersistentResilience(_lastDiskSpaceMessage);
             _lastDiskSpaceMessage = null;
@@ -2222,15 +2247,45 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
                 ? RecordingSourceKind.Application
                 : RecordingSourceKind.System;
 
-    private void ApplyCompleted(RecordingResult result)
+    private void ApplyCompleted(RecordingResult result, bool engineStopReturned)
     {
         ApplyCompletedResult(result);
         if (_pendingTerminalState is { } terminal)
         {
+            if (_stopAndQuitRequested)
+            {
+                if (!engineStopReturned)
+                    return;
+                _pendingTerminalState = null;
+                _stopAndQuitRequested = false;
+                _showWindowAfterStop = false;
+                ApplyStateCore(terminal);
+                if (!HasQuitBlockingMessage(result))
+                {
+                    _quitRaised = true;
+                    RaiseQuit();
+                    return;
+                }
+                ShowMainWindowRequested?.Invoke();
+                return;
+            }
             _pendingTerminalState = null;
+            bool showWindow = _showWindowAfterStop || !_windowVisible;
+            _showWindowAfterStop = false;
+            if (showWindow)
+                ShowMainWindowRequested?.Invoke();
             ApplyStateCore(terminal);
         }
     }
+
+    private bool HasQuitBlockingMessage(RecordingResult result) =>
+        !result.Succeeded
+        || result.Error is not null
+        || result.ConversionErrors.Count > 0
+        || !string.IsNullOrWhiteSpace(result.Message)
+        || !string.IsNullOrWhiteSpace(ErrorMessage)
+        || !string.IsNullOrWhiteSpace(ResilienceMessage)
+        || !string.IsNullOrWhiteSpace(NoticeMessage);
 
     private void ApplyCompletedResult(RecordingResult result)
     {
@@ -2431,12 +2486,72 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     public bool HasTrayUnavailableMessage => !string.IsNullOrWhiteSpace(_trayUnavailableMessage);
 
+    public bool IsWindowVisible => _windowVisible;
+
+    public void SetWindowVisible(bool visible)
+    {
+        if (_windowVisible == visible)
+            return;
+        _windowVisible = visible;
+        OnPropertyChanged(nameof(IsWindowVisible));
+        if (IsActive)
+            UpdateTrayIndicator();
+        if (!visible && IsActive && (!_trayShown || _tray is not { IsAvailable: true }))
+            ShowMainWindowRequested?.Invoke();
+    }
+
     public void NotifyTrayUnavailable()
     {
         TrayUnavailableMessage = "This desktop has no tray area, so the window stays open while recording. Stop the recording to close the app.";
+        EnsureWindowReachable();
     }
 
     public void RaiseShowMainWindow() => ShowMainWindowRequested?.Invoke();
+
+    public void RaiseQuit() => QuitRequested?.Invoke();
+
+    private Task StopAndShowAsync()
+    {
+        if (!IsActive)
+        {
+            RaiseShowMainWindow();
+            return Task.CompletedTask;
+        }
+        _showWindowAfterStop = true;
+        return StopAsync();
+    }
+
+    private Task StopAndQuitAsync()
+    {
+        if (_stopAndQuitRequested || _quitRaised)
+            return Task.CompletedTask;
+        if (!IsActive)
+        {
+            if (HasQuitBlockingMessageForIdle())
+                RaiseShowMainWindow();
+            else
+            {
+                _quitRaised = true;
+                RaiseQuit();
+            }
+            return Task.CompletedTask;
+        }
+        _stopAndQuitRequested = true;
+        return StopAsync();
+    }
+
+    private bool HasQuitBlockingMessageForIdle() =>
+        !string.IsNullOrWhiteSpace(ErrorMessage)
+        || ResilienceMessage is not null
+        || !string.IsNullOrWhiteSpace(WarningMessage)
+        || !string.IsNullOrWhiteSpace(NoticeMessage)
+        || !string.IsNullOrWhiteSpace(TrayUnavailableMessage);
+
+    private void EnsureWindowReachable()
+    {
+        if (!_windowVisible)
+            ShowMainWindowRequested?.Invoke();
+    }
 
     public bool HasQuitConfirmation
     {
@@ -2497,9 +2612,9 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
         string statusText = State switch
         {
-            RecordingState.Paused => "Paused - System Audio Recording",
-            RecordingState.Converting => "Converting - System Audio Recording",
-            _ => $"Recording {ElapsedText} - System Audio Recording",
+            RecordingState.Paused => $"Paused - {AppConstants.Name}",
+            RecordingState.Converting => $"Converting - {AppConstants.Name}",
+            _ => $"Recording {ElapsedText} - {AppConstants.Name}",
         };
 
         try
@@ -2507,21 +2622,24 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             if (!_tray.IsAvailable)
             {
                 TrayUnavailableMessage = "This desktop has no tray area, so the recording indicator stays in the app window and the window stays open while recording.";
+                EnsureWindowReachable();
                 return;
             }
 
+            var actions = new TrayMenuActions(
+                ShowWindow: () => _dispatcher.Post(RaiseShowMainWindow),
+                StopRecording: () => _dispatcher.Post(() => _ = StopAsync()),
+                Quit: () => _dispatcher.Post(() => _ = RequestQuitAsync()),
+                StopAndShowWindow: () => _dispatcher.Post(() => _ = StopAndShowAsync()),
+                StopAndQuit: () => _dispatcher.Post(() => _ = StopAndQuitAsync()));
             if (!_trayShown)
             {
-                _tray.ShowRecording(
-                    statusText,
-                    () => _dispatcher.Post(RaiseShowMainWindow),
-                    () => _dispatcher.Post(() => _ = StopAsync()),
-                    () => _dispatcher.Post(() => _ = RequestQuitAsync()));
+                _tray.ShowRecording(statusText, actions, _windowVisible);
                 _trayShown = true;
             }
             else
             {
-                _tray.UpdateRecording(statusText);
+                _tray.UpdateRecording(statusText, _windowVisible);
             }
 
             TrayUnavailableMessage = null;
@@ -2530,6 +2648,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         {
             _trayShown = false;
             TrayUnavailableMessage = "The tray indicator could not be shown on this desktop. The recording indicator stays in the app window and the window stays open while recording.";
+            EnsureWindowReachable();
         }
     }
 

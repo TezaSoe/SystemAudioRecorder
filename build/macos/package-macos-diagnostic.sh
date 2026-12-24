@@ -15,7 +15,7 @@ PUBLISH_DIR="$1"
 RID="$2"
 OUTPUT_DIR="$3"
 VERSION="${4:-1.0.0}"
-APP="$OUTPUT_DIR/System Audio Recording Diagnostic.app"
+APP="$OUTPUT_DIR/System Audio Recorder Diagnostic.app"
 
 "$ROOT/build/macos/package-macos-bundle.sh" \
   "$PUBLISH_DIR" "$RID" "$APP" "$ROOT/build/macos/Diagnostic-Info.plist" "SystemAudioRecording.MacOS.Diagnostic" "$VERSION"

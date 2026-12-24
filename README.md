@@ -1,4 +1,4 @@
-# SystemAudioRecording
+# System Audio Recorder
 
 Status: in development. No release yet.
 

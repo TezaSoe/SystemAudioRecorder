@@ -5,24 +5,90 @@ using Avalonia.Platform;
 
 namespace SystemAudioRecording.App.Services;
 
+public sealed record TrayMenuActions(
+    Action ShowWindow,
+    Action StopRecording,
+    Action Quit,
+    Action StopAndShowWindow,
+    Action StopAndQuit);
+
 public interface ITrayIndicator
 {
     bool IsAvailable { get; }
     bool IsVisible { get; }
-    void ShowRecording(string statusText, Action onShowWindow, Action onStopRecording, Action onQuit);
-    void UpdateRecording(string statusText);
+    void ShowRecording(string statusText, TrayMenuActions actions, bool windowVisible);
+    void UpdateRecording(string statusText, bool windowVisible);
     void Hide();
+}
+
+// One NativeMenu object is created before the tray icon is attached and is never replaced.
+// Later menu changes rewrite its Items collection in place, which raises NativeMenu.NeedsUpdate so
+// the already-attached native menu (the macOS status item, the Linux status notifier) picks them up.
+internal sealed class TrayMenu
+{
+    private readonly NativeMenu _menu = new();
+    private readonly NativeMenuItem _statusItem;
+    private readonly NativeMenuItem _showItem;
+    private readonly NativeMenuItem _stopRecordingItem;
+    private readonly NativeMenuItem _quitItem;
+    private readonly NativeMenuItem _stopAndShowItem;
+    private readonly NativeMenuItem _stopAndQuitItem;
+    private readonly NativeMenuItemSeparator _separator = new();
+    private bool? _windowVisible;
+
+    internal TrayMenu(string statusText, TrayMenuActions actions)
+    {
+        _statusItem = new NativeMenuItem(statusText) { IsEnabled = false };
+        _showItem = new NativeMenuItem("Show window");
+        _showItem.Click += (_, _) => actions.ShowWindow();
+        _stopRecordingItem = new NativeMenuItem("Stop recording");
+        _stopRecordingItem.Click += (_, _) => actions.StopRecording();
+        _quitItem = new NativeMenuItem("Quit");
+        _quitItem.Click += (_, _) => actions.Quit();
+        _stopAndShowItem = new NativeMenuItem("Stop and show window");
+        _stopAndShowItem.Click += (_, _) => actions.StopAndShowWindow();
+        _stopAndQuitItem = new NativeMenuItem("Stop and quit");
+        _stopAndQuitItem.Click += (_, _) => actions.StopAndQuit();
+    }
+
+    internal NativeMenu Menu => _menu;
+
+    internal void SetStatus(string statusText)
+    {
+        if (_statusItem.Header?.ToString() != statusText)
+            _statusItem.Header = statusText;
+    }
+
+    internal void SetWindowVisible(bool windowVisible)
+    {
+        if (_windowVisible == windowVisible)
+            return;
+        _windowVisible = windowVisible;
+        _menu.Items.Clear();
+        _menu.Items.Add(_statusItem);
+        _menu.Items.Add(_separator);
+        _menu.Items.Add(_showItem);
+        if (windowVisible)
+        {
+            _menu.Items.Add(_stopRecordingItem);
+            _menu.Items.Add(_quitItem);
+        }
+        else
+        {
+            _menu.Items.Add(_stopAndShowItem);
+            _menu.Items.Add(_stopAndQuitItem);
+        }
+    }
 }
 
 public sealed class AvaloniaTrayIndicator : ITrayIndicator
 {
     private readonly Application _application;
     private TrayIcon? _icon;
-    private NativeMenuItem? _statusItem;
-    private Action? _onShowWindow;
-    private Action? _onStopRecording;
-    private Action? _onQuit;
+    private TrayMenu? _trayMenu;
+    private TrayMenuActions? _actions;
     private bool _attached;
+    private bool _windowVisible = true;
     private static bool? _linuxTrayAvailable;
 
     public AvaloniaTrayIndicator(Application application)
@@ -82,17 +148,20 @@ public sealed class AvaloniaTrayIndicator : ITrayIndicator
         return available;
     }
 
-    public void ShowRecording(string statusText, Action onShowWindow, Action onStopRecording, Action onQuit)
+    public void ShowRecording(string statusText, TrayMenuActions actions, bool windowVisible)
     {
-        _onShowWindow = onShowWindow;
-        _onStopRecording = onStopRecording;
-        _onQuit = onQuit;
+        _actions = actions;
+        _windowVisible = windowVisible;
         try
         {
-            if (_icon is null || !_attached)
+            if (_icon is null || !_attached || _trayMenu is null)
                 CreateIcon(statusText);
             else
+            {
+                _trayMenu.SetStatus(statusText);
+                _trayMenu.SetWindowVisible(windowVisible);
                 UpdateIcon(statusText);
+            }
         }
         catch (Exception)
         {
@@ -105,36 +174,24 @@ public sealed class AvaloniaTrayIndicator : ITrayIndicator
     {
         // The menu must exist before the tray icon is attached: on macOS the status item takes its
         // native menu during attach, and an icon attached with no menu can fail to appear.
-        var statusItem = new NativeMenuItem(statusText) { IsEnabled = false };
-        var showItem = new NativeMenuItem("Show window");
-        showItem.Click += (_, _) => _onShowWindow?.Invoke();
-        var stopItem = new NativeMenuItem("Stop recording");
-        stopItem.Click += (_, _) => _onStopRecording?.Invoke();
-        var quitItem = new NativeMenuItem("Quit");
-        quitItem.Click += (_, _) => _onQuit?.Invoke();
-        var menu = new NativeMenu();
-        menu.Items.Add(statusItem);
-        menu.Items.Add(new NativeMenuItemSeparator());
-        menu.Items.Add(showItem);
-        menu.Items.Add(stopItem);
-        menu.Items.Add(quitItem);
-
+        TrayMenu trayMenu = new(statusText, _actions ?? throw new InvalidOperationException("Tray actions are not set."));
+        trayMenu.SetWindowVisible(_windowVisible);
         var icon = new TrayIcon
         {
             Icon = LoadIcon(),
             ToolTipText = statusText,
-            Menu = menu,
+            Menu = trayMenu.Menu,
             IsVisible = true,
         };
         // macOS status items open their menu on click; TrayIcon.Clicked is not raised there.
         if (!OperatingSystem.IsMacOS())
-            icon.Clicked += (_, _) => _onShowWindow?.Invoke();
+            icon.Clicked += (_, _) => _actions?.ShowWindow();
 
         try
         {
             TrayIcon.SetIcons(_application, new TrayIcons { icon });
             _icon = icon;
-            _statusItem = statusItem;
+            _trayMenu = trayMenu;
             _attached = true;
         }
         catch
@@ -149,18 +206,17 @@ public sealed class AvaloniaTrayIndicator : ITrayIndicator
         if (_icon is null)
             return;
         _icon.ToolTipText = statusText;
-        if (_statusItem is not null)
-            _statusItem.Header = statusText;
         _icon.IsVisible = true;
     }
 
-    public void UpdateRecording(string statusText)
+    public void UpdateRecording(string statusText, bool windowVisible)
     {
-        if (_icon is null || !_attached)
+        _windowVisible = windowVisible;
+        if (_icon is null || !_attached || _trayMenu is null)
             return;
+        _trayMenu.SetStatus(statusText);
+        _trayMenu.SetWindowVisible(windowVisible);
         _icon.ToolTipText = statusText;
-        if (_statusItem is not null)
-            _statusItem.Header = statusText;
     }
 
     public void Hide()
@@ -176,7 +232,7 @@ public sealed class AvaloniaTrayIndicator : ITrayIndicator
             try { _icon.Dispose(); } catch { }
             _icon = null;
         }
-        _statusItem = null;
+        _trayMenu = null;
         _attached = false;
     }
 
@@ -184,7 +240,7 @@ public sealed class AvaloniaTrayIndicator : ITrayIndicator
     {
         try
         {
-            using var stream = AssetLoader.Open(new Uri("avares://SystemAudioRecording/Assets/tray-recording.png"));
+            using var stream = AssetLoader.Open(new Uri("avares://SystemAudioRecorder/Assets/tray-recording.png"));
             return new WindowIcon(stream);
         }
         catch

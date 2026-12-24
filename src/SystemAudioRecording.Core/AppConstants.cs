@@ -2,7 +2,7 @@ namespace SystemAudioRecording.Core;
 
 public static class AppConstants
 {
-    public const string Name = "System Audio Recording";
+    public const string Name = "System Audio Recorder";
     public const string CopyrightHolder = "Tay Zar (TezaSoe)";
     public const string CopyrightYear = "2026";
     public const string License = "MIT";

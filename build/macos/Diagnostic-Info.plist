@@ -11,9 +11,9 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>System Audio Recording Diagnostic</string>
+    <string>System Audio Recorder Diagnostic</string>
     <key>CFBundleDisplayName</key>
-    <string>System Audio Recording Diagnostic</string>
+    <string>System Audio Recorder Diagnostic</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -27,8 +27,8 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>System Audio Recording Diagnostic records audio that apps play on this Mac to check that system audio capture works.</string>
+    <string>System Audio Recorder Diagnostic records audio that apps play on this Mac to check that system audio capture works.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>System Audio Recording Diagnostic records your microphone for a few seconds to check that microphone capture works.</string>
+    <string>System Audio Recorder Diagnostic records your microphone for a few seconds to check that microphone capture works.</string>
 </dict>
 </plist>

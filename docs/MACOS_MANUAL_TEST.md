@@ -7,23 +7,23 @@ These steps check the macOS capture backend by hand on both an **Apple Silicon**
 
 1. The `.app` artifacts come from a CI run on `main`, or from **Actions → CI → "Run workflow"** with the branch selected. A pull request run has no `.app` artifacts (packaging and Apple Silicon jobs are skipped there). Open that green **CI** run.
 2. Scroll to **Artifacts** and download:
-   - `SystemAudioRecording-macos-app-osx-arm64.zip` on an Apple Silicon Mac, or `SystemAudioRecording-macos-app-osx-x64.zip` on an Intel Mac (the main app);
-   - `SystemAudioRecording-macos-diagnostic-osx-arm64.zip` or `SystemAudioRecording-macos-diagnostic-osx-x64.zip` (the command-line diagnostic tool);
-   - optionally `SystemAudioRecording-macos-diagnostic-list-<rid>.zip`, the text listing printed when CI launched the diagnostic on that architecture.
-3. Unzip both files into your `Downloads` folder. You get `System Audio Recording.app` and `System Audio Recording Diagnostic.app`.
+   - `SystemAudioRecorder-macos-app-osx-arm64.zip` on an Apple Silicon Mac, or `SystemAudioRecorder-macos-app-osx-x64.zip` on an Intel Mac (the main app);
+   - `SystemAudioRecorder-macos-diagnostic-osx-arm64.zip` or `SystemAudioRecorder-macos-diagnostic-osx-x64.zip` (the command-line diagnostic tool);
+   - optionally `SystemAudioRecorder-macos-diagnostic-list-<rid>.zip`, the text listing printed when CI launched the diagnostic on that architecture.
+3. Unzip both files into your `Downloads` folder. You get `System Audio Recorder.app` and `System Audio Recorder Diagnostic.app`.
 4. Browsers and other download tools mark files as quarantined. The bundles are ad-hoc signed (development signing, not a notarized Developer ID), so macOS will not open them by double-click yet. Do one of:
    - right-click the `.app` and choose **Open**, then confirm **Open** in the dialog; or
-   - run `xattr -dr com.apple.quarantine "$HOME/Downloads/System Audio Recording.app"` and the same for the diagnostic app.
+   - run `xattr -dr com.apple.quarantine "$HOME/Downloads/System Audio Recorder.app"` and the same for the diagnostic app.
 
 Expected: both apps launch. If macOS says the app is damaged, re-download the zip and use `ditto -x -k <zip> <folder>` or Finder to unzip it (some third-party unzippers drop code-signature metadata).
 
 ## 1. Permission prompt (repeat on Apple Silicon and Intel)
 
-1. Double-click `System Audio Recording Diagnostic.app` in Finder (it opens a Terminal window and runs the test).
+1. Double-click `System Audio Recorder Diagnostic.app` in Finder (it opens a Terminal window and runs the test).
    - The first run asks for **System Audio Recording** permission only when capture starts; the permission prompt may appear as "…wants to record this computer's audio" or under System Settings > Privacy & Security > Screen & System Audio Recording.
 2. When macOS asks, click **Allow**.
-3. Open **System Settings > Privacy & Security > Screen & System Audio Recording** and confirm *System Audio Recording Diagnostic* is listed and switched on.
-4. Also open **Privacy & Security > Microphone** and confirm *System Audio Recording Diagnostic* is listed (it appears after the microphone prompt, which the diagnostic triggers when it opens the microphone).
+3. Open **System Settings > Privacy & Security > Screen & System Audio Recording** and confirm *System Audio Recorder Diagnostic* is listed and switched on.
+4. Also open **Privacy & Security > Microphone** and confirm *System Audio Recorder Diagnostic* is listed (it appears after the microphone prompt, which the diagnostic triggers when it opens the microphone).
 
 Expected: no crash when the permission is denied or not yet granted. If the permission is skipped, the diagnostic still lists apps and devices and reports silent captures with a warning instead of crashing.
 
@@ -31,13 +31,13 @@ Expected: no crash when the permission is denied or not yet granted. If the perm
 
 1. In Terminal run:
    ```bash
-   "/Applications/System Audio Recording Diagnostic.app/Contents/MacOS/SystemAudioRecording.MacOS.Diagnostic" --list
+   "/Applications/System Audio Recorder Diagnostic.app/Contents/MacOS/SystemAudioRecording.MacOS.Diagnostic" --list
    ```
    (adjust the path if you unzipped elsewhere).
    - Expected: `Native helper: loaded from ...`, `Backend availability: supported`, `System audio capture (tap) API: present`, a list of apps currently playing audio (empty list if nothing is playing), and a list of input devices.
 2. Play some music or a video in one app (for example Music, Safari or Chrome) and speak into the microphone, then run:
    ```bash
-   "/Applications/System Audio Recording Diagnostic.app/Contents/MacOS/SystemAudioRecording.MacOS.Diagnostic" --seconds 5 --output ~/Desktop/sar-diagnostic
+   "/Applications/System Audio Recorder Diagnostic.app/Contents/MacOS/SystemAudioRecording.MacOS.Diagnostic" --seconds 5 --output ~/Desktop/sar-diagnostic
    ```
 3. Expected output:
    - `Apps playing audio`: the playing app is listed (for Chrome/Safari, look for the browser name, not only a "Helper" process).
@@ -49,7 +49,7 @@ Expected: no crash when the permission is denied or not yet granted. If the perm
 
 ## 3. Main app: whole system (repeat on Apple Silicon and Intel)
 
-1. Open `System Audio Recording.app` (right-click → Open on first launch). Allow the audio recording permission when asked; check System Settings > Privacy & Security > Screen & System Audio Recording lists *System Audio Recording* and *SystemAudioRecording* is on.
+1. Open `System Audio Recorder.app` (right-click → Open on first launch). Allow the audio recording permission when asked; check System Settings > Privacy & Security > Screen & System Audio Recording lists *System Audio Recorder* and it is switched on.
 2. Choose **whole system** as the source, start recording, play a video or music for ~15 seconds, then stop.
 3. Expected: elapsed time and the level meter move while audio plays; the recorder saves the output in the chosen folder; playing the file reproduces the audio. No other app is muted while recording.
 
@@ -132,9 +132,9 @@ These switches exist for the owner's test build. They have no UI and are off by 
 when launching the app from Terminal; `open --env` passes the variable to the app process:
 
 ```bash
-open --env SAR_TAP_AUTOSTART=1 "/Applications/System Audio Recording.app"
-open --env SAR_RENDER=software "/Applications/System Audio Recording.app"
-open --env SAR_DIAG_LOG=/tmp/sar-diag.log "/Applications/System Audio Recording.app"
+open --env SAR_TAP_AUTOSTART=1 "/Applications/System Audio Recorder.app"
+open --env SAR_RENDER=software "/Applications/System Audio Recorder.app"
+open --env SAR_DIAG_LOG=/tmp/sar-diag.log "/Applications/System Audio Recorder.app"
 ```
 
 | Variable | Values | Effect |
@@ -220,6 +220,52 @@ Console or TextEdit after reproducing a problem.
 7. **B7 — Consent reminder.** Accept consent: exactly one reminder shows under the Start button
    whenever the app is ready to record. Press Start: it is hidden while recording and returns after
    Stop.
+
+## 12c. Menu bar, hidden window and tray menu (PR #29 follow-up)
+
+1. **Application menu name.** Launch the app from the Dock or `open "System Audio Recorder.app"`. The
+   menu bar shows "System Audio Recorder" next to the Apple menu, not "Avalonia Application". Open
+   that menu: it has "About System Audio Recorder" (no "About Avalonia"), plus the usual Hide and
+   Quit items. Press Cmd+Q while idle: the app quits without a question; while recording: the "Stop
+   and save" question appears as before.
+2. **About item.** Choose "About System Audio Recorder" while idle: the main window comes forward
+   and shows the Settings page with the ABOUT card. Repeat while recording (also with the window
+   hidden): the window comes forward on Settings and the recording keeps running.
+3. **Window hidden while recording, then Stop and quit.** Start a recording (MP3), close the
+   window (it hides; the tray icon stays), choose "Stop and quit" in the tray menu. The tray icon
+   stays until the MP3 files exist; the `.wav` intermediate files are gone; the app quits with no
+   question and the files are in the save folder.
+4. **Hidden recording ends by itself.** Start a recording, close the window, and let the recorded
+   app exit or the recording stop itself (or choose "Stop recording" only when it is offered, i.e.
+   with the window visible): the window appears again with the result or error message. The app
+   never stays running with neither a window nor a tray icon.
+5. **Reopen while hidden.** While recording with the window hidden (and also when minimized),
+   click the Dock icon or run `open "System Audio Recorder.app"`: the window comes back (a
+   minimized window is restored) and the recording continues.
+6. **Tray menu follows visibility.** With the window visible (or minimized) the tray menu shows
+   "Show window", "Stop recording", "Quit". Close the window: the menu now shows "Show window",
+   "Stop and show window", "Stop and quit", with the status line still at the top. Click the
+   tray icon again to confirm the new items are really there; reopen the window and confirm the
+   original items return.
+7. **Stop and show window.** With the window hidden and recording, choose "Stop and show window":
+   the files are saved and the window appears with the result.
+8. **Failed save or conversion does not quit.** With the window hidden and recording to a folder
+   that becomes unwritable or full (or a conversion failure), choose "Stop and quit": the app does
+   not quit; the window appears with the error or low-disk message.
+9. **Menu item chosen twice.** Choose "Stop and quit" (or "Stop and show window") twice quickly,
+   and also after the recording has already stopped: nothing is duplicated and the app does not
+   crash.
+10. **Close and quit while idle.** With no recording running (also right after a finished
+    recording), click the red close button: the window closes and the app exits with no error,
+    no dialog and no window coming back. Launch again and press Cmd+Q (or choose Quit): the app
+    exits the same way.
+11. **"Stop and quit" while nothing is playing.** Start a recording with nothing playing (the
+    silence warning "No audio has been detected" appears), close the window and choose "Stop and
+    quit" in the tray menu: the files are saved and the app quits; it does not come back to the
+    window with the silence warning. Repeat after a live "Recording continues" notice (for
+    example reconnect a microphone while recording): "Stop and quit" still saves the files and
+    quits. If the recording stops because the disk is full while "Stop and quit" is chosen, the
+    app does not quit and the window appears with the low-disk message visible.
 
 ## 13. What to report
 

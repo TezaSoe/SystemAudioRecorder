@@ -7,7 +7,7 @@
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <Authors>Tay Zar (TezaSoe)</Authors>
     <Company>Tay Zar (TezaSoe)</Company>
-    <Product>System Audio Recording</Product>
+    <Product>System Audio Recorder</Product>
     <Copyright>Copyright (c) 2026 Tay Zar (TezaSoe)</Copyright>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <Version>1.0.0</Version>
