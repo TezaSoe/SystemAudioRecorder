@@ -1,6 +1,8 @@
 # System Audio Recorder
 
-Status: in development. No release yet.
+Status: version 1.0.0 for macOS is available. Linux and Windows are in development.
+
+[Download the latest release](https://github.com/TezaSoe/SystemAudioRecorder/releases/latest). The release page explains how to install and open the app.
 
 | Platform | Capture backend |
 | --- | --- |
