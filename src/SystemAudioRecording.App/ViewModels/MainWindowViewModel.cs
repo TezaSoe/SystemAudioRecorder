@@ -774,7 +774,11 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         && _diskSpaceValueFolder is not null
         && string.Equals(_diskSpaceValueFolder, SaveFolder, StringComparison.Ordinal);
 
-    public bool ShowSaveFolderMissingNotice => IsCurrentSaveFolderMissing;
+    private bool IsShowingMissingFolderError =>
+        _missingFolderErrorMessage is not null
+        && string.Equals(ErrorMessage, _missingFolderErrorMessage, StringComparison.Ordinal);
+
+    public bool ShowSaveFolderMissingNotice => IsCurrentSaveFolderMissing && !IsShowingMissingFolderError;
 
     public string? SaveFolderMissingNoticeText => ShowSaveFolderMissingNotice
         ? $"The save folder is not available: {SaveFolder}. Connect the drive or choose another folder."
@@ -782,7 +786,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     public bool IsLowDiskSpace => KnownDiskFreeBytes is long bytes && bytes <= RecordingEngine.DefaultLowDiskWarnBytes;
 
-    public bool ShowDiskSpaceLine => KnownDiskFreeBytes is long && !IsLowDiskSpace;
+    public bool ShowDiskSpaceLine => KnownDiskFreeBytes is long && !IsLowDiskSpace && !IsCurrentSaveFolderMissing;
 
     public bool ShowLowDiskSpaceWarning => IsLowDiskSpace;
 
@@ -915,6 +919,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(LowDiskSpaceText));
         OnPropertyChanged(nameof(ShowSaveFolderMissingNotice));
         OnPropertyChanged(nameof(SaveFolderMissingNoticeText));
+        OnPropertyChanged(nameof(StateText));
         UpdateWarningMessage();
     }
 
@@ -1696,7 +1701,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     public string StateText => State switch
     {
-        RecordingState.Idle => "Ready",
+        RecordingState.Idle => IsCurrentSaveFolderMissing ? "Save folder not available" : "Ready",
         RecordingState.Starting => "Starting…",
         RecordingState.Recording => "Recording",
         RecordingState.Paused => "Paused",
@@ -1749,7 +1754,12 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         private set
         {
             if (SetProperty(ref _errorMessage, value))
+            {
                 OnPropertyChanged(nameof(HasError));
+                OnPropertyChanged(nameof(ShowSaveFolderMissingNotice));
+                OnPropertyChanged(nameof(SaveFolderMissingNoticeText));
+                OnPropertyChanged(nameof(ShowDiskSpaceLine));
+            }
         }
     }
 
@@ -2738,6 +2748,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
                     folder = SaveFolder;
                 failureText = $"The recording stopped because the save folder is no longer available: {folder}. Connect the drive again to recover what was saved.";
                 _missingFolderErrorMessage = failureText;
+                ShowChangeSaveFolderAction = true;
             }
             if (result.Error is IOException or UnauthorizedAccessException
                 && !failureText.Contains(SaveFolder, StringComparison.Ordinal))

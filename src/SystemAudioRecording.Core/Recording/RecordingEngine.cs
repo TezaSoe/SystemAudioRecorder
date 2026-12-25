@@ -19,6 +19,9 @@ public sealed class RecordingEngine : IAsyncDisposable
     private readonly Func<DateTimeOffset> _now;
     public const long DefaultLowDiskWarnBytes = 200L * 1024 * 1024;
     public const long DefaultLowDiskStopBytes = 20L * 1024 * 1024;
+    public const int FirstFlushDelayMilliseconds = 1000;
+    public const int FlushIntervalMilliseconds = 2000;
+    public const int FlushCloseWaitMilliseconds = 500;
     private const int MicrophoneStartWaitTimeoutMilliseconds = 300;
     private const int IdlePaddingLagMilliseconds = 400;
     private const int StreamingPaddingLagMilliseconds = 400;
@@ -31,6 +34,10 @@ public sealed class RecordingEngine : IAsyncDisposable
     private readonly long _lowDiskWarnBytes;
     private readonly long _lowDiskStopBytes;
     private readonly long _diskCheckIntervalTicks;
+    private readonly long _firstFlushDelayTicks;
+    private readonly long _flushIntervalTicks;
+    private readonly TimeSpan _flushCloseWait;
+    private readonly Action<DiskFlushTarget> _flushToDisk;
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly RecordingStateMachine _machine = new();
     private Session? _session;
@@ -45,7 +52,11 @@ public sealed class RecordingEngine : IAsyncDisposable
         IDiskSpaceProvider? diskSpace = null,
         long lowDiskWarnBytes = DefaultLowDiskWarnBytes,
         long lowDiskStopBytes = DefaultLowDiskStopBytes,
-        TimeSpan? diskCheckInterval = null)
+        TimeSpan? diskCheckInterval = null,
+        TimeSpan? firstFlushDelay = null,
+        TimeSpan? flushInterval = null,
+        TimeSpan? flushCloseWait = null,
+        Action<DiskFlushTarget>? flushToDisk = null)
     {
         _backend = backend;
         _converter = converter;
@@ -56,6 +67,16 @@ public sealed class RecordingEngine : IAsyncDisposable
         _lowDiskWarnBytes = lowDiskWarnBytes;
         _lowDiskStopBytes = lowDiskStopBytes;
         _diskCheckIntervalTicks = (long)((diskCheckInterval ?? TimeSpan.FromMilliseconds(500)).TotalSeconds * Stopwatch.Frequency);
+        TimeSpan effectiveFirstFlush = firstFlushDelay ?? TimeSpan.FromMilliseconds(FirstFlushDelayMilliseconds);
+        TimeSpan effectiveFlushInterval = flushInterval ?? TimeSpan.FromMilliseconds(FlushIntervalMilliseconds);
+        if (effectiveFirstFlush <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(firstFlushDelay));
+        if (effectiveFlushInterval <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(flushInterval));
+        _firstFlushDelayTicks = (long)(effectiveFirstFlush.TotalSeconds * Stopwatch.Frequency);
+        _flushIntervalTicks = (long)(effectiveFlushInterval.TotalSeconds * Stopwatch.Frequency);
+        _flushCloseWait = flushCloseWait ?? TimeSpan.FromMilliseconds(FlushCloseWaitMilliseconds);
+        _flushToDisk = flushToDisk ?? (target => RandomAccess.FlushToDisk(target.Handle));
         _machine.StateChanged += (_, next) => StateChanged?.Invoke(next);
     }
 
@@ -137,7 +158,7 @@ public sealed class RecordingEngine : IAsyncDisposable
                 string displayName = source.DisplayName;
                 string tempFile = $".{baseName}.{key}.track.wav.part";
                 string tempPath = Path.Combine(session.Manifest.SaveFolder, tempFile);
-                var writer = new WavWriter(tempPath);
+                var writer = new WavWriter(tempPath, disposeWait: _flushCloseWait);
                 createdWriters.Add(writer);
                 session.Manifest.Tracks.Add(new TrackManifest
                 {
@@ -151,6 +172,8 @@ public sealed class RecordingEngine : IAsyncDisposable
 
             session.Store = new PendingRecordingStore(session.Manifest.SaveFolder);
             session.ManifestPath = session.Store.Save(session.Manifest);
+            session.Flusher = new DiskFlushCoordinator(_flushToDisk);
+            session.Flusher.TryRequest(Array.Empty<WavWriter>(), session.ManifestPath);
 
             foreach (IAudioSource source in createdSources)
             {
@@ -169,6 +192,7 @@ public sealed class RecordingEngine : IAsyncDisposable
         }
         catch (Exception)
         {
+            session?.Flusher?.Stop();
             foreach (WavWriter writer in createdWriters)
             {
                 try { await writer.DisposeAsync().ConfigureAwait(false); } catch { }
@@ -465,6 +489,7 @@ public sealed class RecordingEngine : IAsyncDisposable
         bool anyStarted = false;
         try
         {
+            session.NextRegularFlushTicks = Stopwatch.GetTimestamp() + _firstFlushDelayTicks;
             StartSources(session);
             anyStarted = true;
 
@@ -497,6 +522,8 @@ public sealed class RecordingEngine : IAsyncDisposable
                     foreach (TrackSession track in session.Tracks)
                         ProcessAvailable(track, session);
                     AlignSegmentEnds(session);
+                    FlushTracksNow(session);
+                    session.NextRegularFlushTicks = Stopwatch.GetTimestamp() + _flushIntervalTicks;
                     foreach (TrackSession track in session.Tracks)
                     {
                         track.Ring.Discard();
@@ -536,10 +563,12 @@ public sealed class RecordingEngine : IAsyncDisposable
                     PadTracksAlongClock(session);
                 }
 
+                MaybeFlushTracks(session, Stopwatch.GetTimestamp());
                 PublishStatusIfDue(session, force: false);
                 session.WakeEvent.Wait(5);
             }
 
+            session.Flusher?.Stop();
             StopSources(session);
             session.Clock.Stop();
             foreach (TrackSession track in session.Tracks)
@@ -553,6 +582,7 @@ public sealed class RecordingEngine : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            session.Flusher?.Stop();
             TryStopSources(session);
             session.Clock.Stop();
             foreach (TrackSession track in session.Tracks)
@@ -562,6 +592,26 @@ public sealed class RecordingEngine : IAsyncDisposable
 
             return new WorkerOutcome(ex, ex, session.Tracks.Any(t => t.Writer.FrameCount > 0));
         }
+    }
+
+    private void MaybeFlushTracks(Session session, long nowTicks)
+    {
+        if (nowTicks < session.NextRegularFlushTicks)
+            return;
+        session.NextRegularFlushTicks = nowTicks + _flushIntervalTicks;
+        FlushTracksNow(session);
+    }
+
+    private void FlushTracksNow(Session session)
+    {
+        if (session.Flusher is null)
+            return;
+        foreach (TrackSession track in session.Tracks)
+            track.Writer.FlushToOs();
+        var writers = new WavWriter[session.Tracks.Count];
+        for (int i = 0; i < session.Tracks.Count; i++)
+            writers[i] = session.Tracks[i].Writer;
+        session.Flusher.TryRequest(writers);
     }
 
     private static void FinishAndCloseWriter(TrackSession track)
@@ -1235,6 +1285,8 @@ public sealed class RecordingEngine : IAsyncDisposable
         public volatile bool AbandonForRecovery;
         public PendingRecordingStore Store { get; set; } = null!;
         public string ManifestPath { get; set; } = "";
+        public DiskFlushCoordinator? Flusher { get; set; }
+        public long NextRegularFlushTicks;
         public List<TrackSession> Tracks { get; } = [];
         public CancellationTokenSource Cancellation { get; } = new();
         public Stopwatch Clock { get; } = new();

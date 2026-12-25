@@ -18,13 +18,22 @@ public sealed class WavWriter : IAsyncDisposable, IDisposable
     private readonly int _channels;
     private readonly long _rf64ThresholdBytes;
     private readonly byte[] _pcmBuffer = new byte[64 * 1024];
+    private readonly object _flushGate = new();
+    private readonly TimeSpan _disposeWait;
     private long _dataBytes;
     private long _frameCount;
     private bool _rf64;
     private bool _finished;
     private bool _disposed;
+    private bool _flushInProgress;
+    private bool _closeRequested;
 
-    public WavWriter(string tempPath, int sampleRate = AppConstants.SampleRate, int channels = AppConstants.Channels, long? rf64ThresholdBytes = null)
+    public WavWriter(
+        string tempPath,
+        int sampleRate = AppConstants.SampleRate,
+        int channels = AppConstants.Channels,
+        long? rf64ThresholdBytes = null,
+        TimeSpan? disposeWait = null)
     {
         if (sampleRate < 8_000 || sampleRate > 384_000)
             throw new ArgumentOutOfRangeException(nameof(sampleRate));
@@ -35,6 +44,7 @@ public sealed class WavWriter : IAsyncDisposable, IDisposable
         _sampleRate = sampleRate;
         _channels = channels;
         _rf64ThresholdBytes = rf64ThresholdBytes ?? DefaultRf64Threshold;
+        _disposeWait = disposeWait ?? TimeSpan.FromMilliseconds(500);
         Directory.CreateDirectory(Path.GetDirectoryName(TempPath)!);
         _stream = new FileStream(TempPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read, 128 * 1024, FileOptions.SequentialScan);
         _stream.Write(new byte[HeaderSize]);
@@ -131,6 +141,66 @@ public sealed class WavWriter : IAsyncDisposable, IDisposable
         return Task.CompletedTask;
     }
 
+    /// <summary>Empties the FileStream buffer into the operating system without waiting for the drive.</summary>
+    public void FlushToOs()
+    {
+        lock (_flushGate)
+        {
+            if (_disposed || _closeRequested)
+                return;
+        }
+        _stream.Flush();
+    }
+
+    /// <summary>
+    /// Runs the slow flush to disk on the calling thread while holding the handle open.
+    /// Returns false when the file is closing or another flush already uses the handle.
+    /// </summary>
+    public bool TryFlushToDisk(Action<DiskFlushTarget> flush)
+    {
+        lock (_flushGate)
+        {
+            if (_disposed || _closeRequested || _flushInProgress)
+                return false;
+            _flushInProgress = true;
+        }
+
+        bool disposeStream = false;
+        try
+        {
+            flush(new DiskFlushTarget(TempPath, _stream.SafeFileHandle));
+        }
+        finally
+        {
+            lock (_flushGate)
+            {
+                _flushInProgress = false;
+                Monitor.PulseAll(_flushGate);
+                if (_closeRequested)
+                {
+                    _closeRequested = false;
+                    _disposed = true;
+                    disposeStream = true;
+                }
+            }
+            if (disposeStream)
+                ReleaseStream();
+        }
+        return true;
+    }
+
+    private void ReleaseStream()
+    {
+        try
+        {
+            _stream.Dispose();
+        }
+        catch
+        {
+            // The drive may already be gone; the file handle must still be released.
+        }
+    }
+
     private void RewriteHeader(bool placeholder)
     {
         long end = _stream.Position;
@@ -186,12 +256,37 @@ public sealed class WavWriter : IAsyncDisposable, IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
-            return;
-        _disposed = true;
+        lock (_flushGate)
+        {
+            if (_disposed || _closeRequested)
+                return;
+            _closeRequested = true;
+            if (_flushInProgress)
+            {
+                long deadline = Environment.TickCount64 + (long)Math.Max(0, _disposeWait.TotalMilliseconds);
+                while (_flushInProgress)
+                {
+                    long remaining = deadline - Environment.TickCount64;
+                    if (remaining <= 0)
+                        return;
+                    Monitor.Wait(_flushGate, (int)Math.Min(remaining, int.MaxValue));
+                }
+            }
+            if (_disposed)
+                return;
+            _closeRequested = false;
+            _disposed = true;
+        }
+
         // A header is only finalized by Finish. Disposing early leaves placeholder sizes so recovery can run.
-        _stream.Flush();
-        _stream.Dispose();
+        try
+        {
+            _stream.Flush();
+        }
+        finally
+        {
+            _stream.Dispose();
+        }
     }
 
     public ValueTask DisposeAsync()

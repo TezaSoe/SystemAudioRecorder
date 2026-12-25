@@ -127,8 +127,11 @@ public class ReviewFixesTests
         await Wait.UntilAsync(() => vm.ResilienceMessage?.Contains(persistentMessage, StringComparison.Ordinal) == true, what: "persistent fault message");
 
         disk.AvailableBytes = 5L * 1024 * 1024;
-        await Wait.UntilAsync(() => vm.State == RecordingState.Completed, what: "low-disk stop");
+        await Wait.UntilAsync(
+            () => vm.ResilienceMessage?.Contains("disk space is low", StringComparison.OrdinalIgnoreCase) == true,
+            what: "low-disk message");
 
+        Assert.Equal(RecordingState.Completed, vm.State);
         Assert.NotNull(vm.ResilienceMessage);
         Assert.Contains(persistentMessage, vm.ResilienceMessage, StringComparison.Ordinal);
         Assert.Contains("disk space is low", vm.ResilienceMessage, StringComparison.OrdinalIgnoreCase);
