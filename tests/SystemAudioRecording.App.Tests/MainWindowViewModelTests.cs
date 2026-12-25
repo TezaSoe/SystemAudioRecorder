@@ -179,14 +179,18 @@ public class MainWindowViewModelTests
         Assert.True(vm.IsAppsEnabled);
         Assert.Contains("2 apps", vm.AppsStatus);
 
-        vm.SelectedApp = vm.Apps[1];
+        AppChoice chosen = vm.Apps[1];
+        vm.SelectedApp = chosen;
         Assert.Equal("fake-b", h.Settings.Stored.DefaultApplicationId);
 
         h.Backend.ApplicationAvailable = false;
         await vm.RefreshAppsCommand.ExecuteAsync(null);
 
-        Assert.Empty(vm.Apps);
-        Assert.Null(vm.SelectedApp);
+        Assert.Single(vm.Apps);
+        Assert.Same(chosen, vm.Apps[0]);
+        Assert.Same(chosen, vm.SelectedApp);
+        Assert.False(chosen.IsPlaying);
+        Assert.Contains("Not playing audio right now", chosen.Detail);
         Assert.Contains("No apps are playing audio right now", vm.AppsStatus);
         Assert.True(vm.HasAppsStatus);
     }
@@ -329,6 +333,61 @@ public class MainWindowViewModelTests
         Assert.True(vm.IsMicrophoneMode);
         Assert.Equal(SpeakerCaptureMode.Microphone, h.Settings.Stored.SpeakerCaptureMode);
         Assert.Contains("Switched to microphone mode", vm.NoticeMessage);
+    }
+
+    [Fact]
+    public async Task SilenceOffer_NotShownInErrorBanner_AndClearedWhenRecordingEndsNormally()
+    {
+        await using VmHarness h = await SilentHarnessAsync(microphoneEnabled: false, OutputDeviceKind.Speakers);
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => vm.CanOfferSwitchToMicrophone, what: "silence switch offer");
+        Assert.True(vm.ShowSwitchToMicrophoneOffer);
+        Assert.False(vm.CanOfferSwitchInErrorBanner);
+
+        await StopAndWaitAsync(h);
+
+        Assert.False(vm.ShowSwitchToMicrophoneOffer);
+        Assert.False(vm.CanOfferSwitchToMicrophone);
+        Assert.False(vm.CanOfferSwitchInErrorBanner);
+    }
+
+    [Fact]
+    public async Task SwitchOffer_ShownInErrorBanner_OnlyAfterFailedSystemAudioStart()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        h.Probe.Device = new OutputDeviceInfo("Test Speakers", OutputDeviceKind.Speakers);
+        MainWindowViewModel vm = h.ViewModel;
+        await vm.InitializeAsync();
+        h.Backend.NextCreateFailure = new CaptureUnavailableException("System audio capture is unavailable right now.");
+
+        await vm.StartCommand.ExecuteAsync(null);
+
+        Assert.NotNull(vm.ErrorMessage);
+        Assert.True(vm.ShowSwitchToMicrophoneOffer);
+        Assert.True(vm.CanOfferSwitchInErrorBanner);
+
+        vm.DismissErrorCommand.Execute(null);
+        Assert.False(vm.ShowSwitchToMicrophoneOffer);
+        Assert.False(vm.CanOfferSwitchInErrorBanner);
+    }
+
+    [Fact]
+    public async Task MicrophoneMeter_FollowsCurrentDeviceName_WhenTheDeviceChanges()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        await h.ViewModel.InitializeAsync();
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => h.ViewModel.Tracks.Any(t => t.Key == "microphone"), what: "microphone meter");
+        TrackLevelViewModel track = h.ViewModel.Tracks.Single(t => t.Key == "microphone");
+        FakeAudioSource microphoneSource = h.Backend.CreatedSources.Last(s => s.Kind == RecordingSourceKind.Microphone);
+
+        microphoneSource.SimulateMicrophoneFallback("Built-in Microphone", isBuiltIn: true);
+        await Wait.UntilAsync(() => track.DisplayName == "Built-in Microphone", what: "meter to show the built-in microphone");
+
+        microphoneSource.SimulateMicrophoneFallback("Tay Zar's AirPods Pro", isBuiltIn: false);
+        await Wait.UntilAsync(() => track.DisplayName == "Tay Zar's AirPods Pro", what: "meter to show the AirPods again");
     }
 
     [Fact]
@@ -1104,7 +1163,9 @@ public class MainWindowViewModelTests
 
         await vm.RecoverPendingCommand.ExecuteAsync(null);
         Assert.False(vm.HasCrashRepairPrompt);
-        Assert.NotNull(vm.ResilienceMessage);
+        Assert.Null(vm.ResilienceMessage);
+        Assert.True(vm.HasResult);
+        Assert.StartsWith($"Recovered 1 file to {h.Folder.Path}:", vm.ResultMessage);
         Assert.True(vm.HasRecoveryConversionOffer);
         Assert.Contains("Opus", vm.RecoveryConversionOfferMessage);
         Assert.Contains("96", vm.RecoveryConversionOfferMessage);
@@ -1348,6 +1409,7 @@ public class MainWindowViewModelTests
 
         await StartAndWaitForRecordingAsync(h);
         await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "silence warning");
+        await Wait.UntilAsync(() => vm.CanOfferSwitchToMicrophone, what: "switch offer");
 
         Assert.True(vm.ShowSwitchToMicrophoneOffer);
         Assert.True(vm.CanOfferSwitchToMicrophone);
@@ -1412,6 +1474,7 @@ public class MainWindowViewModelTests
             vm.SelectedApp = vm.Apps.First();
             await StartAndWaitForRecordingAsync(h);
             await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "silence warning");
+            await Wait.UntilAsync(() => vm.CanOfferSwitchToMicrophone, what: "switch offer");
             Assert.True(vm.CanOfferSwitchToMicrophone);
             await StopAndWaitAsync(h);
         }
@@ -1421,6 +1484,7 @@ public class MainWindowViewModelTests
             MainWindowViewModel vm = h.ViewModel;
             await StartAndWaitForRecordingAsync(h);
             await Wait.UntilAsync(() => vm.WarningMessage is not null, what: "silence warning");
+            await Wait.UntilAsync(() => vm.CanOfferSwitchToMicrophone, what: "switch offer");
             Assert.True(vm.CanOfferSwitchToMicrophone);
             await StopAndWaitAsync(h);
         }
@@ -1602,8 +1666,10 @@ public class MainWindowViewModelTests
         Assert.Contains(remaining, p => p.Manifest.Id == activeManifestId);
         Assert.DoesNotContain(remaining, p => p.Manifest.Id == "crashed-before");
         Assert.Equal(RecordingState.Recording, vm.State);
-        Assert.NotNull(vm.ResilienceMessage);
-        Assert.DoesNotContain("Some steps reported", vm.ResilienceMessage);
+        Assert.Null(vm.ResilienceMessage);
+        Assert.True(vm.HasResult);
+        Assert.StartsWith($"Recovered 1 file to {h.Folder.Path}:", vm.ResultMessage);
+        Assert.DoesNotContain("Some steps reported", vm.ResultMessage);
 
         await StopAndWaitAsync(h);
     }
@@ -1739,17 +1805,21 @@ public class MainWindowViewModelTests
         await vm.InitializeAsync();
 
         Assert.Equal("WAV (lossless) — ~691 MB per hour per file", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Wav).Label);
-        Assert.Equal("MP3 — ~58 MB per hour per file at 128 kbps", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Mp3).Label);
-        Assert.Equal("Opus — ~29 MB per hour per file at 64 kbps", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Opus).Label);
+        Assert.Equal("MP3 — ~86 MB per hour per file at 192 kbps", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Mp3).Label);
+        Assert.Equal("Opus — ~43 MB per hour per file at 96 kbps", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Opus).Label);
 
         vm.SelectedFormatChoice = vm.FormatOptions.First(c => c.Value == RecordingFormat.Mp3);
         Assert.Equal("128 kbps — ~58 MB per hour per file", vm.BitrateChoices.Single(c => c.Value == 128).Label);
         Assert.Equal("192 kbps — ~86 MB per hour per file", vm.BitrateChoices.Single(c => c.Value == 192).Label);
         Assert.Equal("320 kbps — ~144 MB per hour per file", vm.BitrateChoices.Single(c => c.Value == 320).Label);
+        vm.SelectedBitrateChoice = vm.BitrateChoices.Single(c => c.Value == 192);
+        Assert.Equal("MP3 — ~86 MB per hour per file at 192 kbps", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Mp3).Label);
 
         vm.SelectedFormatChoice = vm.FormatOptions.First(c => c.Value == RecordingFormat.Opus);
         Assert.Equal("64 kbps — ~29 MB per hour per file", vm.BitrateChoices.Single(c => c.Value == 64).Label);
         Assert.Equal("96 kbps — ~43 MB per hour per file", vm.BitrateChoices.Single(c => c.Value == 96).Label);
+        vm.SelectedBitrateChoice = vm.BitrateChoices.Single(c => c.Value == 192);
+        Assert.Equal("Opus — ~86 MB per hour per file at 192 kbps", vm.FormatOptions.Single(c => c.Value == RecordingFormat.Opus).Label);
     }
 
     [Fact]

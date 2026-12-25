@@ -61,8 +61,10 @@ public sealed class TrackLevelViewModel : ObservableObject
 
     public void Update(TrackStatus status)
     {
-        DisplayName = status.DisplayName;
         IsMicrophone = status.SourceKey == "microphone";
+        DisplayName = IsMicrophone && !string.IsNullOrWhiteSpace(status.CurrentDeviceName)
+            ? status.CurrentDeviceName!
+            : status.DisplayName;
         Level = ToMeter(Math.Max(status.Level.Peak, status.Level.Rms));
         IsSilent = status.IsSilent;
         ZeroSignal = status.ZeroSignal;

@@ -10,6 +10,7 @@ public interface IAppShell
     void OpenFolder(string path);
     void OpenSystemSettings(bool microphone);
     void OpenFile(string path);
+    void OpenUrl(string url);
     Task<string?> PickFolderAsync(string? startFolder);
     Task<IReadOnlyList<string>> PickFilesAsync(string? startFolder);
 }
@@ -51,6 +52,22 @@ public sealed class DesktopAppShell : IAppShell
                 Process.Start(new ProcessStartInfo("open", $"\"{path}\"") { UseShellExecute = false });
             else
                 Process.Start(new ProcessStartInfo("xdg-open", $"\"{path}\"") { UseShellExecute = false });
+        }
+        catch
+        {
+        }
+    }
+
+    public void OpenUrl(string url)
+    {
+        try
+        {
+            if (OperatingSystem.IsWindows())
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            else if (OperatingSystem.IsMacOS())
+                Process.Start(new ProcessStartInfo("open", $"\"{url}\"") { UseShellExecute = false });
+            else
+                Process.Start(new ProcessStartInfo("xdg-open", $"\"{url}\"") { UseShellExecute = false });
         }
         catch
         {

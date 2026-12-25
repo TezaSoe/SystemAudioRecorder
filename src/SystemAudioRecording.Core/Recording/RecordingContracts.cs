@@ -71,8 +71,15 @@ public sealed class DriveInfoDiskSpaceProvider : IDiskSpaceProvider
     {
         try
         {
-            string root = Path.GetPathRoot(Path.GetFullPath(folder)) ?? folder;
-            return new DriveInfo(root).AvailableFreeSpace;
+            string fullPath = Path.GetFullPath(folder);
+            if (!Directory.Exists(fullPath))
+                return long.MaxValue;
+            if (OperatingSystem.IsWindows())
+            {
+                string root = Path.GetPathRoot(fullPath) ?? folder;
+                return new DriveInfo(root).AvailableFreeSpace;
+            }
+            return new DriveInfo(fullPath).AvailableFreeSpace;
         }
         catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException)
         {
