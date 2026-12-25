@@ -361,9 +361,9 @@ setting under Settings is still the folder you chose.
 4. **Change folder from the message.** With the drive missing, press **Change folder…**, pick a
    folder on the internal disk. The message is replaced by the free-space line and Settings shows
    the new folder.
-5. **Drive removed during a recording (test recordings only).** Start a short test recording to
-   the USB drive and, while it is recording, unplug the drive. Expected: the app does not crash or
-   hang, leaves the recording state, and the red banner says
+5. **Drive removed during a recording (test recordings only).** Start a test recording to the USB
+   drive and record for at least 10 seconds. Note the time when you unplug the drive. Expected: the
+   app does not crash or hang, leaves the recording state, and the red banner says
    `The recording stopped because the save folder is no longer available: <path>. Connect the
    drive again to recover what was saved.` There is no "Switch to microphone mode" button in that
    banner. Connect the drive again with the Record page visible: within about 5 seconds the red
@@ -373,7 +373,8 @@ setting under Settings is still the folder you chose.
    state text next to the buttons reads **Ready**, and the yellow notice in the OUTPUT card stays
    as it was. If some repair steps failed, a warning banner stays and names them. The part of the
    recording the file system kept is recovered; if the drive lost the files, the app reports that
-   nothing could be repaired.
+   nothing could be repaired. Check the recovered recording against the time you noted: at most
+   about 3 seconds are missing at the end. Repeat this test three times.
 
 ## 12f. PR #30 Mac check retest (record card, delete dialog, converter notes, recorder meter)
 

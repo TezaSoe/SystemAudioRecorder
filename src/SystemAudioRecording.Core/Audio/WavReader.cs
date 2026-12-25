@@ -214,7 +214,7 @@ public static class WavRepair
     /// </summary>
     public static long RepairInPlace(string path)
     {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
         if (stream.Length < WavWriter.HeaderSize)
             throw new InvalidDataException("The partial recording is shorter than a WAV header.");
 

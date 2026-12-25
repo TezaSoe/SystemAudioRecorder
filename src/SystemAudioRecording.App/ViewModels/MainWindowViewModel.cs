@@ -774,7 +774,11 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         && _diskSpaceValueFolder is not null
         && string.Equals(_diskSpaceValueFolder, SaveFolder, StringComparison.Ordinal);
 
-    public bool ShowSaveFolderMissingNotice => IsCurrentSaveFolderMissing;
+    private bool IsShowingMissingFolderError =>
+        _missingFolderErrorMessage is not null
+        && string.Equals(ErrorMessage, _missingFolderErrorMessage, StringComparison.Ordinal);
+
+    public bool ShowSaveFolderMissingNotice => IsCurrentSaveFolderMissing && !IsShowingMissingFolderError;
 
     public string? SaveFolderMissingNoticeText => ShowSaveFolderMissingNotice
         ? $"The save folder is not available: {SaveFolder}. Connect the drive or choose another folder."
@@ -782,7 +786,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     public bool IsLowDiskSpace => KnownDiskFreeBytes is long bytes && bytes <= RecordingEngine.DefaultLowDiskWarnBytes;
 
-    public bool ShowDiskSpaceLine => KnownDiskFreeBytes is long && !IsLowDiskSpace;
+    public bool ShowDiskSpaceLine => KnownDiskFreeBytes is long && !IsLowDiskSpace && !IsCurrentSaveFolderMissing;
 
     public bool ShowLowDiskSpaceWarning => IsLowDiskSpace;
 
@@ -915,6 +919,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(LowDiskSpaceText));
         OnPropertyChanged(nameof(ShowSaveFolderMissingNotice));
         OnPropertyChanged(nameof(SaveFolderMissingNoticeText));
+        OnPropertyChanged(nameof(StateText));
         UpdateWarningMessage();
     }
 
@@ -1517,10 +1522,11 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     private void DetectPendingRecordings(bool force = false)
     {
-        // Crash repair is a startup question only: showing the window again or re-running
-        // initialization must not reopen a prompt the user already dismissed or repaired.
-        // The one exception is a save folder that was missing at startup and came back later.
-        if (_crashRepairDismissed || (_pendingRecordingsChecked && !force))
+        // Showing the window again or re-running initialization must not reopen a prompt the
+        // user already dismissed or repaired. When the save folder comes back (force), check
+        // again: dismissed manifests were renamed and repaired ones deleted, so only a new
+        // interrupted recording can be found.
+        if (!force && (_crashRepairDismissed || _pendingRecordingsChecked))
             return;
         _pendingRecordingsChecked = true;
         try
@@ -1533,6 +1539,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             if (pending.Count == 0)
                 return;
             HasCrashRepairPrompt = true;
+            if (ResultMessage is not null && ResultMessage.StartsWith("Recovered ", StringComparison.Ordinal))
+                ResultMessage = null;
             CrashRepairMessage = pending.Count == 1
                 ? "A previous recording did not finish. Repair it now to recover the audio?"
                 : $"{pending.Count} previous recordings did not finish. Repair them now to recover the audio?";
@@ -1696,13 +1704,13 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     public string StateText => State switch
     {
-        RecordingState.Idle => "Ready",
+        RecordingState.Idle => IsCurrentSaveFolderMissing ? "Save folder not available" : "Ready",
         RecordingState.Starting => "Starting…",
         RecordingState.Recording => "Recording",
         RecordingState.Paused => "Paused",
         RecordingState.Stopping => "Stopping…",
         RecordingState.Converting => "Converting…",
-        RecordingState.Completed => "Saved",
+        RecordingState.Completed => IsCurrentSaveFolderMissing ? "Save folder not available" : "Saved",
         RecordingState.Faulted => "Stopped with an error",
         _ => string.Empty,
     };
@@ -1749,7 +1757,12 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         private set
         {
             if (SetProperty(ref _errorMessage, value))
+            {
                 OnPropertyChanged(nameof(HasError));
+                OnPropertyChanged(nameof(ShowSaveFolderMissingNotice));
+                OnPropertyChanged(nameof(SaveFolderMissingNoticeText));
+                OnPropertyChanged(nameof(ShowDiskSpaceLine));
+            }
         }
     }
 
@@ -2738,6 +2751,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
                     folder = SaveFolder;
                 failureText = $"The recording stopped because the save folder is no longer available: {folder}. Connect the drive again to recover what was saved.";
                 _missingFolderErrorMessage = failureText;
+                ShowChangeSaveFolderAction = true;
             }
             if (result.Error is IOException or UnauthorizedAccessException
                 && !failureText.Contains(SaveFolder, StringComparison.Ordinal))

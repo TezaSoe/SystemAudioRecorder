@@ -121,6 +121,15 @@
                 </Border>
 
                 <StackPanel Spacing="14" IsVisible="{Binding IsRecordPage}">
+                    <Border Classes="disk-warning" IsVisible="{Binding ShowLowDiskSpaceWarning}">
+                        <TextBlock Classes="disk-warning" Text="{Binding LowDiskSpaceText}" />
+                    </Border>
+                    <Border Classes="banner warning" IsVisible="{Binding ShowSaveFolderMissingNotice}">
+                        <StackPanel Spacing="8">
+                            <TextBlock Text="{Binding SaveFolderMissingNoticeText}" TextWrapping="Wrap" FontWeight="Medium" />
+                            <Button Content="Change folder…" Command="{Binding ChooseSaveFolderCommand}" HorizontalAlignment="Left" />
+                        </StackPanel>
+                    </Border>
                     <Border Classes="card" IsVisible="{Binding IsActive}">
                         <StackPanel Spacing="12">
                             <TextBlock Classes="section-title" Text="RECORDING" />
@@ -283,15 +292,6 @@
                             <TextBlock Classes="muted" Text="{Binding OutputSummary}" />
                             <TextBlock Classes="muted" Text="{Binding FormatSizeHint}" TextWrapping="Wrap" />
                             <TextBlock Classes="muted" Text="{Binding DiskSpaceText}" IsVisible="{Binding ShowDiskSpaceLine}" TextWrapping="Wrap" />
-                            <Border Classes="disk-warning" IsVisible="{Binding ShowLowDiskSpaceWarning}">
-                                <TextBlock Classes="disk-warning" Text="{Binding LowDiskSpaceText}" />
-                            </Border>
-                            <Border Classes="banner warning" IsVisible="{Binding ShowSaveFolderMissingNotice}">
-                                <StackPanel Spacing="8">
-                                    <TextBlock Text="{Binding SaveFolderMissingNoticeText}" TextWrapping="Wrap" FontWeight="Medium" />
-                                    <Button Content="Change folder…" Command="{Binding ChooseSaveFolderCommand}" HorizontalAlignment="Left" />
-                                </StackPanel>
-                            </Border>
                         </StackPanel>
                     </Border>
                 </StackPanel>

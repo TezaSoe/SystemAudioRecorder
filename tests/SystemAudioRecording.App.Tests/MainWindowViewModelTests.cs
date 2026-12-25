@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using SystemAudioRecording.App.Services;
 using SystemAudioRecording.App.ViewModels;
@@ -1893,6 +1894,51 @@ public class MainWindowViewModelTests
         Assert.Null(vm.LastResult);
         Assert.Contains("discarded", vm.ResultMessage, StringComparison.OrdinalIgnoreCase);
         Assert.Null(vm.ErrorMessage);
+    }
+
+    [Fact]
+    public async Task Discard_WhileFlushHeld_StopsAndDeletesAllFiles()
+    {
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        string? heldPath = null;
+        try
+        {
+            await using var h = new VmHarness(
+                settings: new InMemorySettingsService(BaseSettings()),
+                firstFlushDelay: TimeSpan.FromMilliseconds(100),
+                flushToDisk: target =>
+                {
+                    if (!target.Path.EndsWith(".part", StringComparison.Ordinal))
+                        return;
+                    heldPath = target.Path;
+                    entered.Set();
+                    release.Wait(TimeSpan.FromSeconds(5));
+                });
+            MainWindowViewModel vm = h.ViewModel;
+            await vm.InitializeAsync();
+            await StartAndWaitForRecordingAsync(h);
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(3)), "The first track flush did not start.");
+            Assert.NotNull(heldPath);
+            Assert.EndsWith(".part", heldPath, StringComparison.Ordinal);
+
+            vm.RequestDiscardCommand.Execute(null);
+            var stopWatch = Stopwatch.StartNew();
+            await vm.ConfirmDiscardCommand.ExecuteAsync(null);
+            stopWatch.Stop();
+
+            Assert.False(vm.IsActive);
+            Assert.True(stopWatch.Elapsed < TimeSpan.FromSeconds(2.0),
+                $"Discard took {stopWatch.Elapsed.TotalSeconds:0.0} s while a flush was held.");
+            Assert.Empty(Directory.GetFiles(h.Folder.Path, "*.wav"));
+            Assert.Empty(Directory.GetFiles(h.Folder.Path, "*.part"));
+            Assert.Null(vm.ErrorMessage);
+            Assert.Contains("discarded", vm.ResultMessage, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            release.Set();
+        }
     }
 
     [Fact]
