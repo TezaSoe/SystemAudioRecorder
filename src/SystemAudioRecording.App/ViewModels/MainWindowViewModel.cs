@@ -1522,10 +1522,11 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     private void DetectPendingRecordings(bool force = false)
     {
-        // Crash repair is a startup question only: showing the window again or re-running
-        // initialization must not reopen a prompt the user already dismissed or repaired.
-        // The one exception is a save folder that was missing at startup and came back later.
-        if (_crashRepairDismissed || (_pendingRecordingsChecked && !force))
+        // Showing the window again or re-running initialization must not reopen a prompt the
+        // user already dismissed or repaired. When the save folder comes back (force), check
+        // again: dismissed manifests were renamed and repaired ones deleted, so only a new
+        // interrupted recording can be found.
+        if (!force && (_crashRepairDismissed || _pendingRecordingsChecked))
             return;
         _pendingRecordingsChecked = true;
         try
@@ -1538,6 +1539,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             if (pending.Count == 0)
                 return;
             HasCrashRepairPrompt = true;
+            if (ResultMessage is not null && ResultMessage.StartsWith("Recovered ", StringComparison.Ordinal))
+                ResultMessage = null;
             CrashRepairMessage = pending.Count == 1
                 ? "A previous recording did not finish. Repair it now to recover the audio?"
                 : $"{pending.Count} previous recordings did not finish. Repair them now to recover the audio?";

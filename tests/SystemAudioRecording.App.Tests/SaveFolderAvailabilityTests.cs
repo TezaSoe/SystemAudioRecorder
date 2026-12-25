@@ -302,6 +302,173 @@ public class SaveFolderAvailabilityTests
         return path;
     }
 
+    [Fact]
+    public async Task DismissedOffer_ThenFolderReturnsWithInterruptedRecording_OffersAndRepairsBothFiles()
+    {
+        (VmHarness h, FakeTimeProvider time) = await CreateAsync();
+        await using var guard = h;
+        MainWindowViewModel vm = h.ViewModel;
+        string folder = h.Folder.Path;
+        SaveCrashedRecording(folder, "old-offer");
+        await vm.InitializeAsync();
+        Assert.True(vm.HasCrashRepairPrompt);
+        vm.DismissCrashRepairCommand.Execute(null);
+        Assert.False(vm.HasCrashRepairPrompt);
+
+        const string baseName = "2026-12-02_10-00-00_new";
+        SaveInterruptedTwoTrackRecording(folder, "new-recording", baseName);
+        await HideAndBringBackFolderAsync(h, time);
+        await Wait.UntilAsync(() => vm.HasCrashRepairPrompt, what: "new interrupted recording offered after the folder returns");
+
+        await vm.RecoverPendingCommand.ExecuteAsync(null);
+        await Wait.UntilAsync(() => !vm.HasCrashRepairPrompt, what: "repair to finish");
+        string[] repairedNames = vm.Recordings.Select(r => r.FileName).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+        Assert.Equal([baseName + "_microphone.wav", baseName + "_system.wav"], repairedNames);
+        foreach (string name in repairedNames)
+        {
+            string path = Path.Combine(folder, name);
+            Assert.True(File.Exists(path), path + " is missing");
+            Assert.True(new FileInfo(path).Length > 0, path + " is empty");
+        }
+    }
+
+    [Fact]
+    public async Task DismissedOffer_TwoInterruptedRecordingsInARow_BothOffered_AndOnlyNewestRepaired()
+    {
+        (VmHarness h, FakeTimeProvider time) = await CreateAsync();
+        await using var guard = h;
+        MainWindowViewModel vm = h.ViewModel;
+        string folder = h.Folder.Path;
+        SaveCrashedRecording(folder, "old-offer");
+        await vm.InitializeAsync();
+        Assert.True(vm.HasCrashRepairPrompt);
+        vm.DismissCrashRepairCommand.Execute(null);
+        Assert.False(vm.HasCrashRepairPrompt);
+
+        const string firstBaseName = "2026-12-02_10-00-00_first";
+        SaveInterruptedTwoTrackRecording(folder, "first-recording", firstBaseName);
+        await HideAndBringBackFolderAsync(h, time);
+        await Wait.UntilAsync(() => vm.HasCrashRepairPrompt, what: "first interrupted recording offered");
+        await vm.RecoverPendingCommand.ExecuteAsync(null);
+        await Wait.UntilAsync(() => !vm.HasCrashRepairPrompt, what: "first repair to finish");
+        Assert.True(vm.HasResult);
+        Assert.StartsWith("Recovered 2 files", vm.ResultMessage);
+
+        const string secondBaseName = "2026-12-02_10-05-00_second";
+        SaveInterruptedTwoTrackRecording(folder, "second-recording", secondBaseName);
+        await HideAndBringBackFolderAsync(h, time);
+        await Wait.UntilAsync(() => vm.HasCrashRepairPrompt, what: "second interrupted recording offered");
+        Assert.False(vm.HasResult);
+        Assert.Null(vm.ResultMessage);
+
+        await vm.RecoverPendingCommand.ExecuteAsync(null);
+        await Wait.UntilAsync(() => !vm.HasCrashRepairPrompt, what: "second repair to finish");
+        Assert.True(vm.HasResult);
+        Assert.StartsWith("Recovered 2 files", vm.ResultMessage);
+        Assert.Contains(secondBaseName + "_microphone.wav", vm.ResultMessage);
+        Assert.Contains(secondBaseName + "_system.wav", vm.ResultMessage);
+        Assert.DoesNotContain(firstBaseName, vm.ResultMessage);
+        string[] repairedNames = vm.Recordings.Select(r => r.FileName).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+        Assert.Equal(
+            [
+                firstBaseName + "_microphone.wav",
+                firstBaseName + "_system.wav",
+                secondBaseName + "_microphone.wav",
+                secondBaseName + "_system.wav",
+            ],
+            repairedNames);
+    }
+
+    [Fact]
+    public async Task DismissedOffer_ThenFolderReturnsWithNothingNew_NoOffer()
+    {
+        (VmHarness h, FakeTimeProvider time) = await CreateAsync();
+        await using var guard = h;
+        MainWindowViewModel vm = h.ViewModel;
+        string folder = h.Folder.Path;
+        SaveCrashedRecording(folder, "old-offer");
+        await vm.InitializeAsync();
+        Assert.True(vm.HasCrashRepairPrompt);
+        vm.DismissCrashRepairCommand.Execute(null);
+        Assert.False(vm.HasCrashRepairPrompt);
+
+        await HideAndBringBackFolderAsync(h, time);
+        Assert.False(vm.HasCrashRepairPrompt);
+        Assert.Null(vm.CrashRepairMessage);
+    }
+
+    [Fact]
+    public async Task DismissedOffer_ThenWindowHiddenAndShown_NoOffer()
+    {
+        (VmHarness h, _) = await CreateAsync();
+        await using var guard = h;
+        MainWindowViewModel vm = h.ViewModel;
+        string folder = h.Folder.Path;
+        SaveCrashedRecording(folder, "old-offer");
+        await vm.InitializeAsync();
+        Assert.True(vm.HasCrashRepairPrompt);
+        vm.DismissCrashRepairCommand.Execute(null);
+        Assert.False(vm.HasCrashRepairPrompt);
+
+        vm.SetWindowVisible(false);
+        vm.SetWindowVisible(true);
+        await vm.DiskSpaceRefreshTask;
+        Assert.False(vm.HasCrashRepairPrompt);
+        Assert.Null(vm.CrashRepairMessage);
+    }
+
+    private static async Task HideAndBringBackFolderAsync(VmHarness h, FakeTimeProvider time)
+    {
+        MainWindowViewModel vm = h.ViewModel;
+        string folder = h.Folder.Path;
+        string moved = folder + "-moved";
+        Directory.Move(folder, moved);
+        time.Advance(TimeSpan.FromSeconds(5));
+        await vm.DiskSpaceRefreshTask;
+        await Wait.UntilAsync(() => vm.ShowSaveFolderMissingNotice, what: "missing folder notice");
+
+        Directory.Move(moved, folder);
+        time.Advance(TimeSpan.FromSeconds(5));
+        await vm.DiskSpaceRefreshTask;
+        await Wait.UntilAsync(() => !vm.ShowSaveFolderMissingNotice, what: "folder available again");
+    }
+
+    private static void SaveInterruptedTwoTrackRecording(string folder, string id, string baseName)
+    {
+        var tracks = new (string SourceKey, string Kind, string DisplayName)[]
+        {
+            ("microphone", "Microphone", "Microphone"),
+            ("system", "System", "System"),
+        };
+        var trackManifests = new List<TrackManifest>();
+        foreach ((string sourceKey, string kind, string displayName) in tracks)
+        {
+            string tempFile = "." + baseName + "." + sourceKey + ".track.wav.part";
+            var writer = new WavWriter(Path.Combine(folder, tempFile));
+            writer.WriteFrames(new float[24_000 * 2], 24_000);
+            writer.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            trackManifests.Add(new TrackManifest
+            {
+                SourceKey = sourceKey,
+                Kind = kind == "Microphone" ? RecordingSourceKind.Microphone : RecordingSourceKind.System,
+                DisplayName = displayName,
+                TempFileName = tempFile,
+            });
+        }
+        var manifest = new RecordingManifest
+        {
+            Id = id,
+            StartedAt = DateTimeOffset.Now,
+            SaveFolder = folder,
+            BaseName = baseName,
+            OutputMode = OutputMode.Separate,
+            Format = RecordingFormat.Wav,
+            BitrateKbps = 96,
+            Tracks = trackManifests,
+        };
+        new PendingRecordingStore(folder).Save(manifest);
+    }
+
     private static void SaveCrashedRecording(string folder, string id)
     {
         string baseName = "2026-12-17_10-00-00_system";
