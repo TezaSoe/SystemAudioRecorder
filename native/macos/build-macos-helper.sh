@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds libsystemaudiorecording_macos.dylib, the native helper behind
-# SystemAudioRecording.Audio.MacOS. Run on macOS with the Xcode command line tools.
+# TezaSoe.SystemAudioRecording.Audio.MacOS. Run on macOS with the Xcode command line tools.
 #
 #   build-macos-helper.sh [arm64|x86_64] [output-dir]
 #

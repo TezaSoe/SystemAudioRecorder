@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>TezaSoe.SystemAudioRecording.Audio.Linux</RootNamespace>
+    <AssemblyName>TezaSoe.SystemAudioRecording.Audio.Linux</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\TezaSoe.SystemAudioRecording.Core\TezaSoe.SystemAudioRecording.Core.csproj" />
+  </ItemGroup>
+</Project>

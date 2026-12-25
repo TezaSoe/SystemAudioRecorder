@@ -1,9 +1,9 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
-using SystemAudioRecording.Audio.MacOS;
-using SystemAudioRecording.Core.Audio;
-using SystemAudioRecording.Core.Models;
+using TezaSoe.SystemAudioRecording.Audio.MacOS;
+using TezaSoe.SystemAudioRecording.Core.Audio;
+using TezaSoe.SystemAudioRecording.Core.Models;
 
 namespace SystemAudioRecording.MacOS.Diagnostic;
 
@@ -36,7 +36,7 @@ internal static class Program
 
         Console.WriteLine("System Audio Recorder Diagnostic — macOS capture diagnostic");
         Console.WriteLine($"OS: {RuntimeInformation.OSDescription} ({RuntimeInformation.ProcessArchitecture})");
-        Console.WriteLine($"Application name: {SystemAudioRecording.Core.AppConstants.Name}");
+        Console.WriteLine($"Application name: {TezaSoe.SystemAudioRecording.Core.AppConstants.Name}");
 
         bool loaded = MacAudioNative.TryLoad(out string? loadError);
         Console.WriteLine(loaded

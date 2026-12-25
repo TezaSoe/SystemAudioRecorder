@@ -1,9 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <RootNamespace>SystemAudioRecording.Audio.Linux</RootNamespace>
-    <AssemblyName>SystemAudioRecording.Audio.Linux</AssemblyName>
-  </PropertyGroup>
-  <ItemGroup>
-    <ProjectReference Include="..\SystemAudioRecording.Core\SystemAudioRecording.Core.csproj" />
-  </ItemGroup>
-</Project>

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Packages the self-contained publish output of SystemAudioRecording.App as an ad-hoc signed
+# Packages the self-contained publish output of SystemAudioRecorder.App as an ad-hoc signed
 # "System Audio Recorder.app" bundle.
 #
 #   package-macos-app.sh <publish-dir> <rid> <output-dir> [version]

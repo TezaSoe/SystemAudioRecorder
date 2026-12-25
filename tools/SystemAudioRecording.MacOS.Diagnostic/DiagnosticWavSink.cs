@@ -1,6 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
-using SystemAudioRecording.Core.Audio;
+using TezaSoe.SystemAudioRecording.Core.Audio;
 
 namespace SystemAudioRecording.MacOS.Diagnostic;
 
