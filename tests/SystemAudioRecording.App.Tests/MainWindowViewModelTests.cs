@@ -179,14 +179,18 @@ public class MainWindowViewModelTests
         Assert.True(vm.IsAppsEnabled);
         Assert.Contains("2 apps", vm.AppsStatus);
 
-        vm.SelectedApp = vm.Apps[1];
+        AppChoice chosen = vm.Apps[1];
+        vm.SelectedApp = chosen;
         Assert.Equal("fake-b", h.Settings.Stored.DefaultApplicationId);
 
         h.Backend.ApplicationAvailable = false;
         await vm.RefreshAppsCommand.ExecuteAsync(null);
 
-        Assert.Empty(vm.Apps);
-        Assert.Null(vm.SelectedApp);
+        Assert.Single(vm.Apps);
+        Assert.Same(chosen, vm.Apps[0]);
+        Assert.Same(chosen, vm.SelectedApp);
+        Assert.False(chosen.IsPlaying);
+        Assert.Contains("Not playing audio right now", chosen.Detail);
         Assert.Contains("No apps are playing audio right now", vm.AppsStatus);
         Assert.True(vm.HasAppsStatus);
     }

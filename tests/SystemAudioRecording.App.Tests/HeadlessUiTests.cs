@@ -1,4 +1,5 @@
 using System.IO;
+using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
@@ -9,6 +10,7 @@ using SystemAudioRecording.App.Services;
 using SystemAudioRecording.App.ViewModels;
 using SystemAudioRecording.Core.Audio;
 using SystemAudioRecording.Core.Models;
+using SystemAudioRecording.Core.Recording;
 using SystemAudioRecording.Core.Settings;
 using Xunit;
 
@@ -476,7 +478,9 @@ public class HeadlessUiTests
 
             ComboBox combo = window.GetVisualDescendants().OfType<ComboBox>()
                 .First(c => c.IsEffectivelyVisible && ReferenceEquals(c.ItemsSource, vm.Microphones));
-            combo.SelectedItem = microphoneB;
+            MicrophoneChoice itemA = vm.Microphones.Single(m => m.Id == "mic-a");
+            MicrophoneChoice itemB = vm.Microphones.Single(m => m.Id == "mic-b");
+            combo.SelectedItem = itemB;
             Dispatcher.UIThread.RunJobs();
             Assert.Equal("mic-b", vm.SelectedMicrophone?.Id);
             Assert.Equal("mic-b", harness.Settings.Stored.DefaultMicrophoneId);
@@ -490,8 +494,8 @@ public class HeadlessUiTests
 
             Assert.Equal("mic-b", vm.SelectedMicrophone?.Id);
             Assert.Equal("mic-b", harness.Settings.Stored.DefaultMicrophoneId);
-            Assert.Same(microphoneB, vm.Microphones.Single(m => m.Id == "mic-b"));
-            Assert.Same(microphoneA, vm.Microphones.Single(m => m.Id == "mic-a"));
+            Assert.Same(itemB, vm.Microphones.Single(m => m.Id == "mic-b"));
+            Assert.Same(itemA, vm.Microphones.Single(m => m.Id == "mic-a"));
             Assert.Contains("USB Microphone", VisibleComboText(combo));
         }
         finally
@@ -525,7 +529,9 @@ public class HeadlessUiTests
 
             ComboBox combo = window.GetVisualDescendants().OfType<ComboBox>()
                 .First(c => c.IsEffectivelyVisible && ReferenceEquals(c.ItemsSource, vm.Apps));
-            combo.SelectedItem = appA;
+            AppChoice itemA = vm.Apps.Single(a => a.Id == "app-a");
+            AppChoice itemB = vm.Apps.Single(a => a.Id == "app-b");
+            combo.SelectedItem = itemA;
             Dispatcher.UIThread.RunJobs();
             Assert.Equal("app-a", vm.SelectedApp?.Id);
             Assert.Equal("app-a", harness.Settings.Stored.DefaultApplicationId);
@@ -539,14 +545,171 @@ public class HeadlessUiTests
 
             Assert.Equal("app-a", vm.SelectedApp?.Id);
             Assert.Equal("app-a", harness.Settings.Stored.DefaultApplicationId);
-            Assert.Same(appA, vm.Apps.Single(a => a.Id == "app-a"));
-            Assert.Same(appB, vm.Apps.Single(a => a.Id == "app-b"));
+            Assert.Same(itemA, vm.Apps.Single(a => a.Id == "app-a"));
+            Assert.Same(itemB, vm.Apps.Single(a => a.Id == "app-b"));
             Assert.Contains("Music", VisibleComboText(combo));
         }
         finally
         {
             window.Close();
             harness.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task AppBox_VisibleText_FollowsChosenApp_WhileIdle_StopsThenPlaysAgain()
+    {
+        var appA = new AudioAppInfo("app-a", "Music", "Music", 10, false);
+        var appB = new AudioAppInfo("app-b", "Podcasts", "Podcasts", 11, true);
+        (MainWindow window, MainWindowViewModel vm, VmHarness harness) = ShowWindowWithDevices(
+            [],
+            new AppSettings
+            {
+                ConsentAcknowledged = true,
+                DefaultScope = CaptureScope.Application,
+                DefaultApplicationId = "app-b",
+            });
+        harness.Backend.AppsOverride = [appA, appB];
+        try
+        {
+            await vm.InitializeAsync();
+            vm.IsScopeApplicationSelected = true;
+            await WaitWithUiAsync(() => !vm.IsLoadingApps && vm.Apps.Count == 2 && vm.SelectedApp?.Id == "app-b", "initial app list");
+            await vm.RefreshAppsAsync();
+            await PumpUiAsync();
+            ComboBox combo = window.GetVisualDescendants().OfType<ComboBox>()
+                .First(c => c.IsEffectivelyVisible && ReferenceEquals(c.ItemsSource, vm.Apps));
+            object chosen = vm.SelectedApp!;
+            Assert.Contains("Podcasts", VisibleComboText(combo));
+            Assert.DoesNotContain("Not playing audio right now", VisibleComboText(combo));
+
+            harness.Backend.AppsOverride = [new AudioAppInfo("app-a", "Music", "Music", 10, false)];
+            harness.Backend.RaiseAppsChanged();
+            await WaitWithUiAsync(() => !vm.IsLoadingApps && VisibleComboText(combo).Contains("Not playing audio right now"), "chosen app to show as not playing");
+            Assert.Same(chosen, vm.SelectedApp);
+            Assert.Same(chosen, vm.Apps.Single(a => a.Id == "app-b"));
+            Assert.Contains("Podcasts", VisibleComboText(combo));
+            Assert.DoesNotContain("Choose an app", VisibleComboText(combo));
+
+            for (int i = 0; i < 3; i++)
+            {
+                await vm.RefreshAppsAsync();
+                await PumpUiAsync();
+                Assert.Same(chosen, vm.SelectedApp);
+                Assert.Same(chosen, vm.Apps.Single(a => a.Id == "app-b"));
+                Assert.Contains("Podcasts", VisibleComboText(combo));
+                Assert.Contains("Not playing audio right now", VisibleComboText(combo));
+            }
+
+            harness.Backend.AppsOverride =
+            [
+                new AudioAppInfo("app-a", "Music", "Music", 10, false),
+                new AudioAppInfo("app-b", "Podcasts", "Podcasts", 11, true),
+            ];
+            harness.Backend.RaiseAppsChanged();
+            await WaitWithUiAsync(() => !vm.IsLoadingApps && !VisibleComboText(combo).Contains("Not playing audio right now"), "chosen app to play again");
+            Assert.Same(chosen, vm.SelectedApp);
+            Assert.Same(chosen, vm.Apps.Single(a => a.Id == "app-b"));
+            Assert.Contains("Podcasts", VisibleComboText(combo));
+            Assert.DoesNotContain("Not playing audio right now", VisibleComboText(combo));
+        }
+        finally
+        {
+            window.Close();
+            await harness.DisposeAsync();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task AppBox_ChosenAppAlone_StopsWhileIdle_BoxNeverEmpty_ThenPlaysAgain()
+    {
+        var appB = new AudioAppInfo("app-b", "Podcasts", "Podcasts", 11, true);
+        (MainWindow window, MainWindowViewModel vm, VmHarness harness) = ShowWindowWithDevices(
+            [],
+            new AppSettings
+            {
+                ConsentAcknowledged = true,
+                DefaultScope = CaptureScope.Application,
+                DefaultApplicationId = "app-b",
+            });
+        harness.Backend.AppsOverride = [appB];
+        try
+        {
+            await vm.InitializeAsync();
+            vm.IsScopeApplicationSelected = true;
+            await WaitWithUiAsync(() => !vm.IsLoadingApps && vm.Apps.Count == 1 && vm.SelectedApp?.Id == "app-b", "initial app list");
+            await vm.RefreshAppsAsync();
+            await PumpUiAsync();
+            ComboBox combo = window.GetVisualDescendants().OfType<ComboBox>()
+                .First(c => c.IsEffectivelyVisible && ReferenceEquals(c.ItemsSource, vm.Apps));
+            object chosen = vm.SelectedApp!;
+            Assert.Contains("Podcasts", VisibleComboText(combo));
+
+            harness.Backend.AppsOverride = [];
+            harness.Backend.RaiseAppsChanged();
+            await WaitWithUiAsync(() => !vm.IsLoadingApps && vm.Apps.Count == 1 && VisibleComboText(combo).Contains("Not playing audio right now"), "chosen app kept while idle");
+            Assert.Same(chosen, vm.SelectedApp);
+            Assert.Same(chosen, vm.Apps[0]);
+            Assert.Contains("Podcasts", VisibleComboText(combo));
+            Assert.DoesNotContain("Choose an app", VisibleComboText(combo));
+
+            await vm.RefreshAppsAsync();
+            await PumpUiAsync();
+            Assert.Same(chosen, vm.SelectedApp);
+            Assert.Single(vm.Apps);
+            Assert.Same(chosen, vm.Apps[0]);
+            Assert.Contains("Not playing audio right now", VisibleComboText(combo));
+
+            harness.Backend.AppsOverride = [new AudioAppInfo("app-b", "Podcasts", "Podcasts", 11, true)];
+            harness.Backend.RaiseAppsChanged();
+            await WaitWithUiAsync(() => !vm.IsLoadingApps && !VisibleComboText(combo).Contains("Not playing audio right now"), "chosen app to play again");
+            Assert.Same(chosen, vm.SelectedApp);
+            Assert.Single(vm.Apps);
+            Assert.Same(chosen, vm.Apps[0]);
+            Assert.Contains("Podcasts", VisibleComboText(combo));
+        }
+        finally
+        {
+            window.Close();
+            await harness.DisposeAsync();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task MicrophoneBox_RenamedMicrophone_ShowsItsNewName()
+    {
+        var microphoneA = new AudioDeviceInfo("mic-a", "Built-in Microphone", true, true);
+        var microphoneB = new AudioDeviceInfo("mic-b", "USB Microphone", false, false);
+        (MainWindow window, MainWindowViewModel vm, VmHarness harness) = ShowWindowWithDevices(
+            [microphoneA, microphoneB],
+            new AppSettings { ConsentAcknowledged = true, DefaultMicrophoneId = "mic-b" });
+        try
+        {
+            await vm.InitializeAsync();
+            await WaitWithUiAsync(() => !vm.IsLoadingMicrophones && vm.Microphones.Count == 2 && vm.SelectedMicrophone?.Id == "mic-b", "initial microphone list");
+            await PumpUiAsync();
+            ComboBox combo = window.GetVisualDescendants().OfType<ComboBox>()
+                .First(c => c.IsEffectivelyVisible && ReferenceEquals(c.ItemsSource, vm.Microphones));
+            MicrophoneChoice chosen = vm.SelectedMicrophone!;
+            Assert.Contains("USB Microphone", VisibleComboText(combo));
+
+            harness.Backend.MicrophonesOverride =
+            [
+                microphoneA,
+                new AudioDeviceInfo("mic-b", "Blue Yeti", false, false),
+            ];
+            harness.Backend.RaiseDevicesChanged();
+            await WaitWithUiAsync(() => VisibleComboText(combo).Contains("Blue Yeti"), "renamed microphone");
+            Assert.Same(chosen, vm.SelectedMicrophone);
+            Assert.Same(chosen, vm.Microphones.Single(m => m.Id == "mic-b"));
+            Assert.Equal("Blue Yeti", chosen.Name);
+            Assert.Contains("Blue Yeti", VisibleComboText(combo));
+            Assert.DoesNotContain("USB Microphone", VisibleComboText(combo));
+        }
+        finally
+        {
+            window.Close();
+            await harness.DisposeAsync();
         }
     }
 
@@ -611,7 +774,7 @@ public class HeadlessUiTests
 
             await vm.StartCommand.ExecuteAsync(null);
             await WaitWithUiAsync(() => vm.IsActive, "recording to start");
-            AudioDeviceInfo chosen = vm.SelectedMicrophone!;
+            MicrophoneChoice chosen = vm.SelectedMicrophone!;
             Assert.Equal("mic-b", chosen.Id);
 
             harness.Backend.MicrophonesOverride = [microphoneA];
@@ -672,6 +835,7 @@ public class HeadlessUiTests
             Dispatcher.UIThread.RunJobs();
             ComboBox combo = window.GetVisualDescendants().OfType<ComboBox>()
                 .First(c => c.IsEffectivelyVisible && ReferenceEquals(c.ItemsSource, vm.Apps));
+            AppChoice chosen = vm.SelectedApp!;
             Assert.Contains("Podcasts", VisibleComboText(combo));
 
             await vm.StartCommand.ExecuteAsync(null);
@@ -682,15 +846,15 @@ public class HeadlessUiTests
             harness.Backend.RaiseAppsChanged();
             await PumpUiAsync();
             Assert.Equal("app-b", vm.SelectedApp?.Id);
-            Assert.Same(appB, vm.SelectedApp);
-            Assert.Same(appB, vm.Apps.Single(a => a.Id == "app-b"));
+            Assert.Same(chosen, vm.SelectedApp);
+            Assert.Same(chosen, vm.Apps.Single(a => a.Id == "app-b"));
             Assert.Contains("Podcasts", VisibleComboText(combo));
 
             harness.Backend.AppsOverride = [new AudioAppInfo("app-a", "Music", "Music", 10, false), new AudioAppInfo("app-b", "Podcasts", "Podcasts", 11, true)];
             harness.Backend.RaiseAppsChanged();
             await PumpUiAsync();
             Assert.Equal("app-b", vm.SelectedApp?.Id);
-            Assert.Same(appB, vm.Apps.Single(a => a.Id == "app-b"));
+            Assert.Same(chosen, vm.Apps.Single(a => a.Id == "app-b"));
             Assert.Contains("Podcasts", VisibleComboText(combo));
 
             await vm.StopCommand.ExecuteAsync(null);
@@ -701,6 +865,113 @@ public class HeadlessUiTests
             window.Close();
             harness.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
+    }
+
+    [AvaloniaFact]
+    public async Task UnpluggedSavedAirPods_FallbackIsTheFreshDefaultMicrophone_InBoxAndInRequest()
+    {
+        var other = new AudioDeviceInfo("mic-other", "Studio Microphone", false, true);
+        var builtIn = new AudioDeviceInfo("mic-builtin", "Built-in Microphone", false, true);
+        var airPods = new AudioDeviceInfo("mic-airpods", "Tay Zar's AirPods Pro", true, true);
+        (MainWindow window, MainWindowViewModel vm, VmHarness harness) = ShowWindowWithDevices(
+            [other, builtIn, airPods],
+            new AppSettings
+            {
+                ConsentAcknowledged = true,
+                DefaultMicrophoneId = "mic-airpods",
+                MicrophoneEnabled = true,
+                SpeakerCaptureMode = SpeakerCaptureMode.Microphone,
+                Format = RecordingFormat.Wav,
+                OutputMode = OutputMode.Separate,
+            });
+        try
+        {
+            await vm.InitializeAsync();
+            Dispatcher.UIThread.RunJobs();
+            ComboBox combo = window.GetVisualDescendants().OfType<ComboBox>()
+                .First(c => c.IsEffectivelyVisible && ReferenceEquals(c.ItemsSource, vm.Microphones));
+            Assert.Contains("Tay Zar's AirPods Pro", VisibleComboText(combo));
+
+            harness.Backend.MicrophonesOverride = [other, new AudioDeviceInfo("mic-builtin", "Built-in Microphone", true, true)];
+            harness.Backend.RaiseDevicesChanged();
+            await PumpUiAsync();
+
+            Assert.Equal("mic-builtin", vm.SelectedMicrophone?.Id);
+            Assert.Equal("Built-in Microphone", vm.SelectedMicrophone?.Name);
+            Assert.True(vm.Microphones.Single(m => m.Id == "mic-builtin").IsDefault);
+            Assert.False(vm.Microphones.Single(m => m.Id == "mic-other").IsDefault);
+            Assert.Contains("Built-in Microphone", VisibleComboText(combo));
+            Assert.DoesNotContain("System default microphone", VisibleComboText(combo));
+            RecordingSourceRequest micSource = RecordingRequestOf(vm).Sources.Single(s => s.Kind == RecordingSourceKind.Microphone);
+            Assert.Equal("mic-builtin", micSource.MicrophoneDeviceId);
+            Assert.Equal("Built-in Microphone", micSource.MicrophoneName);
+
+            object selectedItem = vm.SelectedMicrophone!;
+            harness.Backend.MicrophonesOverride = [other, new AudioDeviceInfo("mic-builtin", "Renamed Built-in", true, true)];
+            harness.Backend.RaiseDevicesChanged();
+            await PumpUiAsync();
+            Assert.Same(selectedItem, vm.SelectedMicrophone);
+            Assert.Equal("Renamed Built-in", vm.SelectedMicrophone?.Name);
+            Assert.Contains("Renamed Built-in", VisibleComboText(combo));
+
+            await vm.StartCommand.ExecuteAsync(null);
+            await WaitWithUiAsync(() => vm.IsActive, "recording to start");
+            await vm.StopCommand.ExecuteAsync(null);
+            await WaitWithUiAsync(() => !vm.IsActive, "recording to stop");
+        }
+        finally
+        {
+            window.Close();
+            await harness.DisposeAsync();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task DefaultMicrophoneChange_WhenChosenLeaves_AndNeitherIsSaved_UsesTheNewDefault()
+    {
+        var micA = new AudioDeviceInfo("mic-a", "Microphone A", true, true);
+        var micB = new AudioDeviceInfo("mic-b", "Microphone B", false, true);
+        var micC = new AudioDeviceInfo("mic-c", "Microphone C", false, true);
+        (MainWindow window, MainWindowViewModel vm, VmHarness harness) = ShowWindowWithDevices(
+            [micA, micB, micC],
+            new AppSettings
+            {
+                ConsentAcknowledged = true,
+                MicrophoneEnabled = true,
+                SpeakerCaptureMode = SpeakerCaptureMode.Microphone,
+                Format = RecordingFormat.Wav,
+                OutputMode = OutputMode.Separate,
+            });
+        try
+        {
+            await vm.InitializeAsync();
+            Dispatcher.UIThread.RunJobs();
+            ComboBox combo = window.GetVisualDescendants().OfType<ComboBox>()
+                .First(c => c.IsEffectivelyVisible && ReferenceEquals(c.ItemsSource, vm.Microphones));
+            Assert.Equal("mic-a", vm.SelectedMicrophone?.Id);
+            Assert.Contains("Microphone A", VisibleComboText(combo));
+
+            harness.Backend.MicrophonesOverride = [new AudioDeviceInfo("mic-c", "Microphone C", false, true), new AudioDeviceInfo("mic-b", "Microphone B", true, true)];
+            harness.Backend.RaiseDevicesChanged();
+            await PumpUiAsync();
+
+            Assert.Equal("mic-b", vm.SelectedMicrophone?.Id);
+            Assert.Contains("Microphone B", VisibleComboText(combo));
+            Assert.Equal("mic-b", RecordingRequestOf(vm).Sources.Single(s => s.Kind == RecordingSourceKind.Microphone).MicrophoneDeviceId);
+            Assert.Null(harness.Settings.Stored.DefaultMicrophoneId);
+        }
+        finally
+        {
+            window.Close();
+            await harness.DisposeAsync();
+        }
+    }
+
+    private static RecordingRequest RecordingRequestOf(MainWindowViewModel vm)
+    {
+        MethodInfo method = typeof(MainWindowViewModel).GetMethod("BuildRequest", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("BuildRequest not found");
+        return (RecordingRequest)method.Invoke(vm, null)!;
     }
 
     [AvaloniaFact]

@@ -135,8 +135,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     private string? _noticeMessage;
     private bool _showSwitchToMicrophoneOffer;
 
-    private AudioAppInfo? _selectedApp;
-    private AudioDeviceInfo? _selectedMicrophone;
+    private AppChoice? _selectedApp;
+    private MicrophoneChoice? _selectedMicrophone;
     private bool _isRebuildingApps;
     private bool _isRebuildingMicrophones;
 
@@ -243,9 +243,9 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(SaveFolder));
     }
 
-    public ObservableCollection<AudioAppInfo> Apps { get; } = [];
+    public ObservableCollection<AppChoice> Apps { get; } = [];
 
-    public ObservableCollection<AudioDeviceInfo> Microphones { get; } = [];
+    public ObservableCollection<MicrophoneChoice> Microphones { get; } = [];
 
     public ObservableCollection<TrackLevelViewModel> Tracks { get; } = [];
 
@@ -428,9 +428,9 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             RefreshAppsCommand.Execute(null);
     }
 
-    public ObservableCollection<AudioAppInfo> AppOptions => Apps;
+    public ObservableCollection<AppChoice> AppOptions => Apps;
 
-    public AudioAppInfo? SelectedApp
+    public AppChoice? SelectedApp
     {
         get => _selectedApp;
         set
@@ -502,7 +502,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     public bool IsMicrophoneSelectionEnabled => CanEditSettings && (IsMicrophoneMode || _systemMicrophoneEnabled);
 
-    public AudioDeviceInfo? SelectedMicrophone
+    public MicrophoneChoice? SelectedMicrophone
     {
         get => _selectedMicrophone;
         set
@@ -1902,34 +1902,50 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         try
         {
             IReadOnlyList<AudioDeviceInfo> devices = await _backend.GetMicrophonesAsync(cancellationToken);
-            AudioDeviceInfo? running = !CanEditSettings ? _selectedMicrophone : null;
-            AudioDeviceInfo? previous = _selectedMicrophone;
+            MicrophoneChoice? running = !CanEditSettings ? _selectedMicrophone : null;
+            MicrophoneChoice? previous = _selectedMicrophone;
             string? savedId = _settings.DefaultMicrophoneId;
             _isRebuildingMicrophones = true;
             try
             {
-                // Keep the objects already in the list so the box does not lose its selection.
-                List<AudioDeviceInfo> desired = [.. devices];
-                if (running is not null && !desired.Any(d => d.Id == running.Id))
+                // Update the entries in place so the box keeps its selection and shows fresh names.
+                List<MicrophoneChoice> desired = [];
+                MicrophoneChoice? runningChoice = null;
+                foreach (AudioDeviceInfo device in devices)
+                {
+                    MicrophoneChoice? existing = Microphones.FirstOrDefault(d => d.Id == device.Id);
+                    if (existing is null)
+                        existing = new MicrophoneChoice(device);
+                    else
+                        existing.Update(device);
+                    desired.Add(existing);
+                    if (running is not null && existing.Id == running.Id)
+                        runningChoice = existing;
+                }
+                if (running is not null && runningChoice is null)
+                {
                     desired.Insert(0, running);
+                    runningChoice = running;
+                }
                 SyncInPlace(Microphones, desired, d => d.Id);
 
-                AudioDeviceInfo? match;
+                AudioDeviceInfo? freshDefault = devices.FirstOrDefault(d => d.IsDefault);
+                MicrophoneChoice? match;
                 if (running is not null)
                 {
                     // The running microphone stays selected and shown even when it left the list.
-                    match = Microphones.FirstOrDefault(d => d.Id == running.Id) ?? running;
+                    match = runningChoice ?? Microphones.FirstOrDefault(d => d.Id == running.Id) ?? running;
                 }
                 else if (!string.IsNullOrWhiteSpace(savedId))
                 {
                     match = Microphones.FirstOrDefault(d => d.Id == savedId);
-                    match ??= Microphones.FirstOrDefault(d => d.IsDefault);
+                    match ??= freshDefault is null ? null : Microphones.FirstOrDefault(d => d.Id == freshDefault.Id);
                     match ??= Microphones.FirstOrDefault();
                 }
                 else
                 {
                     match = previous is null ? null : Microphones.FirstOrDefault(d => d.Id == previous.Id);
-                    match ??= Microphones.FirstOrDefault(d => d.IsDefault);
+                    match ??= freshDefault is null ? null : Microphones.FirstOrDefault(d => d.Id == freshDefault.Id);
                     match ??= Microphones.FirstOrDefault();
                 }
                 _selectedMicrophone = match;
@@ -1992,40 +2008,31 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         AppsStatus = "Looking for apps that are playing audio…";
         try
         {
-            AudioAppInfo? previous = _selectedApp;
+            AppChoice? previous = _selectedApp;
             string? keepId = _selectedApp?.Id ?? _settings.DefaultApplicationId;
             IReadOnlyList<AudioAppInfo> apps = await _backend.GetActiveAppsAsync();
             _isRebuildingApps = true;
             try
             {
-                // Keep the objects already in the list so the box does not lose its selection.
-                List<AudioAppInfo> desired = [.. apps];
-                if (!CanEditSettings && previous is not null && previous.Id == keepId
-                    && !desired.Any(a => a.Id == previous.Id))
+                // Keep the observable items already in the list and update their values from the fresh list.
+                List<AppChoice> desired = [];
+                foreach (AudioAppInfo app in apps)
                 {
+                    AppChoice choice = Apps.FirstOrDefault(a => a.Id == app.Id) ?? new AppChoice(app);
+                    choice.Update(app);
+                    desired.Add(choice);
+                }
+                if (previous is not null && previous.Id == keepId && !desired.Any(a => a.Id == previous.Id))
+                {
+                    if (CanEditSettings)
+                        previous.MarkNotPlaying();
                     desired.Insert(0, previous);
                 }
                 SyncInPlace(Apps, desired, a => a.Id);
 
-                AudioAppInfo? match = null;
+                AppChoice? match = null;
                 if (!string.IsNullOrWhiteSpace(keepId))
                     match = Apps.FirstOrDefault(a => a.Id == keepId);
-                if (match is null && previous is not null && previous.Id == keepId && (apps.Count > 0 || !CanEditSettings))
-                {
-                    if (CanEditSettings)
-                    {
-                        match = previous with { IsPlaying = false, Detail = "Not playing audio right now" };
-                        if (Apps.Count > 0)
-                            Apps.Insert(0, match);
-                    }
-                    else
-                    {
-                        // The chosen app keeps its place in the box during a recording.
-                        match = previous;
-                        if (Apps.Count > 0 && !Apps.Contains(previous))
-                            Apps.Insert(0, previous);
-                    }
-                }
                 if (CanEditSettings)
                     match ??= Apps.FirstOrDefault(a => a.IsPlaying);
                 _selectedApp = match;
