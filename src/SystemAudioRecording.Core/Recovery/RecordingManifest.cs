@@ -51,7 +51,11 @@ public sealed class PendingRecordingStore
         Directory.CreateDirectory(Folder);
         string path = Path.Combine(Folder, manifest.Id + ".json");
         string temp = path + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(manifest, JsonOptions));
+        using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            JsonSerializer.Serialize(stream, manifest, JsonOptions);
+            stream.Flush(flushToDisk: true);
+        }
         File.Move(temp, path, overwrite: true);
         return path;
     }

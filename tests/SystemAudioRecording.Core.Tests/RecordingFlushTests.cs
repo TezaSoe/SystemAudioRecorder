@@ -165,9 +165,13 @@ public class RecordingFlushTests
         var backend = new FakeAudioCaptureBackend();
         var release = new ManualResetEventSlim(false);
         var entered = new ManualResetEventSlim(false);
+        string? heldPath = null;
         int flushCalls = 0;
-        var engine = new RecordingEngine(backend, new AudioConversionService(), flushToDisk: _ =>
+        var engine = new RecordingEngine(backend, new AudioConversionService(), flushToDisk: target =>
         {
+            if (!target.Path.EndsWith(".part", StringComparison.Ordinal))
+                return;
+            heldPath = target.Path;
             entered.Set();
             release.Wait(TimeSpan.FromSeconds(5));
             Interlocked.Increment(ref flushCalls);
@@ -180,12 +184,14 @@ public class RecordingFlushTests
             await engine.StartAsync(Request(folder.Path,
                 new RecordingSourceRequest(RecordingSourceKind.System),
                 new RecordingSourceRequest(RecordingSourceKind.Microphone)));
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(3)), "The first flush did not start.");
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(3)), "The first track flush did not start.");
+            Assert.NotNull(heldPath);
+            Assert.EndsWith(".part", heldPath, StringComparison.Ordinal);
             await WaitUntilAsync(() => latest is { Elapsed.TotalSeconds: >= 2.2 }, 6_000);
-            double engineSeconds = latest!.Elapsed.TotalSeconds;
             var stopWatch = Stopwatch.StartNew();
             RecordingResult result = await engine.StopAsync();
             stopWatch.Stop();
+            double engineSeconds = latest!.Elapsed.TotalSeconds;
 
             Assert.True(result.Succeeded, result.Message);
             Assert.True(stopWatch.Elapsed < TimeSpan.FromSeconds(2.0),
@@ -197,6 +203,97 @@ public class RecordingFlushTests
                 using var reader = new WavReader(path);
                 Assert.InRange(reader.Duration.TotalSeconds, engineSeconds - 0.35, engineSeconds + 0.35);
             }
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
+
+    [Fact]
+    public async Task FiveSecondFlush_OnHeldPartFile_WithMp3Output_StopSucceedsAndOutputsHaveFullLength()
+    {
+        using var folder = new TempFolder("sar-flush-mp3");
+        var backend = new FakeAudioCaptureBackend(new FakeBackendOptions(Amplitude: 0.4));
+        var release = new ManualResetEventSlim(false);
+        var entered = new ManualResetEventSlim(false);
+        string? heldPath = null;
+        var engine = new RecordingEngine(backend, new AudioConversionService(), flushToDisk: target =>
+        {
+            if (!target.Path.EndsWith(".part", StringComparison.Ordinal))
+                return;
+            heldPath = target.Path;
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+        });
+        RecordingStatus? latest = null;
+        engine.StatusUpdated += s => latest = s;
+
+        try
+        {
+            await engine.StartAsync(new RecordingRequest(folder.Path, OutputMode.Separate, RecordingFormat.Mp3, 192, 96,
+                [
+                    new RecordingSourceRequest(RecordingSourceKind.System),
+                    new RecordingSourceRequest(RecordingSourceKind.Microphone),
+                ]));
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(3)), "The first track flush did not start.");
+            Assert.NotNull(heldPath);
+            Assert.EndsWith(".part", heldPath, StringComparison.Ordinal);
+            await WaitUntilAsync(() => latest is { Elapsed.TotalSeconds: >= 2.2 }, 6_000);
+            var stopWatch = Stopwatch.StartNew();
+            RecordingResult result = await engine.StopAsync();
+            stopWatch.Stop();
+            double engineSeconds = latest!.Elapsed.TotalSeconds;
+
+            Assert.True(result.Succeeded, result.Message);
+            Assert.True(stopWatch.Elapsed < TimeSpan.FromSeconds(2.0),
+                $"Stop took {stopWatch.Elapsed.TotalSeconds:0.0} s while a flush was held.");
+            Assert.Equal(2, result.OutputPaths.Count);
+            foreach (string path in result.OutputPaths)
+            {
+                Assert.EndsWith(".mp3", path, StringComparison.Ordinal);
+                Assert.True(File.Exists(path));
+                Assert.InRange(TestAudio.DurationSeconds(path), engineSeconds - 0.35, engineSeconds + 0.35);
+            }
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
+
+    [Fact]
+    public async Task LateFlushHeld_FinishedFileCanBeDeletedBeforeFlushReleases()
+    {
+        using var folder = new TempFolder("sar-flush-delete");
+        var backend = new FakeAudioCaptureBackend();
+        var release = new ManualResetEventSlim(false);
+        var entered = new ManualResetEventSlim(false);
+        string? heldPath = null;
+        var engine = new RecordingEngine(backend, new AudioConversionService(), flushToDisk: target =>
+        {
+            if (!target.Path.EndsWith(".part", StringComparison.Ordinal))
+                return;
+            heldPath = target.Path;
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+        });
+
+        try
+        {
+            await engine.StartAsync(Request(folder.Path,
+                new RecordingSourceRequest(RecordingSourceKind.System)));
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(3)), "The first track flush did not start.");
+            Assert.NotNull(heldPath);
+            Assert.EndsWith(".part", heldPath, StringComparison.Ordinal);
+            await Task.Delay(1200);
+            RecordingResult result = await engine.StopAsync();
+
+            Assert.True(result.Succeeded, result.Message);
+            string output = Assert.Single(result.OutputPaths);
+            Assert.True(File.Exists(output));
+            File.Delete(output);
+            Assert.False(File.Exists(output));
         }
         finally
         {
@@ -253,7 +350,7 @@ public class RecordingFlushTests
     }
 
     [Fact]
-    public async Task PauseFlushesImmediately_AndManifestFlushesOnce()
+    public async Task PauseFlushesTracksImmediately_ManifestIsNeverAFlushTarget()
     {
         using var folder = new TempFolder("sar-flush");
         var backend = new FakeAudioCaptureBackend();
@@ -268,13 +365,12 @@ public class RecordingFlushTests
         await engine.StartAsync(Request(folder.Path,
             new RecordingSourceRequest(RecordingSourceKind.System),
             new RecordingSourceRequest(RecordingSourceKind.Microphone)));
-        await WaitUntilAsync(() => events.Any(p => p.EndsWith(".json", StringComparison.Ordinal)), 2_000);
-        Assert.Single(events.Where(p => p.EndsWith(".json", StringComparison.Ordinal)));
         await Task.Delay(250);
-        Assert.Empty(events.Where(p => p.EndsWith(".part", StringComparison.Ordinal)));
+        Assert.Empty(events);
 
         await engine.PauseAsync();
         await WaitUntilAsync(() => events.Count(p => p.EndsWith(".part", StringComparison.Ordinal)) == 2, 2_000);
+        Assert.All(events, p => Assert.EndsWith(".part", p, StringComparison.Ordinal));
         await engine.StopAsync();
     }
 }

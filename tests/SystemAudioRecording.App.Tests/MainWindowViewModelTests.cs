@@ -1901,20 +1901,26 @@ public class MainWindowViewModelTests
     {
         using var entered = new ManualResetEventSlim(false);
         using var release = new ManualResetEventSlim(false);
+        string? heldPath = null;
         try
         {
             await using var h = new VmHarness(
                 settings: new InMemorySettingsService(BaseSettings()),
                 firstFlushDelay: TimeSpan.FromMilliseconds(100),
-                flushToDisk: _ =>
+                flushToDisk: target =>
                 {
+                    if (!target.Path.EndsWith(".part", StringComparison.Ordinal))
+                        return;
+                    heldPath = target.Path;
                     entered.Set();
                     release.Wait(TimeSpan.FromSeconds(5));
                 });
             MainWindowViewModel vm = h.ViewModel;
             await vm.InitializeAsync();
             await StartAndWaitForRecordingAsync(h);
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(3)), "The first flush did not start.");
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(3)), "The first track flush did not start.");
+            Assert.NotNull(heldPath);
+            Assert.EndsWith(".part", heldPath, StringComparison.Ordinal);
 
             vm.RequestDiscardCommand.Execute(null);
             var stopWatch = Stopwatch.StartNew();

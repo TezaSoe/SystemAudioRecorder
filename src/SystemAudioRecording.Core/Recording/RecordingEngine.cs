@@ -171,9 +171,8 @@ public sealed class RecordingEngine : IAsyncDisposable
             }
 
             session.Store = new PendingRecordingStore(session.Manifest.SaveFolder);
-            session.ManifestPath = session.Store.Save(session.Manifest);
+            session.ManifestPath = await Task.Run(() => session.Store.Save(session.Manifest));
             session.Flusher = new DiskFlushCoordinator(_flushToDisk);
-            session.Flusher.TryRequest(Array.Empty<WavWriter>(), session.ManifestPath);
 
             foreach (IAudioSource source in createdSources)
             {
@@ -622,7 +621,8 @@ public sealed class RecordingEngine : IAsyncDisposable
         }
         finally
         {
-            // Close the file before finalization repairs and renames it; Windows rejects those while a handle is open.
+            // Dispose waits only briefly for a flush that is still in progress, so the file may stay open
+            // during finalization and recovery; the writer shares write and delete access for that reason.
             track.Writer.Dispose();
         }
     }

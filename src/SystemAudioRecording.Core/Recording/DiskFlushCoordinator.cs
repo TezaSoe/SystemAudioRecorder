@@ -12,7 +12,6 @@ internal sealed class DiskFlushCoordinator
     private readonly AutoResetEvent _signal = new(false);
     private readonly Thread _thread;
     private WavWriter[] _pendingTracks = [];
-    private string? _pendingManifest;
     private int _busy;
     private volatile bool _stop;
 
@@ -27,7 +26,7 @@ internal sealed class DiskFlushCoordinator
         _thread.Start();
     }
 
-    public bool TryRequest(IReadOnlyList<WavWriter> tracks, string? manifestPath = null)
+    public bool TryRequest(IReadOnlyList<WavWriter> tracks)
     {
         if (Volatile.Read(ref _stop))
             return false;
@@ -38,7 +37,6 @@ internal sealed class DiskFlushCoordinator
         for (int i = 0; i < tracks.Count; i++)
             snapshot[i] = tracks[i];
         _pendingTracks = snapshot;
-        _pendingManifest = manifestPath;
         _signal.Set();
         return true;
     }
@@ -58,9 +56,7 @@ internal sealed class DiskFlushCoordinator
                 return;
 
             WavWriter[] tracks = _pendingTracks;
-            string? manifest = _pendingManifest;
             _pendingTracks = [];
-            _pendingManifest = null;
 
             try
             {
@@ -77,31 +73,11 @@ internal sealed class DiskFlushCoordinator
                         // A failed flush never ends the recording; the normal write path reports drive errors.
                     }
                 }
-
-                if (!_stop && manifest is not null)
-                    FlushManifest(manifest);
             }
             finally
             {
                 Volatile.Write(ref _busy, 0);
             }
-        }
-    }
-
-    private void FlushManifest(string manifestPath)
-    {
-        try
-        {
-            using Microsoft.Win32.SafeHandles.SafeFileHandle handle = File.OpenHandle(
-                manifestPath,
-                FileMode.Open,
-                FileAccess.ReadWrite,
-                FileShare.ReadWrite | FileShare.Delete);
-            _flush(new DiskFlushTarget(manifestPath, handle, IsManifest: true));
-        }
-        catch
-        {
-            // The manifest may already be renamed or deleted during finalization.
         }
     }
 }

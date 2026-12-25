@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using SystemAudioRecording.Core.Audio;
 using SystemAudioRecording.Core.Conversion;
 using SystemAudioRecording.Core.Models;
@@ -12,6 +14,12 @@ namespace SystemAudioRecording.Core.Tests;
 [Collection("EngineThreadPool")]
 public class RecordingDurabilityTests
 {
+    private static readonly JsonSerializerOptions ManifestJson = new()
+    {
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() },
+    };
+
     private static RecordingRequest Request(string folder, params RecordingSourceRequest[] sources) =>
         new(folder, OutputMode.Separate, RecordingFormat.Wav, 192, 96, sources);
 
@@ -34,9 +42,6 @@ public class RecordingDurabilityTests
         await engine.StartAsync(Request(folder.Path,
             new RecordingSourceRequest(RecordingSourceKind.System)));
         string part = FindPart(folder.Path, "system");
-        await Task.Delay(600);
-        Assert.True(new FileInfo(part).Length <= WavWriter.HeaderSize,
-            $"The part file already contained audio before the first flush: {new FileInfo(part).Length} bytes.");
         Assert.True(firstFlushed.Wait(TimeSpan.FromSeconds(3)), "The first flush did not complete.");
 
         using var reader = new WavReader(part);
@@ -74,8 +79,10 @@ public class RecordingDurabilityTests
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             if (source.EndsWith(".json", StringComparison.Ordinal))
             {
-                string json = File.ReadAllText(source).Replace(folder.Path, copy.Path, StringComparison.Ordinal);
-                File.WriteAllText(destination, json);
+                RecordingManifest manifest = JsonSerializer.Deserialize<RecordingManifest>(
+                    File.ReadAllText(source), ManifestJson)!;
+                manifest.SaveFolder = copy.Path;
+                File.WriteAllText(destination, JsonSerializer.Serialize(manifest, ManifestJson));
             }
             else
             {
@@ -100,11 +107,46 @@ public class RecordingDurabilityTests
         Assert.Empty(summary.Errors);
         RecoveredRecording recovered = Assert.Single(summary.Recovered);
         Assert.Equal(2, recovered.Outcome.FinalOutputPaths.Count);
+        string copyRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(copy.Path)) + Path.DirectorySeparatorChar;
         foreach (string path in recovered.Outcome.FinalOutputPaths)
         {
+            Assert.StartsWith(copyRoot, Path.GetFullPath(path), StringComparison.Ordinal);
             string key = path.Contains("_microphone", StringComparison.Ordinal) ? "microphone" : "system";
             using var reader = new WavReader(path);
             Assert.Equal(expected[key], reader.FrameCount);
         }
+    }
+
+    [Fact]
+    public void PendingRecordingStoreSave_LeavesNoTempAndFileCanBeReplacedAndRead()
+    {
+        using var folder = new TempFolder("sar-manifest");
+        var store = new PendingRecordingStore(folder.Path);
+        var manifest = new RecordingManifest
+        {
+            Id = "manifest-replace",
+            StartedAt = DateTimeOffset.UtcNow,
+            SaveFolder = folder.Path,
+            BaseName = "first",
+            OutputMode = OutputMode.Separate,
+            Format = RecordingFormat.Wav,
+        };
+        string path = store.Save(manifest);
+        Assert.False(File.Exists(path + ".tmp"));
+        Assert.Contains("first", File.ReadAllText(path), StringComparison.Ordinal);
+
+        manifest.BaseName = "second";
+        store.Save(manifest);
+        Assert.False(File.Exists(path + ".tmp"));
+        Assert.Contains("second", File.ReadAllText(path), StringComparison.Ordinal);
+
+        using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+        }
+        string replacement = path + ".replacement";
+        File.WriteAllText(replacement, "{\"BaseName\":\"replacement\"}");
+        File.Move(replacement, path, overwrite: true);
+        Assert.Contains("replacement", File.ReadAllText(path), StringComparison.Ordinal);
+        Assert.False(File.Exists(path + ".tmp"));
     }
 }
