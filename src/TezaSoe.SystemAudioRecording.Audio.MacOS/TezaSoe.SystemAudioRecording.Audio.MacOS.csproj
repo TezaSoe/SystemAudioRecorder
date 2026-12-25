@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>TezaSoe.SystemAudioRecording.Audio.MacOS</RootNamespace>
+    <AssemblyName>TezaSoe.SystemAudioRecording.Audio.MacOS</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\TezaSoe.SystemAudioRecording.Core\TezaSoe.SystemAudioRecording.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="TezaSoe.SystemAudioRecording.Audio.MacOS.Tests" />
+    <InternalsVisibleTo Include="SystemAudioRecording.MacOS.Diagnostic" />
+  </ItemGroup>
+</Project>

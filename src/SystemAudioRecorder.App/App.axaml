@@ -1,0 +1,183 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="SystemAudioRecorder.App.App"
+             RequestedThemeVariant="Default">
+    <Application.Styles>
+        <FluentTheme />
+        <Style Selector="Window">
+            <Setter Property="FontFamily" Value="Inter, Segoe UI, Helvetica Neue, sans-serif" />
+            <Setter Property="Background" Value="{DynamicResource AppBackground}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+        </Style>
+        <Style Selector="Border.card">
+            <Setter Property="Background" Value="{DynamicResource CardBackground}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource CardBorder}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="Padding" Value="18,16" />
+        </Style>
+        <Style Selector="TextBlock.section-title">
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+            <Setter Property="LetterSpacing" Value="0.6" />
+            <Setter Property="Margin" Value="0,0,0,8" />
+        </Style>
+        <Style Selector="TextBlock.h1">
+            <Setter Property="FontSize" Value="19" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+        <Style Selector="TextBlock.title">
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+        <Style Selector="TextBlock.muted">
+            <Setter Property="FontSize" Value="12.5" />
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+        </Style>
+        <Style Selector="TextBlock.label">
+            <Setter Property="FontSize" Value="12.5" />
+            <Setter Property="FontWeight" Value="Medium" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Margin" Value="0,0,10,0" />
+        </Style>
+        <Style Selector="Border.banner">
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Padding" Value="14,10" />
+            <Setter Property="BorderThickness" Value="1" />
+        </Style>
+        <Style Selector="Border.banner.error">
+            <Setter Property="Background" Value="{DynamicResource DangerBackground}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource DangerBorder}" />
+        </Style>
+        <Style Selector="Border.banner.warning">
+            <Setter Property="Background" Value="{DynamicResource WarningBackground}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource WarningBorder}" />
+        </Style>
+        <Style Selector="Border.banner.info">
+            <Setter Property="Background" Value="{DynamicResource InfoBackground}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource InfoBorder}" />
+        </Style>
+        <Style Selector="Border.disk-warning">
+            <Setter Property="Background" Value="{DynamicResource DangerBackground}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource DangerBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Padding" Value="12,10" />
+        </Style>
+        <Style Selector="TextBlock.disk-warning">
+            <Setter Property="FontSize" Value="12.5" />
+            <Setter Property="FontWeight" Value="Bold" />
+            <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+        </Style>
+        <Style Selector="Border.banner.success">
+            <Setter Property="Background" Value="{DynamicResource SuccessBackground}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource SuccessBorder}" />
+        </Style>
+        <Style Selector="Button.primary">
+            <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource AccentForeground}" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+        <Style Selector="Button.primary:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource AccentHoverBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource AccentForeground}" />
+        </Style>
+        <Style Selector="Button.danger">
+            <Setter Property="Background" Value="{DynamicResource DangerBrush}" />
+            <Setter Property="Foreground" Value="White" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+        <Style Selector="Button.danger:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource DangerHoverBrush}" />
+            <Setter Property="Foreground" Value="White" />
+        </Style>
+        <Style Selector="Button.transport">
+            <Setter Property="MinWidth" Value="96" />
+            <Setter Property="Padding" Value="16,8" />
+        </Style>
+        <Style Selector="ProgressBar.meter">
+            <Setter Property="Minimum" Value="0" />
+            <Setter Property="Maximum" Value="1" />
+            <Setter Property="Height" Value="8" />
+            <Setter Property="CornerRadius" Value="4" />
+            <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+            <Setter Property="Background" Value="{DynamicResource MeterTrack}" />
+        </Style>
+        <Style Selector="Button.nav">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+            <Setter Property="Padding" Value="14,7" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="FontWeight" Value="Medium" />
+            <Setter Property="BorderThickness" Value="0" />
+        </Style>
+        <Style Selector="Button.nav:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource InfoBackground}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+        </Style>
+        <Style Selector="Button.nav.active">
+            <Setter Property="Background" Value="{DynamicResource InfoBackground}" />
+            <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+        <Style Selector="Button.nav.active:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource InfoBackground}" />
+            <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+        </Style>
+    </Application.Styles>
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="AppBackground" Color="#F4F5F7" />
+                    <SolidColorBrush x:Key="HeaderBackground" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="CardBackground" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="CardBorder" Color="#E1E4EA" />
+                    <SolidColorBrush x:Key="TextPrimary" Color="#16181D" />
+                    <SolidColorBrush x:Key="TextSecondary" Color="#5B6270" />
+                    <SolidColorBrush x:Key="AccentBrush" Color="#1F5FD6" />
+                    <SolidColorBrush x:Key="AccentHoverBrush" Color="#174EB8" />
+                    <SolidColorBrush x:Key="AccentForeground" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="DangerBrush" Color="#C02A2A" />
+                    <SolidColorBrush x:Key="DangerHoverBrush" Color="#A12222" />
+                    <SolidColorBrush x:Key="DangerBackground" Color="#FDECEC" />
+                    <SolidColorBrush x:Key="DangerBorder" Color="#F0B8B8" />
+                    <SolidColorBrush x:Key="WarningBackground" Color="#FFF6E0" />
+                    <SolidColorBrush x:Key="WarningBorder" Color="#EBCF8A" />
+                    <SolidColorBrush x:Key="InfoBackground" Color="#EAF1FD" />
+                    <SolidColorBrush x:Key="InfoBorder" Color="#B8CFF5" />
+                    <SolidColorBrush x:Key="SuccessBackground" Color="#E8F6EC" />
+                    <SolidColorBrush x:Key="SuccessBorder" Color="#A8DDB6" />
+                    <SolidColorBrush x:Key="MeterTrack" Color="#E4E7ED" />
+                    <SolidColorBrush x:Key="RecDot" Color="#D93025" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="AppBackground" Color="#14161A" />
+                    <SolidColorBrush x:Key="HeaderBackground" Color="#1B1E24" />
+                    <SolidColorBrush x:Key="CardBackground" Color="#1E2128" />
+                    <SolidColorBrush x:Key="CardBorder" Color="#30343D" />
+                    <SolidColorBrush x:Key="TextPrimary" Color="#F2F4F7" />
+                    <SolidColorBrush x:Key="TextSecondary" Color="#A3AAB8" />
+                    <SolidColorBrush x:Key="AccentBrush" Color="#4D8DF5" />
+                    <SolidColorBrush x:Key="AccentHoverBrush" Color="#6BA0F8" />
+                    <SolidColorBrush x:Key="AccentForeground" Color="#0B1220" />
+                    <SolidColorBrush x:Key="DangerBrush" Color="#E05A5A" />
+                    <SolidColorBrush x:Key="DangerHoverBrush" Color="#EC7373" />
+                    <SolidColorBrush x:Key="DangerBackground" Color="#3A1E1E" />
+                    <SolidColorBrush x:Key="DangerBorder" Color="#6B3434" />
+                    <SolidColorBrush x:Key="WarningBackground" Color="#362B12" />
+                    <SolidColorBrush x:Key="WarningBorder" Color="#6E5722" />
+                    <SolidColorBrush x:Key="InfoBackground" Color="#1C2A44" />
+                    <SolidColorBrush x:Key="InfoBorder" Color="#354F80" />
+                    <SolidColorBrush x:Key="SuccessBackground" Color="#17301F" />
+                    <SolidColorBrush x:Key="SuccessBorder" Color="#2E5F3D" />
+                    <SolidColorBrush x:Key="MeterTrack" Color="#2A2E36" />
+                    <SolidColorBrush x:Key="RecDot" Color="#FF5C4D" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

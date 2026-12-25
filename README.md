@@ -19,8 +19,8 @@ Timing-sensitive tests must not be skipped or retried; if one fails intermittent
 Requires the .NET 10 SDK.
 
 ```bash
-dotnet build SystemAudioRecording.sln
-dotnet test tests/SystemAudioRecording.Core.Tests/SystemAudioRecording.Core.Tests.csproj
+dotnet build SystemAudioRecorder.sln
+dotnet test tests/TezaSoe.SystemAudioRecording.Core.Tests/TezaSoe.SystemAudioRecording.Core.Tests.csproj
 ```
 
 Run each test project separately, as CI does.

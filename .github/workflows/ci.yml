@@ -85,23 +85,23 @@ jobs:
           path: build/native/${{ matrix.rid }}
 
       - name: Restore
-        run: dotnet restore SystemAudioRecording.sln
+        run: dotnet restore SystemAudioRecorder.sln
 
       - name: Build
-        run: dotnet build SystemAudioRecording.sln --configuration Release --no-restore
+        run: dotnet build SystemAudioRecorder.sln --configuration Release --no-restore
 
       - name: Core tests (including MP3 conversion)
-        run: dotnet test tests/SystemAudioRecording.Core.Tests/SystemAudioRecording.Core.Tests.csproj --configuration Release --no-build
+        run: dotnet test tests/TezaSoe.SystemAudioRecording.Core.Tests/TezaSoe.SystemAudioRecording.Core.Tests.csproj --configuration Release --no-build
 
       - name: macOS capture tests and native helper smoke test
         if: startsWith(matrix.os, 'macos')
         env:
           SAR_MACOS_AUDIO_LIBRARY: ${{ github.workspace }}/build/native/${{ matrix.rid }}/libsystemaudiorecording_macos.dylib
-        run: dotnet test tests/SystemAudioRecording.Audio.MacOS.Tests/SystemAudioRecording.Audio.MacOS.Tests.csproj --configuration Release --no-build
+        run: dotnet test tests/TezaSoe.SystemAudioRecording.Audio.MacOS.Tests/TezaSoe.SystemAudioRecording.Audio.MacOS.Tests.csproj --configuration Release --no-build
 
       - name: Integration tests
         if: startsWith(matrix.os, 'ubuntu')
-        run: dotnet test tests/SystemAudioRecording.Integration.Tests/SystemAudioRecording.Integration.Tests.csproj --configuration Release --no-build
+        run: dotnet test tests/TezaSoe.SystemAudioRecording.Integration.Tests/TezaSoe.SystemAudioRecording.Integration.Tests.csproj --configuration Release --no-build
 
   package:
     name: Package ${{ matrix.rid }}
@@ -152,7 +152,7 @@ jobs:
           path: build/native/${{ matrix.rid }}
 
       - name: Publish self-contained app
-        run: dotnet publish src/SystemAudioRecording.App/SystemAudioRecording.App.csproj --configuration Release --runtime ${{ matrix.rid }} --self-contained true -p:DebugType=None --output publish/${{ matrix.rid }}
+        run: dotnet publish src/SystemAudioRecorder.App/SystemAudioRecorder.App.csproj --configuration Release --runtime ${{ matrix.rid }} --self-contained true -p:DebugType=None --output publish/${{ matrix.rid }}
 
       - name: Verify bundled libmp3lame
         shell: bash
@@ -217,7 +217,7 @@ jobs:
           path: build/native/${{ matrix.rid }}
 
       - name: Publish desktop app
-        run: dotnet publish src/SystemAudioRecording.App/SystemAudioRecording.App.csproj --configuration Release --runtime ${{ matrix.rid }} --self-contained true -p:DebugType=None --output publish/app-${{ matrix.rid }}
+        run: dotnet publish src/SystemAudioRecorder.App/SystemAudioRecorder.App.csproj --configuration Release --runtime ${{ matrix.rid }} --self-contained true -p:DebugType=None --output publish/app-${{ matrix.rid }}
 
       - name: Package desktop .app bundle (ad-hoc signed)
         shell: bash

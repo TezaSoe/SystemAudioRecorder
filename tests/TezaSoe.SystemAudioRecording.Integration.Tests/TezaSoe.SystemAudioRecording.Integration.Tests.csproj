@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>TezaSoe.SystemAudioRecording.Integration.Tests</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit.v3" Version="3.0.1" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.0" />
+  </ItemGroup>
+  <ItemGroup Condition="Exists('..\..\build\native\linux-x64')">
+    <Content Include="..\..\build\native\linux-x64\libmp3lame.so*" Link="runtimes\linux-x64\native\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\TezaSoe.SystemAudioRecording.Core\TezaSoe.SystemAudioRecording.Core.csproj" />
+    <ProjectReference Include="..\..\src\TezaSoe.SystemAudioRecording.Audio.Linux\TezaSoe.SystemAudioRecording.Audio.Linux.csproj" />
+  </ItemGroup>
+</Project>
