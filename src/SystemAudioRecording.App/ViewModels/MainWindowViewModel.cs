@@ -1707,7 +1707,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         RecordingState.Paused => "Paused",
         RecordingState.Stopping => "Stopping…",
         RecordingState.Converting => "Converting…",
-        RecordingState.Completed => "Saved",
+        RecordingState.Completed => IsCurrentSaveFolderMissing ? "Save folder not available" : "Saved",
         RecordingState.Faulted => "Stopped with an error",
         _ => string.Empty,
     };

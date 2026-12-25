@@ -8,6 +8,8 @@ using Xunit;
 
 namespace SystemAudioRecording.Core.Tests;
 
+// These tests assert wall-clock flush and stop timings and share the engine thread pool
+// sizing, so they run serialized with the engine thread pool tests for reliable timing.
 [Collection("EngineThreadPool")]
 public class RecordingFlushTests
 {
@@ -22,6 +24,93 @@ public class RecordingFlushTests
             if (Environment.TickCount64 > deadline)
                 throw new TimeoutException("Condition was not met in time.");
             await Task.Delay(10);
+        }
+    }
+
+    private static float RampSample(long frame, int channel)
+    {
+        short pcm = (short)(((frame * 37 + channel * 977) % 60_001) - 30_000);
+        return pcm / 32768f;
+    }
+
+    private static short EncodedPcm(float sample) =>
+        (short)Math.Round(Math.Clamp(sample, -1f, 1f) * 32767f, MidpointRounding.AwayFromZero);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConcurrentFlush_DoesNotDamageOrShortenTheRecordedRamp(bool flushToDisk)
+    {
+        using var folder = new TempFolder("sar-flush-race");
+        string path = folder.File("ramp.wav");
+        const int blockFrames = 480;
+        var writer = new WavWriter(path);
+        using var stop = new ManualResetEventSlim(false);
+        Exception? writerError = null;
+        int blocksWritten = 0;
+        var writerThread = new Thread(() =>
+        {
+            try
+            {
+                var block = new float[blockFrames * 2];
+                long frame = 0;
+                var elapsed = Stopwatch.StartNew();
+                while (elapsed.Elapsed < TimeSpan.FromSeconds(1))
+                {
+                    for (int f = 0; f < blockFrames; f++, frame++)
+                    {
+                        block[f * 2] = RampSample(frame, 0);
+                        block[f * 2 + 1] = RampSample(frame, 1);
+                    }
+                    writer.WriteFrames(block, blockFrames);
+                    blocksWritten++;
+                    Thread.Sleep(1);
+                }
+            }
+            catch (Exception ex)
+            {
+                writerError = ex;
+            }
+            finally
+            {
+                stop.Set();
+            }
+        });
+        var flushThread = new Thread(() =>
+        {
+            while (!stop.IsSet)
+            {
+                writer.TryFlushToDisk(target =>
+                {
+                    if (flushToDisk)
+                        RandomAccess.FlushToDisk(target.Handle);
+                });
+            }
+        });
+        writerThread.Start();
+        flushThread.Start();
+        writerThread.Join();
+        flushThread.Join();
+        Assert.Null(writerError);
+
+        writer.Finish();
+        await writer.DisposeAsync();
+
+        long expectedFrames = (long)blocksWritten * blockFrames;
+        using var reader = new WavReader(path);
+        Assert.Equal(expectedFrames, reader.FrameCount);
+        float[] samples = reader.ReadAllForTests();
+        Assert.Equal(expectedFrames * 2, samples.Length);
+        for (int i = 0; i < samples.Length; i++)
+        {
+            short expectedPcm = EncodedPcm(RampSample(i / 2, i % 2));
+            float expected = expectedPcm / 32768f;
+            if (samples[i] != expected)
+            {
+                Assert.Fail(
+                    $"Sample {i} (frame {i / 2}) is {samples[i]}, expected {expected}; "
+                    + $"frames in file {reader.FrameCount}, written {expectedFrames}.");
+            }
         }
     }
 

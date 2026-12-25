@@ -374,7 +374,9 @@ internal sealed class VmHarness : IAsyncDisposable
         long lowDiskWarnBytes = RecordingEngine.DefaultLowDiskWarnBytes,
         long lowDiskStopBytes = RecordingEngine.DefaultLowDiskStopBytes,
         TimeSpan? diskCheckInterval = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        TimeSpan? firstFlushDelay = null,
+        Action<DiskFlushTarget>? flushToDisk = null)
     {
         Backend = backend ?? new FakeAudioCaptureBackend();
         Settings = settings ?? new InMemorySettingsService();
@@ -398,7 +400,9 @@ internal sealed class VmHarness : IAsyncDisposable
             diskSpace: diskSpace,
             lowDiskWarnBytes: lowDiskWarnBytes,
             lowDiskStopBytes: lowDiskStopBytes,
-            diskCheckInterval: diskCheckInterval);
+            diskCheckInterval: diskCheckInterval,
+            firstFlushDelay: firstFlushDelay,
+            flushToDisk: flushToDisk);
         ViewModel = new SystemAudioRecording.App.ViewModels.MainWindowViewModel(
             Backend, Settings, Shell, Probe, new InlineDispatcher(), Engine, tray, conversionService,
             new SystemAudioRecording.App.Services.RecordingLibrary(Path.Combine(Folder.Path, ".recording-index.json")),

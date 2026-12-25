@@ -7,6 +7,8 @@ using Xunit;
 
 namespace SystemAudioRecording.Core.Tests;
 
+// These tests wait on flush timing and stop windows and share the engine thread pool
+// sizing, so they run serialized with the engine thread pool tests for reliable timing.
 [Collection("EngineThreadPool")]
 public class RecordingDurabilityTests
 {

@@ -88,6 +88,34 @@ public class SaveFolderAvailabilityTests
     }
 
     [Fact]
+    public async Task FolderRemovedAfterCompletedRecording_ShowsFolderNotAvailable()
+    {
+        (VmHarness h, FakeTimeProvider time) = await CreateAsync();
+        await using var guard = h;
+        MainWindowViewModel vm = h.ViewModel;
+        string folder = h.Folder.Path;
+        await vm.InitializeAsync();
+
+        await vm.StartCommand.ExecuteAsync(null);
+        await Wait.UntilAsync(() => vm.State == RecordingState.Recording, what: "recording to start");
+        await vm.StopCommand.ExecuteAsync(null);
+        await Wait.UntilAsync(() => vm.State == RecordingState.Completed, what: "recording to complete");
+        Assert.Equal("Saved", vm.StateText);
+
+        Directory.Delete(folder, recursive: true);
+        time.Advance(TimeSpan.FromSeconds(5));
+        await vm.DiskSpaceRefreshTask;
+        Assert.Equal(RecordingState.Completed, vm.State);
+        Assert.True(vm.ShowSaveFolderMissingNotice);
+        Assert.Equal("Save folder not available", vm.StateText);
+
+        Directory.CreateDirectory(folder);
+        time.Advance(TimeSpan.FromSeconds(5));
+        await vm.DiskSpaceRefreshTask;
+        Assert.Equal("Saved", vm.StateText);
+    }
+
+    [Fact]
     public async Task MissingFolder_ChangeFolderCommand_ShowsFreeSpaceForTheNewFolder()
     {
         (VmHarness h, FakeTimeProvider time) = await CreateAsync();

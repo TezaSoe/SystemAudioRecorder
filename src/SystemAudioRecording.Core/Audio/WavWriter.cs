@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace SystemAudioRecording.Core.Audio;
 
@@ -14,6 +15,7 @@ public sealed class WavWriter : IAsyncDisposable, IDisposable
     private const long DefaultRf64Threshold = uint.MaxValue - 80L;
 
     private readonly FileStream _stream;
+    private readonly SafeFileHandle _handle;
     private readonly int _sampleRate;
     private readonly int _channels;
     private readonly long _rf64ThresholdBytes;
@@ -46,7 +48,8 @@ public sealed class WavWriter : IAsyncDisposable, IDisposable
         _rf64ThresholdBytes = rf64ThresholdBytes ?? DefaultRf64Threshold;
         _disposeWait = disposeWait ?? TimeSpan.FromMilliseconds(500);
         Directory.CreateDirectory(Path.GetDirectoryName(TempPath)!);
-        _stream = new FileStream(TempPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read, 128 * 1024, FileOptions.SequentialScan);
+        _stream = new FileStream(TempPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read | FileShare.Delete, 128 * 1024, FileOptions.SequentialScan);
+        _handle = _stream.SafeFileHandle;
         _stream.Write(new byte[HeaderSize]);
         _stream.Seek(0, SeekOrigin.Begin);
         WriteFinalHeader(_stream, 0, sampleRate, channels, rf64: false, placeholder: true);
@@ -168,7 +171,7 @@ public sealed class WavWriter : IAsyncDisposable, IDisposable
         bool disposeStream = false;
         try
         {
-            flush(new DiskFlushTarget(TempPath, _stream.SafeFileHandle));
+            flush(new DiskFlushTarget(TempPath, _handle));
         }
         finally
         {
