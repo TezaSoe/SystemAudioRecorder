@@ -17,7 +17,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PUBLISH_DIR="$1"
 RID="$2"
 OUTPUT_DIR="$3"
-VERSION="${4:-1.0.0}"
+VERSION="${4:-$(bash "$ROOT/build/read-version.sh")}"
 APP="$OUTPUT_DIR/System Audio Recorder.app"
 
 "$ROOT/build/macos/package-macos-bundle.sh" \

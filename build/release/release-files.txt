@@ -1,0 +1,8 @@
+# Files released with a version tag. One artifact/file name per line; lines starting with # are comments.
+# The release jobs upload and publish exactly these files, never diagnostics or plain publish folders.
+#
+# To add a platform later: add its file name here, add its packaging job to the `release-files`
+# needs list in .github/workflows/ci.yml, and add its actions/download-artifact step there.
+# draft-release.sh and the rest of the release jobs do not need to change.
+SystemAudioRecorder-macos-app-osx-arm64.zip
+SystemAudioRecorder-macos-app-osx-x64.zip

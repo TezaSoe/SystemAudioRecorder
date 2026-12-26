@@ -175,7 +175,7 @@ public class AboutWindowTests
 
             List<string> texts = VisibleTexts(window);
             Assert.Contains(AppConstants.Name, texts);
-            Assert.Contains("Version 1.0.0", texts);
+            Assert.Contains($"Version {AppConstants.Version}", texts);
             Assert.Contains(texts, t => t.StartsWith("Built ", StringComparison.Ordinal));
             Assert.Contains(texts, t => t.StartsWith(".NET ", StringComparison.Ordinal) && t.Contains("Avalonia"));
             Assert.Contains("License: MIT", texts);
