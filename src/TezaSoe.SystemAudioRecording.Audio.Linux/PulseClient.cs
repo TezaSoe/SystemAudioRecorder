@@ -6,8 +6,8 @@ using System.Text.RegularExpressions;
 
 namespace TezaSoe.SystemAudioRecording.Audio.Linux;
 
-public sealed record PulseSinkInput(int Index, int Sink, string AppKey, string Name, string? ProcessName, int? ProcessId, bool Corked);
-public sealed record PulseSink(int Index, string Name, string Description, bool IsMonitor = false);
+public sealed record PulseSinkInput(int Index, int Sink, string AppKey, string Name, string? ProcessName, int? ProcessId, bool Corked, int OwnerModule = -1);
+public sealed record PulseSink(int Index, string Name, string Description, bool IsMonitor = false, string? ActivePort = null);
 
 /// <summary>Thin wrapper over pactl. PulseAudio and PipeWire's pipewire-pulse both provide it.</summary>
 public sealed class PulseClient
@@ -69,6 +69,14 @@ public sealed class PulseClient
     {
         try { return await task.ConfigureAwait(false); }
         catch { return ""; }
+    }
+
+    public async Task<(bool Available, string? DefaultSink, string? DefaultSource)> GetInfoAsync(CancellationToken cancellationToken = default)
+    {
+        var result = await RunPactlAsync(["info"], cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (result.ExitCode != 0)
+            return (false, null, null);
+        return (true, ParseInfoValue(result.StdOut, "Default Sink"), ParseInfoValue(result.StdOut, "Default Source"));
     }
 
     public async Task<string?> GetDefaultSinkAsync(CancellationToken cancellationToken = default)
@@ -201,7 +209,8 @@ public sealed class PulseClient
         return null;
     }
 
-    public async Task<IReadOnlyList<PulseSinkInput>> ListSinkInputsAsync(CancellationToken cancellationToken = default)
+    /// <summary>Returns null when pactl failed; an empty list means the server answered with no streams.</summary>
+    public async Task<IReadOnlyList<PulseSinkInput>?> ListSinkInputsAsync(CancellationToken cancellationToken = default)
     {
         var json = await RunPactlAsync(["-f", "json", "list", "sink-inputs"], cancellationToken: cancellationToken).ConfigureAwait(false);
         if (json.ExitCode == 0 && !string.IsNullOrWhiteSpace(json.StdOut))
@@ -217,6 +226,7 @@ public sealed class PulseClient
                         int index = GetInt(item, "index");
                         int sink = GetInt(item, "sink");
                         bool corked = item.TryGetProperty("corked", out JsonElement corkedElement) && corkedElement.ValueKind == JsonValueKind.True;
+                        int ownerModule = GetInt(item, "owner_module");
                         string? appName = null, mediaName = null, processName = null;
                         int? pid = null;
                         if (item.TryGetProperty("properties", out JsonElement properties) && properties.ValueKind == JsonValueKind.Object)
@@ -231,7 +241,7 @@ public sealed class PulseClient
 
                         string key = !string.IsNullOrWhiteSpace(appName) ? appName! : !string.IsNullOrWhiteSpace(mediaName) ? mediaName! : processName ?? "unknown";
                         string name = !string.IsNullOrWhiteSpace(appName) ? appName! : !string.IsNullOrWhiteSpace(mediaName) ? mediaName! : processName ?? "Unknown application";
-                        inputs.Add(new PulseSinkInput(index, sink, key, name, processName, pid, corked));
+                        inputs.Add(new PulseSinkInput(index, sink, key, name, processName, pid, corked, ownerModule));
                     }
 
                     return inputs;
@@ -244,14 +254,14 @@ public sealed class PulseClient
         }
 
         var text = await RunPactlAsync(["list", "sink-inputs"], cancellationToken: cancellationToken).ConfigureAwait(false);
-        return text.ExitCode == 0 ? ParseSinkInputsText(text.StdOut) : [];
+        return text.ExitCode == 0 ? ParseSinkInputsText(text.StdOut) : null;
     }
 
     /// <summary>Fallback parser for pactl's human-readable output.</summary>
     public static IReadOnlyList<PulseSinkInput> ParseSinkInputsText(string text)
     {
         var inputs = new List<PulseSinkInput>();
-        int index = -1, sink = -1;
+        int index = -1, sink = -1, ownerModule = -1;
         string? appName = null, mediaName = null, processName = null;
         int? pid = null;
         bool corked = false;
@@ -262,8 +272,8 @@ public sealed class PulseClient
                 return;
             string key = !string.IsNullOrWhiteSpace(appName) ? appName! : !string.IsNullOrWhiteSpace(mediaName) ? mediaName! : processName ?? "unknown";
             string name = !string.IsNullOrWhiteSpace(appName) ? appName! : !string.IsNullOrWhiteSpace(mediaName) ? mediaName! : processName ?? "Unknown application";
-            inputs.Add(new PulseSinkInput(index, sink, key, name, processName, pid, corked));
-            index = -1; sink = -1; appName = null; mediaName = null; processName = null; pid = null; corked = false;
+            inputs.Add(new PulseSinkInput(index, sink, key, name, processName, pid, corked, ownerModule));
+            index = -1; sink = -1; ownerModule = -1; appName = null; mediaName = null; processName = null; pid = null; corked = false;
         }
 
         foreach (string rawLine in text.Split('\n'))
@@ -281,6 +291,8 @@ public sealed class PulseClient
                 continue;
             if (line.StartsWith("Sink:", StringComparison.Ordinal))
                 int.TryParse(line[5..].Trim(), out sink);
+            else if (line.StartsWith("Owner Module:", StringComparison.Ordinal))
+                int.TryParse(line["Owner Module:".Length..].Trim(), out ownerModule);
             else if (line.StartsWith("Corked:", StringComparison.Ordinal))
                 corked = line.Contains("yes", StringComparison.OrdinalIgnoreCase);
             else if (line.StartsWith("application.name = ", StringComparison.Ordinal))
@@ -300,7 +312,8 @@ public sealed class PulseClient
         return inputs;
     }
 
-    public async Task<IReadOnlyList<PulseSink>> ListSinksAsync(CancellationToken cancellationToken = default)
+    /// <summary>Returns null when pactl failed; an empty list means the server answered with no sinks.</summary>
+    public async Task<IReadOnlyList<PulseSink>?> ListSinksAsync(CancellationToken cancellationToken = default)
     {
         var json = await RunPactlAsync(["-f", "json", "list", "sinks"], cancellationToken: cancellationToken).ConfigureAwait(false);
         if (json.ExitCode == 0 && !string.IsNullOrWhiteSpace(json.StdOut))
@@ -316,8 +329,9 @@ public sealed class PulseClient
                         int index = GetInt(item, "index");
                         string name = GetString(item, "name") ?? "";
                         string description = GetString(item, "description") ?? name;
+                        string? activePort = GetString(item, "active_port");
                         if (name.Length > 0)
-                            sinks.Add(new PulseSink(index, name, description));
+                            sinks.Add(new PulseSink(index, name, description, false, activePort));
                     }
 
                     return sinks;
@@ -329,21 +343,21 @@ public sealed class PulseClient
         }
 
         var shortList = await RunPactlAsync(["list", "short", "sinks"], cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (shortList.ExitCode != 0)
+            return null;
         var fallback = new List<PulseSink>();
-        if (shortList.ExitCode == 0)
+        foreach (string line in shortList.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
-            foreach (string line in shortList.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-            {
-                string[] parts = line.Split('\t');
-                if (parts.Length >= 2 && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx))
-                    fallback.Add(new PulseSink(idx, parts[1], parts[1]));
-            }
+            string[] parts = line.Split('\t');
+            if (parts.Length >= 2 && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx))
+                fallback.Add(new PulseSink(idx, parts[1], parts[1]));
         }
 
         return fallback;
     }
 
-    public async Task<IReadOnlyList<PulseSink>> ListMicrophoneSourcesAsync(CancellationToken cancellationToken = default)
+    /// <summary>Returns null when pactl failed; an empty list means no capture sources exist.</summary>
+    public async Task<IReadOnlyList<PulseSink>?> ListMicrophoneSourcesAsync(CancellationToken cancellationToken = default)
     {
         var json = await RunPactlAsync(["-f", "json", "list", "sources"], cancellationToken: cancellationToken).ConfigureAwait(false);
         if (json.ExitCode == 0 && !string.IsNullOrWhiteSpace(json.StdOut))
@@ -373,15 +387,14 @@ public sealed class PulseClient
         }
 
         var shortList = await RunPactlAsync(["list", "short", "sources"], cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (shortList.ExitCode != 0)
+            return null;
         var fallback = new List<PulseSink>();
-        if (shortList.ExitCode == 0)
+        foreach (string line in shortList.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
-            foreach (string line in shortList.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-            {
-                string[] parts = line.Split('\t');
-                if (parts.Length >= 2 && !parts[1].EndsWith(".monitor", StringComparison.Ordinal) && int.TryParse(parts[0], out int idx))
-                    fallback.Add(new PulseSink(idx, parts[1], parts[1]));
-            }
+            string[] parts = line.Split('\t');
+            if (parts.Length >= 2 && !parts[1].EndsWith(".monitor", StringComparison.Ordinal) && int.TryParse(parts[0], out int idx))
+                fallback.Add(new PulseSink(idx, parts[1], parts[1]));
         }
 
         return fallback;
@@ -499,16 +512,27 @@ public sealed class PulseClient
     public async Task MoveSinkInputsToDefaultAsync(string fromSinkName, string targetSinkName, CancellationToken cancellationToken = default)
     {
         var sinks = await ListSinksAsync(cancellationToken).ConfigureAwait(false);
-        int fromIndex = sinks.FirstOrDefault(s => s.Name == fromSinkName)?.Index ?? -1;
+        int fromIndex = sinks?.FirstOrDefault(s => s.Name == fromSinkName)?.Index ?? -1;
         if (fromIndex < 0)
             return;
         var inputs = await ListSinkInputsAsync(cancellationToken).ConfigureAwait(false);
+        if (inputs is null)
+            return;
         foreach (PulseSinkInput input in inputs.Where(i => i.Sink == fromIndex))
             await MoveSinkInputAsync(input.Index, targetSinkName, cancellationToken).ConfigureAwait(false);
     }
 
-    private static int GetInt(JsonElement item, string name) =>
-        item.TryGetProperty(name, out JsonElement value) && value.TryGetInt32(out int result) ? result : -1;
+    private static int GetInt(JsonElement item, string name)
+    {
+        if (!item.TryGetProperty(name, out JsonElement value))
+            return -1;
+        if (value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int result))
+            return result;
+        if (value.ValueKind == JsonValueKind.String
+            && int.TryParse(value.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+            return parsed;
+        return -1;
+    }
 
     private static string? GetString(JsonElement item, string name) =>
         item.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;

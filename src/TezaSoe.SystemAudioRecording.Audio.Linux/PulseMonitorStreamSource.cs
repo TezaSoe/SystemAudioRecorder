@@ -358,9 +358,13 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
 
     private async Task<(int Matches, IReadOnlyList<PulseSinkInput> Inputs)> SyncStreamsAsync(CancellationToken token)
     {
-        IReadOnlyList<PulseSinkInput> inputs = await _pulse.ListSinkInputsAsync(token).ConfigureAwait(false);
+        IReadOnlyList<PulseSinkInput>? inputs = await _pulse.ListSinkInputsAsync(token).ConfigureAwait(false);
+        if (inputs is null)
+            throw new IOException("pactl list sink-inputs failed.");
         List<PulseSinkInput> matches = inputs.Where(i => i.AppKey == _appKey).ToList();
-        IReadOnlyList<PulseSink> sinks = await _pulse.ListSinksAsync(token).ConfigureAwait(false);
+        IReadOnlyList<PulseSink>? sinks = await _pulse.ListSinksAsync(token).ConfigureAwait(false);
+        if (sinks is null)
+            throw new IOException("pactl list sinks failed.");
 
         List<MonitoredStream> completed;
         lock (_gate)
@@ -375,13 +379,20 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
             }
 
             var present = new HashSet<int>(matches.Select(m => m.Index));
+            var byIndex = matches.ToDictionary(m => m.Index);
             completed = [];
             foreach ((int index, MonitoredStream stream) in _streams.ToList())
             {
-                if (!present.Contains(index) || stream.Completed)
+                bool moved = byIndex.TryGetValue(index, out PulseSinkInput? match)
+                    && (stream.SinkIndex != match.Sink
+                        || !_sinkNames.TryGetValue(match.Sink, out string? currentSink)
+                        || stream.MonitorDevice != currentSink + ".monitor");
+                if (!present.Contains(index) || stream.Completed || moved)
                 {
                     _streams.Remove(index);
                     completed.Add(stream);
+                    if (moved)
+                        _lastAttemptTicks.Remove(index);
                 }
             }
         }
@@ -405,7 +416,7 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
                 monitorDevice = sinkName + ".monitor";
             }
 
-            TryStartStream(match.Index, monitorDevice, token);
+            TryStartStream(match.Index, match.Sink, monitorDevice, token);
         }
 
         return (matches.Count, inputs);
@@ -425,7 +436,7 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
         return ProcessLiveness.AnyAlive(pids);
     }
 
-    private void TryStartStream(int index, string monitorDevice, CancellationToken token)
+    private void TryStartStream(int index, int sinkIndex, string monitorDevice, CancellationToken token)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -459,7 +470,7 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
         long timelineStartTicks;
         lock (_gate)
             timelineStartTicks = _running ? long.MinValue : _startTicks;
-        var stream = new MonitoredStream(index, process, new MonitorJitterBuffer(_jitterPolicy), timelineStartTicks);
+        var stream = new MonitoredStream(index, sinkIndex, monitorDevice, process, new MonitorJitterBuffer(_jitterPolicy), timelineStartTicks);
         stream.StderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
         lock (_gate)
             _streams[index] = stream;
@@ -563,15 +574,19 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
     {
         private int _disposed;
 
-        public MonitoredStream(int index, Process process, MonitorJitterBuffer jitter, long timelineStartTicks)
+        public MonitoredStream(int index, int sinkIndex, string monitorDevice, Process process, MonitorJitterBuffer jitter, long timelineStartTicks)
         {
             Index = index;
+            SinkIndex = sinkIndex;
+            MonitorDevice = monitorDevice;
             Process = process;
             Jitter = jitter;
             TimelineStartTicks = timelineStartTicks;
         }
 
         public int Index { get; }
+        public int SinkIndex { get; }
+        public string MonitorDevice { get; }
         public Process Process { get; }
         public MonitorJitterBuffer Jitter { get; }
         /// <summary>Capture-clock timestamp of this stream's first chunk (index 0); unset for late streams.</summary>
