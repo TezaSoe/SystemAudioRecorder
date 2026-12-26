@@ -13,6 +13,8 @@ public sealed record FakeBackendOptions(
     double ApplicationBToneHz = 1000,
     double MicrophoneToneHz = 220,
     double Amplitude = 0.3,
+    double? AmplitudeCeiling = null,
+    Func<RecordingSourceKind, long, double>? AmplitudeAtFrame = null,
     bool Silent = false,
     bool Paced = true,
     double ClockSkew = 1.0,
@@ -252,6 +254,8 @@ public sealed class FakeAudioSource : IAudioSource
 
     /// <summary>Extra wall-clock milliseconds between the blocked Start's scheduled end and actual delivery.</summary>
     public double DeliveryDelayMilliseconds { get; private set; }
+    public long GeneratedFrames { get; private set; }
+    public long TotalGeneratedFrames { get; private set; }
 
     public void SimulateFault(FaultKind kind, string message, bool terminal, bool isRecovery = false) =>
         Faulted?.Invoke(new SourceFault(kind, message, terminal, null, isRecovery));
@@ -347,7 +351,10 @@ public sealed class FakeAudioSource : IAudioSource
                     double elapsed = epochOffsetMs + (captureSeconds + i / (sampleRate * _options.ClockSkew)) * 1000.0 - 500.0;
                     bool pulseActive = !usePulse ||
                         (elapsed >= 0 && elapsed % _options.PulseIntervalMilliseconds < _options.PulseMilliseconds);
-                    float sample = frequency <= 0 || !pulseActive ? 0 : (float)(Math.Sin(_phase) * Math.Clamp(_options.Amplitude, 0.0, 1.0));
+                    double amplitude = _options.AmplitudeAtFrame is null
+                        ? _options.Amplitude
+                        : _options.AmplitudeAtFrame(Kind, firstFrame + i);
+                    float sample = frequency <= 0 || !pulseActive ? 0 : (float)(Math.Sin(_phase) * Math.Clamp(amplitude, 0.0, _options.AmplitudeCeiling ?? 1.0));
                     _phase += 2 * Math.PI * frequency / sampleRate;
                     if (_phase > 2 * Math.PI)
                         _phase -= 2 * Math.PI;
@@ -358,6 +365,8 @@ public sealed class FakeAudioSource : IAudioSource
                 long timestamp = captureStartTicks + (long)(captureSeconds * Stopwatch.Frequency);
                 sink.Write(buffer.AsSpan(0, rateFrames * channels), firstFrame, timestamp, sampleRate, channels);
                 firstFrame += rateFrames;
+                GeneratedFrames = firstFrame;
+                TotalGeneratedFrames += rateFrames;
                 captureSeconds += rateFrames / (sampleRate * _options.ClockSkew);
 
                 if (_options.Paced)

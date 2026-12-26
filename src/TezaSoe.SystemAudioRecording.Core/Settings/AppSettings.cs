@@ -13,6 +13,7 @@ public sealed class AppSettings
     public int OpusBitrateKbps { get; set; } = AppConstants.DefaultOpusBitrateKbps;
     public OutputMode OutputMode { get; set; } = OutputMode.Separate;
     public CaptureScope DefaultScope { get; set; } = CaptureScope.System;
+    public bool DefaultScopeNone { get; set; }
     public SpeakerCaptureMode SpeakerCaptureMode { get; set; } = SpeakerCaptureMode.SystemAudio;
     public string? DefaultApplicationId { get; set; }
     public bool MicrophoneEnabled { get; set; } = true;

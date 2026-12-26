@@ -304,6 +304,120 @@ public class MainWindowViewModelTests
         Assert.Null(vm.ZeroSignalMessage);
     }
 
+    private static FakeAudioCaptureBackend LoudBackend(Func<long, double> micAmplitudeAtFrame) =>
+        new(new FakeBackendOptions(
+            SystemToneHz: 440,
+            MicrophoneToneHz: 220,
+            Amplitude: 0.2,
+            AmplitudeCeiling: 2.0,
+            AmplitudeAtFrame: (kind, frame) => kind == RecordingSourceKind.Microphone ? micAmplitudeAtFrame(frame) : 0.2,
+            BlockFrames: 4800,
+            IntervalMilliseconds: 10,
+            MicrophoneIsBuiltIn: true));
+
+    [Fact]
+    public async Task LoudMicrophoneWarning_StaysAcrossPause_DoesNotOfferSwitch_AndAddsStopLine()
+    {
+        await using var h = new VmHarness(
+            backend: LoudBackend(frame => frame < 5 * 48000 ? 1.5 : 0.2),
+            settings: new InMemorySettingsService(BaseSettings()),
+            silenceSeconds: 30,
+            zeroSignalSeconds: 30);
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => vm.WarningMessage?.Contains("The microphone is too loud", StringComparison.Ordinal) == true, what: "loud microphone warning");
+        Assert.True(vm.HasMicrophoneTooLoudWarning);
+        Assert.False(vm.CanOfferSwitchToMicrophone);
+        Assert.False(vm.ShowSwitchToMicrophoneOffer);
+        Assert.Equal(RecordingState.Recording, vm.State);
+
+        vm.PauseCommand.Execute(null);
+        await Wait.UntilAsync(() => vm.State == RecordingState.Paused, what: "pause");
+        Assert.True(vm.HasMicrophoneTooLoudWarning);
+        Assert.Contains("The microphone is too loud", vm.WarningMessage);
+        vm.ResumeCommand.Execute(null);
+        await Wait.UntilAsync(() => vm.State == RecordingState.Recording, what: "resume");
+        Assert.True(vm.HasMicrophoneTooLoudWarning);
+
+        await StopAndWaitAsync(h);
+        Assert.Null(vm.WarningMessage);
+        Assert.False(vm.HasMicrophoneTooLoudWarning);
+        Assert.Contains("The microphone was too loud in parts of this recording.", vm.ResultMessage);
+    }
+
+    [Fact]
+    public async Task LoudMicrophoneWarning_ClearsAfterTenCleanWindows_AndDismissWorks()
+    {
+        await using var h = new VmHarness(
+            backend: LoudBackend(frame => frame < 5 * 48000 ? 1.5 : 0.2),
+            settings: new InMemorySettingsService(BaseSettings()),
+            silenceSeconds: 30,
+            zeroSignalSeconds: 30);
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => vm.HasMicrophoneTooLoudWarning, what: "loud microphone warning");
+        await Wait.UntilAsync(() => !vm.HasMicrophoneTooLoudWarning, 5_000, "warning cleared after clean windows");
+        Assert.Equal(RecordingState.Recording, vm.State);
+        await StopAndWaitAsync(h);
+        Assert.Contains("The microphone was too loud in parts of this recording.", vm.ResultMessage);
+
+        await using var h2 = new VmHarness(
+            backend: LoudBackend(_ => 1.5),
+            settings: new InMemorySettingsService(BaseSettings()),
+            silenceSeconds: 30,
+            zeroSignalSeconds: 30);
+        MainWindowViewModel vm2 = h2.ViewModel;
+        await StartAndWaitForRecordingAsync(h2);
+        await Wait.UntilAsync(() => vm2.HasMicrophoneTooLoudWarning, what: "second loud warning");
+        vm2.DismissMicrophoneTooLoudWarningCommand.Execute(null);
+        Assert.False(vm2.HasMicrophoneTooLoudWarning);
+        Assert.Null(vm2.WarningMessage);
+        await StopAndWaitAsync(h2);
+        Assert.Contains("The microphone was too loud in parts of this recording.", vm2.ResultMessage);
+        await StartAndWaitForRecordingAsync(h2);
+        Assert.False(vm2.HasMicrophoneTooLoudWarning);
+        Assert.Null(vm2.WarningMessage);
+        await StopAndWaitAsync(h2);
+    }
+
+    [Fact]
+    public async Task LoudMicrophoneWarning_IsShownWithDiskWarning()
+    {
+        var disk = new FakeDiskSpaceProvider();
+        await using var h = new VmHarness(
+            backend: LoudBackend(_ => 1.5),
+            settings: new InMemorySettingsService(BaseSettings()),
+            silenceSeconds: 30,
+            zeroSignalSeconds: 30,
+            diskSpace: disk,
+            lowDiskWarnBytes: 200L * 1024 * 1024,
+            lowDiskStopBytes: 20L * 1024 * 1024,
+            diskCheckInterval: TimeSpan.FromMilliseconds(40));
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        await Wait.UntilAsync(() => vm.WarningMessage?.Contains("The microphone is too loud", StringComparison.Ordinal) == true, what: "loud warning");
+        disk.AvailableBytes = 150L * 1024 * 1024;
+        await Wait.UntilAsync(() => vm.WarningMessage?.Contains("Disk space is low", StringComparison.OrdinalIgnoreCase) == true, 3_000, "disk warning");
+        Assert.Contains("The microphone is too loud", vm.WarningMessage);
+        Assert.Contains("Disk space is low", vm.WarningMessage);
+        Assert.Equal(RecordingState.Recording, vm.State);
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task NormalRecording_ResultMessage_DoesNotMentionLoudMicrophone()
+    {
+        await using var h = new VmHarness(settings: new InMemorySettingsService(BaseSettings()));
+        MainWindowViewModel vm = h.ViewModel;
+        await StartAndWaitForRecordingAsync(h);
+        await Task.Delay(150);
+        await StopAndWaitAsync(h);
+        Assert.DoesNotContain("The microphone was too loud", vm.ResultMessage);
+    }
+
     // Silence warning and switch offer (R13, R22)
 
     [Fact]
@@ -2281,6 +2395,58 @@ public class MainWindowViewModelTests
         await Wait.UntilAsync(
             () => vm.WarningMessage is null && vm.Tracks.Any(t => t.Level > 0),
             what: "warning clears when sound arrives");
+        await StopAndWaitAsync(h);
+    }
+
+    [Fact]
+    public async Task TrayUpdates_DuringTenSecondsOfRecording_OnlyOnStateChangeOnLinux()
+    {
+        var tray = new FakeTrayIndicator();
+        await using var h = new VmHarness(
+            settings: new InMemorySettingsService(BaseSettings()),
+            tray: tray,
+            silenceSeconds: 30,
+            zeroSignalSeconds: 30);
+        MainWindowViewModel vm = h.ViewModel;
+
+        await StartAndWaitForRecordingAsync(h);
+        Assert.Equal(1, tray.ShowCount);
+        string? initial = tray.LastStatusText;
+        Assert.NotNull(initial);
+        if (OperatingSystem.IsLinux())
+            Assert.Equal($"Recording - {TezaSoe.SystemAudioRecording.Core.AppConstants.Name}", initial);
+        else
+            Assert.Contains("Recording 00:0", initial);
+        int updatesWhenRecordingStarted = tray.UpdateCount;
+
+        await Wait.UntilAsync(() => vm.Elapsed >= TimeSpan.FromSeconds(10), timeoutMilliseconds: 15_000, what: "ten seconds of recording");
+
+        if (OperatingSystem.IsLinux())
+        {
+            Assert.Equal(updatesWhenRecordingStarted, tray.UpdateCount);
+            Assert.Equal(initial, tray.LastStatusText);
+        }
+        else
+        {
+            Assert.InRange(tray.UpdateCount - updatesWhenRecordingStarted, 8, 12);
+        }
+
+        vm.PauseCommand.Execute(null);
+        await Wait.UntilAsync(() => vm.State == RecordingState.Paused, what: "recording paused");
+        int updatesAtPause = tray.UpdateCount;
+        if (OperatingSystem.IsLinux())
+            Assert.Equal($"Paused - {TezaSoe.SystemAudioRecording.Core.AppConstants.Name}", tray.LastStatusText);
+        else
+            Assert.Contains("Paused", tray.LastStatusText);
+
+        await Task.Delay(200);
+        Assert.Equal(updatesAtPause, tray.UpdateCount);
+
+        vm.ResumeCommand.Execute(null);
+        await Wait.UntilAsync(() => vm.State == RecordingState.Recording, what: "recording resumed");
+        Assert.Equal(updatesAtPause + 1, tray.UpdateCount);
+        if (OperatingSystem.IsLinux())
+            Assert.Equal($"Recording - {TezaSoe.SystemAudioRecording.Core.AppConstants.Name}", tray.LastStatusText);
         await StopAndWaitAsync(h);
     }
 

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Numerics;
 using TezaSoe.SystemAudioRecording.Core.Audio;
 using TezaSoe.SystemAudioRecording.Core.Conversion;
 using TezaSoe.SystemAudioRecording.Core.Models;
@@ -657,6 +658,7 @@ public sealed class RecordingEngine : IAsyncDisposable
             track.IdlePaddedFrames = 0;
             track.MeterPeak = 0;
             track.MeterPeakTicks = 0;
+            track.LoudIgnoreFrames = -1;
             track.Resampler.Reset();
             track.Drift.Reset();
             track.Aligner.Rebase(track.Writer.FrameCount, anchorTicks);
@@ -889,17 +891,45 @@ public sealed class RecordingEngine : IAsyncDisposable
             DisposeSource(track);
     }
 
-    private void UpdateZeroSignal(TrackSession track, CaptureBlockInfo block)
+    private const string MicrophoneTooLoudMessageText =
+        "The microphone is too loud and the recording is distorted. Lower the input volume in the sound settings of your computer.";
+
+    private void AnalyzeSamples(TrackSession track, CaptureBlockInfo block)
     {
         bool allZero = true;
-        int sampleCount = block.FrameCount * block.Channels;
-        for (int i = 0; i < sampleCount; i++)
+        bool isMicrophone = track.Kind == RecordingSourceKind.Microphone;
+        int frames = block.FrameCount;
+        int channels = block.Channels;
+        if (isMicrophone)
+            PrepareLoudDetection(track, block);
+
+        for (int frame = 0; frame < frames; frame++)
         {
-            if (track.RawScratch[i] != 0f)
+            bool frameClipped = false;
+            int baseIndex = frame * channels;
+            for (int c = 0; c < channels; c++)
             {
-                allZero = false;
-                break;
+                float value = track.RawScratch[baseIndex + c];
+                if (value != 0f)
+                    allZero = false;
+                if (isMicrophone && (value >= 0.999f || value <= -0.999f))
+                    frameClipped = true;
             }
+
+            if (!isMicrophone)
+                continue;
+
+            if (track.LoudIgnoreFrames > 0)
+            {
+                track.LoudIgnoreFrames--;
+            }
+            else if (frameClipped)
+            {
+                track.LoudWindowClippedFrames++;
+            }
+            track.LoudWindowFrames++;
+            if (track.LoudWindowTargetFrames > 0 && track.LoudWindowFrames >= track.LoudWindowTargetFrames)
+                CompleteLoudWindow(track);
         }
 
         if (!allZero)
@@ -913,6 +943,53 @@ public sealed class RecordingEngine : IAsyncDisposable
             track.ZeroSignalSeconds += block.FrameCount / (double)block.SampleRate;
         if (track.ZeroSignalSeconds >= _zeroSignalSeconds)
             track.IsZeroSignal = true;
+    }
+
+    private void PrepareLoudDetection(TrackSession track, CaptureBlockInfo block)
+    {
+        int sampleRate = block.SampleRate > 0 ? block.SampleRate : AppConstants.SampleRate;
+        string? deviceName = track.Source.CurrentDeviceName;
+        if (track.LoudDeviceName is null)
+            track.LoudDeviceName = deviceName;
+        else if (!string.IsNullOrWhiteSpace(deviceName) && deviceName != track.LoudDeviceName)
+        {
+            track.LoudDeviceName = deviceName;
+            track.LoudIgnoreFrames = 2L * sampleRate;
+        }
+
+        if (track.LoudIgnoreFrames < 0)
+            track.LoudIgnoreFrames = 2L * sampleRate;
+        if (track.LoudWindowTargetFrames == 0)
+            track.LoudWindowTargetFrames = sampleRate;
+        else if (track.LoudWindowTargetFrames != sampleRate)
+        {
+            track.LoudWindowTargetFrames = sampleRate;
+            track.LoudWindowFrames = 0;
+            track.LoudWindowClippedFrames = 0;
+            track.LoudIgnoreFrames = 2L * sampleRate;
+        }
+    }
+
+    private void CompleteLoudWindow(TrackSession track)
+    {
+        bool windowClipped = track.LoudWindowClippedFrames * 200 >= track.LoudWindowFrames;
+        track.LoudWindowMask = (ushort)(((track.LoudWindowMask << 1) | (windowClipped ? 1 : 0)) & 0x3FF);
+        track.LoudWindowFrames = 0;
+        track.LoudWindowClippedFrames = 0;
+        int clippedWindows = BitOperations.PopCount((uint)track.LoudWindowMask);
+        if (clippedWindows >= 3)
+            track.IsMicrophoneTooLoud = true;
+        else if (track.LoudWindowMask == 0)
+            track.IsMicrophoneTooLoud = false;
+        if (track.IsMicrophoneTooLoud && !track.LoudWarningIssued)
+        {
+            track.LoudWarningIssued = true;
+            Message?.Invoke(new RecordingMessage(
+                MicrophoneTooLoudMessageText,
+                IsWarning: true,
+                SourceKind: RecordingSourceKind.Microphone,
+                Kind: FaultKind.MicrophoneTooLoud));
+        }
     }
 
     private void ProcessAvailable(TrackSession track, Session session)
@@ -963,7 +1040,7 @@ public sealed class RecordingEngine : IAsyncDisposable
             }
             track.LastSampleRate = block.SampleRate;
             track.LastTimestampTicks = block.TimestampTicks;
-            UpdateZeroSignal(track, block);
+            AnalyzeSamples(track, block);
             int stereoFrames = ChannelConverter.ToStereo(track.RawScratch, block.Channels, block.FrameCount, track.StereoScratch);
             double correction = track.Drift.Update(block.FirstFrame, block.TimestampTicks, Stopwatch.Frequency);
             double rateRatio = AppConstants.SampleRate / (double)block.SampleRate * correction;
@@ -1079,7 +1156,8 @@ public sealed class RecordingEngine : IAsyncDisposable
                 dropped,
                 ZeroSignal: track.IsZeroSignal,
                 IsBuiltInMicrophone: isMicrophone ? track.Source.IsBuiltInDevice : null,
-                CurrentDeviceName: isMicrophone ? track.Source.CurrentDeviceName : null));
+                CurrentDeviceName: isMicrophone ? track.Source.CurrentDeviceName : null,
+                IsMicrophoneTooLoud: isMicrophone && track.IsMicrophoneTooLoud));
         }
 
         StatusUpdated?.Invoke(new RecordingStatus(session.Clock.Elapsed, tracks, tracks.Sum(t => t.DroppedFrames), State));
@@ -1341,6 +1419,14 @@ public sealed class RecordingEngine : IAsyncDisposable
         public double ZeroSignalSeconds { get; set; }
         public bool IsZeroSignal { get; set; }
         public bool ZeroWarningIssued { get; set; }
+        public long LoudIgnoreFrames { get; set; } = -1;
+        public int LoudWindowFrames { get; set; }
+        public int LoudWindowClippedFrames { get; set; }
+        public int LoudWindowTargetFrames { get; set; }
+        public ushort LoudWindowMask { get; set; }
+        public bool IsMicrophoneTooLoud { get; set; }
+        public bool LoudWarningIssued { get; set; }
+        public string? LoudDeviceName { get; set; }
         public long LastTimestampTicks { get; set; } = long.MinValue;
         public int LastSampleRate { get; set; }
         public long LastArrivalLagFrames { get; set; } = -1;

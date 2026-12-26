@@ -55,4 +55,5 @@ public enum FaultKind
     DiskSpaceStop,
     NoSignal,
     Other,
+    MicrophoneTooLoud,
 }

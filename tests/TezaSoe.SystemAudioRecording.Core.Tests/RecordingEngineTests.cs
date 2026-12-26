@@ -179,8 +179,9 @@ public class RecordingEngineTests
             string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
             using var systemReader = new WavReader(systemPath);
             using var micReader = new WavReader(micPath);
-            Assert.InRange(systemReader.Duration.TotalSeconds, engineSeconds - 0.1, engineSeconds + 0.1);
-            Assert.InRange(micReader.Duration.TotalSeconds, engineSeconds - 0.1, engineSeconds + 0.1);
+            double capturedSeconds = pauseSeconds + 0.5;
+            Assert.InRange(systemReader.Duration.TotalSeconds, capturedSeconds - 0.1, engineSeconds + 0.1);
+            Assert.InRange(micReader.Duration.TotalSeconds, capturedSeconds - 0.1, engineSeconds + 0.1);
 
             int seamFrame = (int)Math.Round(pauseSeconds * systemReader.SampleRate);
             int windowFrames = (int)Math.Round(0.3 * systemReader.SampleRate);

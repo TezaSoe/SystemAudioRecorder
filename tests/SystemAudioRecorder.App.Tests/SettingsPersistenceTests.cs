@@ -23,9 +23,9 @@ public class SettingsPersistenceTests
         return Path.Combine(dir, "settings.json");
     }
 
-    private static async Task<MainWindowViewModel> CreateVmAsync(JsonSettingsService service, TestFolder folder)
+    private static async Task<MainWindowViewModel> CreateVmAsync(JsonSettingsService service, TestFolder folder, FakeAudioCaptureBackend? backend = null)
     {
-        var backend = new FakeAudioCaptureBackend
+        backend ??= new FakeAudioCaptureBackend
         {
             MicrophonesOverride =
             [
@@ -42,11 +42,8 @@ public class SettingsPersistenceTests
             recordingLibrary: new RecordingLibrary(Path.Combine(folder.Path, ".index.json")));
         await vm.InitializeAsync();
         await Wait.UntilAsync(() => vm.Microphones.Count >= 1, what: "microphones to load");
-        if (!vm.IsMicrophoneMode)
-        {
-            vm.IsScopeApplicationSelected = true;
-            await Wait.UntilAsync(() => vm.Apps.Count >= 2, what: "apps to load");
-        }
+        if (vm.IsScopeApplicationSelected)
+            await Wait.UntilAsync(() => !vm.IsLoadingApps && vm.Apps.Count >= 1, what: "apps to load");
         return vm;
     }
 
@@ -70,7 +67,6 @@ public class SettingsPersistenceTests
         MainWindowViewModel first = await CreateVmAsync(service, folder);
         try
         {
-            first.IsMicrophoneModeSelected = false;
             first.IsScopeApplicationSelected = true;
             first.SelectedApp = first.Apps.Single(a => a.Id == "fake-b");
             first.MicrophoneEnabled = true;
@@ -125,10 +121,114 @@ public class SettingsPersistenceTests
             Assert.Equal(192, service.Load().OpusBitrateKbps);
             Assert.Equal(256, service.Load().Mp3BitrateKbps);
             Assert.Equal(OutputMode.Both, service.Load().OutputMode);
+
+            third.IsSystemAudioModeSelected = true;
+            await Wait.UntilAsync(() => third.SelectedApp is not null, what: "apps to load after switching back");
+            Assert.True(third.IsScopeApplicationSelected);
+            Assert.Equal("fake-b", third.SelectedApp?.Id);
         }
         finally
         {
             await third.DisposeAsync();
+        }
+
+        MainWindowViewModel fourth = await CreateVmAsync(service, folder);
+        try
+        {
+            Assert.True(fourth.IsSystemAudioMode);
+            Assert.True(fourth.IsScopeApplicationSelected);
+            Assert.Equal("fake-b", fourth.SelectedApp?.Id);
+            Assert.Equal(RecordingFormat.Opus, fourth.SelectedFormatChoice?.Value);
+            Assert.Equal(192, fourth.SelectedBitrateChoice?.Value);
+            Assert.Equal(OutputMode.Both, fourth.SelectedOutputModeChoice?.Value);
+        }
+        finally
+        {
+            await fourth.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task NoneScope_RoundTrips_AndSwitchingBackRestoresScope()
+    {
+        string path = TempSettingsPath();
+        using var folder = new TestFolder();
+        using var cleanup = new DirectoryCleanup(Path.GetDirectoryName(path)!);
+        JsonSettingsService service = ServiceAt(path);
+        service.Save(new AppSettings { SaveFolder = folder.Path, ConsentAcknowledged = true });
+
+        MainWindowViewModel first = await CreateVmAsync(service, folder);
+        try
+        {
+            first.IsScopeNoneSelected = true;
+            Assert.True(service.Load().DefaultScopeNone);
+            Assert.Equal(CaptureScope.System, service.Load().DefaultScope);
+        }
+        finally
+        {
+            await first.DisposeAsync();
+        }
+
+        MainWindowViewModel second = await CreateVmAsync(service, folder);
+        try
+        {
+            Assert.True(second.IsScopeNoneSelected);
+            Assert.False(second.IsScopeSystemSelected);
+            Assert.False(second.IsScopeApplicationSelected);
+            second.IsScopeSystemSelected = true;
+            Assert.False(service.Load().DefaultScopeNone);
+            Assert.Equal(CaptureScope.System, service.Load().DefaultScope);
+        }
+        finally
+        {
+            await second.DisposeAsync();
+        }
+
+        MainWindowViewModel third = await CreateVmAsync(service, folder);
+        try
+        {
+            Assert.True(third.IsScopeSystemSelected);
+        }
+        finally
+        {
+            await third.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task SavedApplication_NotPlayingAtStartup_StaysSelectedAsNotPlaying()
+    {
+        string path = TempSettingsPath();
+        using var folder = new TestFolder();
+        using var cleanup = new DirectoryCleanup(Path.GetDirectoryName(path)!);
+        string json = $$"""
+            {
+              "SaveFolder": "{{folder.Path.Replace("\\", "\\\\")}}",
+              "DefaultScope": "Application",
+              "DefaultApplicationId": "fake-b",
+              "ConsentAcknowledged": true
+            }
+            """;
+        File.WriteAllText(path, json);
+        string before = File.ReadAllText(path);
+        JsonSettingsService service = ServiceAt(path);
+        var backend = new FakeAudioCaptureBackend
+        {
+            AppsOverride = [new AudioAppInfo("fake-a", "Fake Player A", "fake-player-a", 101, true)],
+            MicrophonesOverride = [new AudioDeviceInfo("fake-mic", "Fake Microphone", true, null)],
+        };
+        MainWindowViewModel vm = await CreateVmAsync(service, folder, backend);
+        try
+        {
+            Assert.True(vm.IsScopeApplicationSelected);
+            Assert.Equal("fake-b", vm.SelectedApp?.Id);
+            Assert.Equal("Not playing audio right now", vm.SelectedApp?.Detail);
+            Assert.False(vm.SelectedApp?.IsPlaying ?? true);
+            Assert.Equal(before, File.ReadAllText(path));
+        }
+        finally
+        {
+            await vm.DisposeAsync();
         }
     }
 
@@ -158,6 +258,7 @@ public class SettingsPersistenceTests
         string before = File.ReadAllText(path);
         JsonSettingsService service = ServiceAt(path);
         AppSettings loaded = service.Load();
+        Assert.False(loaded.DefaultScopeNone);
         Assert.Equal(RecordingFormat.Opus, loaded.Format);
         Assert.Equal(160, loaded.Mp3BitrateKbps);
         Assert.Equal(192, loaded.OpusBitrateKbps);
