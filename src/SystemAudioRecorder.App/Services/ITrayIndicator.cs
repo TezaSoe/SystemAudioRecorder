@@ -205,8 +205,10 @@ public sealed class AvaloniaTrayIndicator : ITrayIndicator
     {
         if (_icon is null)
             return;
-        _icon.ToolTipText = statusText;
-        _icon.IsVisible = true;
+        if (_icon.ToolTipText != statusText)
+            _icon.ToolTipText = statusText;
+        if (!_icon.IsVisible)
+            _icon.IsVisible = true;
     }
 
     public void UpdateRecording(string statusText, bool windowVisible)
@@ -216,7 +218,7 @@ public sealed class AvaloniaTrayIndicator : ITrayIndicator
             return;
         _trayMenu.SetStatus(statusText);
         _trayMenu.SetWindowVisible(windowVisible);
-        _icon.ToolTipText = statusText;
+        UpdateIcon(statusText);
     }
 
     public void Hide()

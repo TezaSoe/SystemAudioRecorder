@@ -61,6 +61,7 @@
                         <TextBlock Text="{Binding WarningMessage}" TextWrapping="Wrap" FontWeight="Medium" IsVisible="{Binding WarningMessage, Converter={x:Static ObjectConverters.IsNotNull}}" />
                         <TextBlock Text="{Binding ZeroSignalMessage}" TextWrapping="Wrap" FontWeight="Medium" IsVisible="{Binding ZeroSignalMessage, Converter={x:Static ObjectConverters.IsNotNull}}" />
                         <Button Classes="primary" Content="{Binding SwitchToMicrophoneLabel}" Command="{Binding SwitchToMicrophoneCommand}" IsVisible="{Binding CanOfferSwitchToMicrophone}" HorizontalAlignment="Left" />
+                        <Button Content="Dismiss" Command="{Binding DismissMicrophoneTooLoudWarningCommand}" IsVisible="{Binding HasMicrophoneTooLoudWarning}" HorizontalAlignment="Left" />
                     </StackPanel>
                 </Border>
 

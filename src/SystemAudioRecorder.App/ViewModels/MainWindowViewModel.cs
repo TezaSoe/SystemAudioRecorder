@@ -120,6 +120,9 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     private bool _diskSpaceFolderMissing;
     private long? _diskSpaceFreeBytes;
     private string? _diskSpaceWarningMessage;
+    private string? _microphoneTooLoudWarningMessage;
+    private bool _microphoneTooLoudShown;
+    private bool _microphoneTooLoudWarned;
     private bool _crashRepairDismissed;
     private readonly HashSet<RecordingSourceKind> _permissionDeniedSources = [];
     private readonly Dictionary<RecordingSourceKind, string> _outageMessages = [];
@@ -175,7 +178,9 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         if (backend is IDeviceChangeNotifier deviceNotifier)
             deviceNotifier.DevicesChanged += OnDevicesChanged;
 
-        _systemSourceChoice = SourceChoice.System;
+        _systemSourceChoice = _settings.DefaultScopeNone
+            ? SourceChoice.None
+            : _settings.DefaultScope == CaptureScope.Application ? SourceChoice.Application : SourceChoice.System;
         _systemMicrophoneEnabled = _settings.MicrophoneEnabled;
         _state = _engine.State;
 
@@ -200,6 +205,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         DismissErrorCommand = new RelayCommand(DismissMessages);
         RefreshOutputDeviceCommand = new AsyncRelayCommand(RefreshOutputDeviceAsync, () => CanEditSettings);
         DismissResilienceCommand = new RelayCommand(DismissResilience);
+        DismissMicrophoneTooLoudWarningCommand = new RelayCommand(DismissMicrophoneTooLoudWarning);
         ShowRecordPageCommand = new RelayCommand(() => SelectedSection = AppSection.Record);
         ShowRecordingsPageCommand = new RelayCommand(ShowRecordingsPage);
         ShowConverterPageCommand = new RelayCommand(ShowConverterPage);
@@ -271,6 +277,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public IAsyncRelayCommand SwitchToMicrophoneCommand { get; }
     public IRelayCommand DismissErrorCommand { get; }
     public IRelayCommand DismissResilienceCommand { get; }
+    public IRelayCommand DismissMicrophoneTooLoudWarningCommand { get; }
+    public bool HasMicrophoneTooLoudWarning => _microphoneTooLoudWarningMessage is not null;
     public IRelayCommand ShowRecordPageCommand { get; }
     public IRelayCommand ShowRecordingsPageCommand { get; }
     public IRelayCommand ShowConverterPageCommand { get; }
@@ -338,6 +346,9 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             OnPropertyChanged(nameof(OutputSummary));
             UpdateOutputModeChoices();
             RaiseInteractionStateChanged();
+            if (value == SpeakerCaptureMode.SystemAudio && _systemSourceChoice == SourceChoice.Application
+                && Apps.Count == 0 && !IsLoadingApps && IsBackendSupported)
+                RefreshAppsCommand.Execute(null);
         }
     }
 
@@ -409,11 +420,10 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         if (!IsSystemSourceEnabled || _systemSourceChoice == choice)
             return;
         _systemSourceChoice = choice;
+        _settings.DefaultScopeNone = choice == SourceChoice.None;
         if (choice is SourceChoice.System or SourceChoice.Application)
-        {
             _settings.DefaultScope = choice == SourceChoice.System ? CaptureScope.System : CaptureScope.Application;
-            SaveSettings();
-        }
+        SaveSettings();
 
         NoticeMessage = null;
         OnPropertyChanged(nameof(OutputSummary));
@@ -2035,11 +2045,14 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
                     choice.Update(app);
                     desired.Add(choice);
                 }
-                if (previous is not null && previous.Id == keepId && !desired.Any(a => a.Id == previous.Id))
+                if (!string.IsNullOrWhiteSpace(keepId) && !desired.Any(a => a.Id == keepId))
                 {
+                    AppChoice kept = previous is not null && previous.Id == keepId
+                        ? previous
+                        : new AppChoice(new AudioAppInfo(keepId, keepId, "Not playing audio right now", 0, false));
                     if (CanEditSettings)
-                        previous.MarkNotPlaying();
-                    desired.Insert(0, previous);
+                        kept.MarkNotPlaying();
+                    desired.Insert(0, kept);
                 }
                 SyncInPlace(Apps, desired, a => a.Id);
 
@@ -2361,6 +2374,9 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         UpdateOutputModeChoices();
         UpdateEchoWarning();
         RaiseInteractionStateChanged();
+        if (mode == SpeakerCaptureMode.SystemAudio && _systemSourceChoice == SourceChoice.Application
+            && Apps.Count == 0 && !IsLoadingApps && IsBackendSupported)
+            RefreshAppsCommand.Execute(null);
     }
 
     private void ClearMessagesForModeChange()
@@ -2458,6 +2474,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             _microphoneDeliveredSound = false;
             _generalWarningMessage = null;
             _diskSpaceWarningMessage = null;
+            _microphoneTooLoudWarningMessage = null;
+            OnPropertyChanged(nameof(HasMicrophoneTooLoudWarning));
             WarningMessage = null;
             ZeroSignalMessage = null;
             OnDiskSpaceInputsChanged();
@@ -2476,6 +2494,10 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         _lastTrackStatuses = status.Tracks.ToList();
         if (status.Tracks.Any(t => KindOfTrackKey(t.SourceKey) == RecordingSourceKind.Microphone && t.Level.Rms > 0.0005f))
             _microphoneDeliveredSound = true;
+        if (_microphoneTooLoudWarningMessage is not null
+            && status.Tracks.Any(t => KindOfTrackKey(t.SourceKey) == RecordingSourceKind.Microphone)
+            && !status.Tracks.Any(t => KindOfTrackKey(t.SourceKey) == RecordingSourceKind.Microphone && t.IsMicrophoneTooLoud))
+            ClearMicrophoneTooLoudWarning();
         if (State != status.State)
         {
             State = status.State;
@@ -2483,7 +2505,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
                 HasQuitConfirmation = false;
         }
         Elapsed = status.Elapsed;
-        if (IsActive && status.State != RecordingState.Paused && (int)status.Elapsed.TotalSeconds != _trayElapsedSeconds)
+        if (!OperatingSystem.IsLinux() && IsActive && status.State != RecordingState.Paused && (int)status.Elapsed.TotalSeconds != _trayElapsedSeconds)
         {
             _trayElapsedSeconds = (int)status.Elapsed.TotalSeconds;
             UpdateTrayIndicator();
@@ -2556,6 +2578,17 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             RefreshResilienceMessage();
             _liveRecoveryNotice = text;
             NoticeMessage = text;
+            return;
+        }
+        if (message.Kind == FaultKind.MicrophoneTooLoud)
+        {
+            if (_microphoneTooLoudShown)
+                return;
+            _microphoneTooLoudShown = true;
+            _microphoneTooLoudWarned = true;
+            _microphoneTooLoudWarningMessage = text;
+            OnPropertyChanged(nameof(HasMicrophoneTooLoudWarning));
+            UpdateWarningMessage();
             return;
         }
         if (message.Kind == FaultKind.NoSignal && message.SourceKind is RecordingSourceKind signalKind)
@@ -2643,8 +2676,21 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             if (!parts.Contains(warning))
                 parts.Add(warning);
         }
+        if (_microphoneTooLoudWarningMessage is not null && !parts.Contains(_microphoneTooLoudWarningMessage))
+            parts.Add(_microphoneTooLoudWarningMessage);
         WarningMessage = parts.Count == 0 ? null : string.Join(Environment.NewLine, parts);
     }
+
+    private void ClearMicrophoneTooLoudWarning()
+    {
+        if (_microphoneTooLoudWarningMessage is null)
+            return;
+        _microphoneTooLoudWarningMessage = null;
+        OnPropertyChanged(nameof(HasMicrophoneTooLoudWarning));
+        UpdateWarningMessage();
+    }
+
+    private void DismissMicrophoneTooLoudWarning() => ClearMicrophoneTooLoudWarning();
 
     private static RecordingSourceKind KindOfTrackKey(string sourceKey) =>
         sourceKey == "microphone"
@@ -2732,6 +2778,9 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
                 foreach (string error in result.ConversionErrors)
                     lines.Add(error);
             }
+
+            if (_microphoneTooLoudWarned && lines.Count > 0)
+                lines.Add("The microphone was too loud in parts of this recording.");
 
             ResultMessage = string.Join(Environment.NewLine, lines);
         }
@@ -2836,6 +2885,10 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         ResultMessage = null;
         _generalWarningMessage = null;
         _diskSpaceWarningMessage = null;
+        _microphoneTooLoudWarningMessage = null;
+        _microphoneTooLoudShown = false;
+        _microphoneTooLoudWarned = false;
+        OnPropertyChanged(nameof(HasMicrophoneTooLoudWarning));
         _silenceWarnings.Clear();
         _permissionDeniedSources.Clear();
         _microphoneDeliveredSound = false;
@@ -3058,7 +3111,9 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         {
             RecordingState.Paused => $"Paused - {AppConstants.Name}",
             RecordingState.Converting => $"Converting - {AppConstants.Name}",
-            _ => $"Recording {ElapsedText} - {AppConstants.Name}",
+            _ => OperatingSystem.IsLinux()
+                ? $"Recording - {AppConstants.Name}"
+                : $"Recording {ElapsedText} - {AppConstants.Name}",
         };
 
         try

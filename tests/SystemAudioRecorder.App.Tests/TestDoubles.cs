@@ -98,6 +98,7 @@ internal sealed class FakeTrayIndicator : ITrayIndicator
     public bool FailUpdate { get; set; }
     public int ShowCount { get; private set; }
     public int HideCount { get; private set; }
+    public int UpdateCount { get; private set; }
     public string? LastStatusText { get; private set; }
     public bool WindowVisible { get; private set; } = true;
     public Action? OnShowWindow { get; private set; }
@@ -131,6 +132,7 @@ internal sealed class FakeTrayIndicator : ITrayIndicator
     {
         if (FailUpdate)
             throw new InvalidOperationException("Tray update failed.");
+        UpdateCount++;
         LastStatusText = statusText;
         WindowVisible = windowVisible;
         IsVisible = true;
