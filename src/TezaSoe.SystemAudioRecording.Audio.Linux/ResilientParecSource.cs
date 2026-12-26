@@ -8,7 +8,8 @@ internal sealed record ParecDeviceChoice(
     bool ServerAvailable,
     string? Device,
     string? DeviceName,
-    string NoDeviceMessage);
+    string NoDeviceMessage,
+    bool QueryFailed = false);
 
 /// <summary>
 /// Captures one PulseAudio source/monitor with parec and reopens it when the device changes, disappears or
@@ -20,12 +21,10 @@ internal sealed class ResilientParecSource : IAudioSource
     private const int SampleRate = 48_000;
     private const int Channels = 2;
     private const int ChunkFrames = 960;
-    private const int PollIntervalMs = 250;
+    private const int PollIntervalMs = 2_000;
     private const int ServerTimeoutSeconds = 10;
-    private const double TimestampSmoothingAlpha = 0.25;
-    private const double DiscontinuitySeconds = 0.1;
-    private const double RateDeadband = 0.2;
-    private const double SustainedDeviationSeconds = 0.1;
+    private const int InitialRetryDelayMs = 250;
+    private const int MaxRetryDelayMs = 5_000;
 
     private readonly string _parecPath;
     private readonly string _id;
@@ -34,29 +33,34 @@ internal sealed class ResilientParecSource : IAudioSource
     private readonly bool _isMicrophone;
     private readonly Func<CancellationToken, Task<ParecDeviceChoice>> _resolver;
     private readonly ParecDeviceChoice _initialChoice;
+    private readonly DeviceChangeSignal? _deviceSignal;
+    private readonly Func<IDisposable>? _keepSubscriber;
     private readonly object _stateGate = new();
     private readonly object _writeGate = new();
     private readonly float[] _silence = new float[ChunkFrames * Channels];
     private readonly byte[] _readBuffer = new byte[ChunkFrames * Channels * 2];
+    private readonly CaptureTimestamp _timestamps = new();
 
     private CancellationTokenSource? _cancellation;
     private Task? _supervisor;
     private Process? _process;
+    private ProcessRun? _currentRun;
     private CancellationTokenSource? _processCancellation;
     private Task? _reader;
     private IAudioSink? _sink;
+    private IDisposable? _subscriptionLease;
     private volatile bool _running;
     private string? _currentDevice;
     private string? _currentDeviceName;
     private bool _lostReported;
+    private bool _recoveryNeeded;
     private long _serverDownSinceTicks;
+    private long _nextPollTicks;
+    private long _retryAfterTicks;
+    private int _retryDelayMs = InitialRetryDelayMs;
+    private bool _hadProcess;
+    private long _lastAudioTicks;
     private long _nextFrame;
-    private long _lastArrivalTicks;
-    private long _lastTimestampTicks;
-    private long _smoothedDeltaTicks;
-    private int _outsideRateCount;
-    private bool _hasArrival;
-    private bool _restartGap;
 
     public ResilientParecSource(
         string parecPath,
@@ -64,7 +68,9 @@ internal sealed class ResilientParecSource : IAudioSource
         string displayName,
         RecordingSourceKind kind,
         ParecDeviceChoice initialChoice,
-        Func<CancellationToken, Task<ParecDeviceChoice>> resolver)
+        Func<CancellationToken, Task<ParecDeviceChoice>> resolver,
+        DeviceChangeSignal? deviceSignal = null,
+        Func<IDisposable>? keepSubscriber = null)
     {
         _parecPath = parecPath;
         _id = id;
@@ -73,6 +79,8 @@ internal sealed class ResilientParecSource : IAudioSource
         _isMicrophone = kind == RecordingSourceKind.Microphone;
         _initialChoice = initialChoice;
         _resolver = resolver;
+        _deviceSignal = deviceSignal;
+        _keepSubscriber = keepSubscriber;
     }
 
     public string Id => _id;
@@ -85,32 +93,42 @@ internal sealed class ResilientParecSource : IAudioSource
 
     public void Start(IAudioSink sink)
     {
+        lock (_stateGate)
+        {
+            if (_running)
+                return;
+        }
+
+        ParecDeviceChoice choice = ResolveForStart();
         CancellationTokenSource cancellation;
         lock (_stateGate)
         {
             if (_running)
                 return;
-            if (string.IsNullOrWhiteSpace(_initialChoice.Device))
-                throw new CaptureUnavailableException(_initialChoice.NoDeviceMessage);
+            if (string.IsNullOrWhiteSpace(choice.Device))
+                throw new CaptureUnavailableException(choice.NoDeviceMessage);
             cancellation = new CancellationTokenSource();
             _cancellation = cancellation;
             _sink = sink;
             _running = true;
-            _currentDevice = _initialChoice.Device;
-            _currentDeviceName = _initialChoice.DeviceName;
+            _currentDevice = choice.Device;
+            _currentDeviceName = choice.DeviceName;
             _lostReported = false;
+            _recoveryNeeded = false;
             _nextFrame = 0;
-            _lastArrivalTicks = 0;
-            _lastTimestampTicks = 0;
-            _smoothedDeltaTicks = 0;
-            _outsideRateCount = 0;
-            _hasArrival = false;
             _serverDownSinceTicks = 0;
+            _retryAfterTicks = 0;
+            _retryDelayMs = InitialRetryDelayMs;
+            _hadProcess = false;
+            _lastAudioTicks = Stopwatch.GetTimestamp();
+            _nextPollTicks = _lastAudioTicks + PollIntervalMs * Stopwatch.Frequency / 1000;
+            _timestamps.Reset();
+            _subscriptionLease = _keepSubscriber?.Invoke();
         }
 
         try
         {
-            StartProcess(_initialChoice.Device!, cancellation.Token);
+            StartProcess(choice.Device!, cancellation.Token);
         }
         catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
         {
@@ -119,6 +137,7 @@ internal sealed class ResilientParecSource : IAudioSource
                 _running = false;
                 _cancellation = null;
                 _sink = null;
+                ReleaseLeaseLocked();
             }
             cancellation.Dispose();
             throw new CaptureUnavailableException($"Could not start parec ({_parecPath}): {ex.Message}. Install pulseaudio-utils.", ex);
@@ -126,6 +145,27 @@ internal sealed class ResilientParecSource : IAudioSource
 
         lock (_stateGate)
             _supervisor = Task.Run(() => SupervisorLoopAsync(cancellation.Token), CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Resolve the device that is current right now (not the one from the first Start), so that Resume
+    /// after Pause opens the device the user is actually using.
+    /// </summary>
+    private ParecDeviceChoice ResolveForStart()
+    {
+        ParecDeviceChoice choice;
+        try
+        {
+            choice = _resolver(CancellationToken.None).GetAwaiter().GetResult();
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException)
+        {
+            return _initialChoice;
+        }
+
+        if (choice.QueryFailed || !choice.ServerAvailable)
+            return _initialChoice;
+        return choice;
     }
 
     public void Stop()
@@ -156,7 +196,17 @@ internal sealed class ResilientParecSource : IAudioSource
             _sink = null;
             _currentDevice = null;
             _currentDeviceName = null;
+            _currentRun = null;
+            _hadProcess = false;
+            ReleaseLeaseLocked();
         }
+    }
+
+    private void ReleaseLeaseLocked()
+    {
+        IDisposable? lease = _subscriptionLease;
+        _subscriptionLease = null;
+        try { lease?.Dispose(); } catch (ObjectDisposedException) { }
     }
 
     public void Dispose()
@@ -171,9 +221,49 @@ internal sealed class ResilientParecSource : IAudioSource
         {
             while (!token.IsCancellationRequested)
             {
-                await Task.Delay(PollIntervalMs, token).ConfigureAwait(false);
+                long now = Stopwatch.GetTimestamp();
+                Process? process = CurrentProcess();
+                bool alive = IsAlive(process);
 
-                ParecDeviceChoice? choice = null;
+                if (!alive && _hadProcess && _retryAfterTicks == 0)
+                {
+                    // The last process ended without the supervisor stopping it: wait before restarting,
+                    // with a growing delay while the device keeps failing.
+                    int delayMs = Volatile.Read(ref _retryDelayMs);
+                    _retryAfterTicks = now + delayMs * Stopwatch.Frequency / 1000;
+                    Volatile.Write(ref _retryDelayMs, Math.Min(delayMs * 2, MaxRetryDelayMs));
+                }
+
+                long wakeAt = _nextPollTicks;
+                if (!alive && _retryAfterTicks > 0 && _retryAfterTicks < wakeAt)
+                    wakeAt = _retryAfterTicks;
+                long waitTicks = wakeAt - now;
+                int waitMs = waitTicks <= 0 ? 0 : (int)Math.Min(int.MaxValue, (waitTicks * 1000 + Stopwatch.Frequency - 1) / Stopwatch.Frequency);
+
+                await WaitForWakeAsync(waitMs, alive ? process : null, token).ConfigureAwait(false);
+                if (token.IsCancellationRequested)
+                    return;
+
+                now = Stopwatch.GetTimestamp();
+                if (!IsAlive(CurrentProcess()) && _hadProcess && _retryAfterTicks == 0)
+                {
+                    // Woken because the running process ended on its own: wait before restarting,
+                    // with a growing delay while the device keeps failing.
+                    int delayMs = Volatile.Read(ref _retryDelayMs);
+                    _retryAfterTicks = now + delayMs * Stopwatch.Frequency / 1000;
+                    Volatile.Write(ref _retryDelayMs, Math.Min(delayMs * 2, MaxRetryDelayMs));
+                    continue;
+                }
+                if (_retryAfterTicks > 0)
+                {
+                    if (now < _retryAfterTicks)
+                        continue;
+                    _retryAfterTicks = 0;
+                }
+
+                _nextPollTicks = now + PollIntervalMs * Stopwatch.Frequency / 1000;
+
+                ParecDeviceChoice choice;
                 try
                 {
                     choice = await _resolver(token).ConfigureAwait(false);
@@ -184,18 +274,21 @@ internal sealed class ResilientParecSource : IAudioSource
                 }
                 catch (Exception ex) when (ex is IOException or InvalidOperationException)
                 {
-                    choice = new ParecDeviceChoice(false, null, null, string.Empty);
+                    choice = new ParecDeviceChoice(false, null, null, string.Empty, QueryFailed: true);
                 }
 
-                if (choice is null)
+                // A failed query is not "no device": change nothing and let a running capture go on.
+                if (choice.QueryFailed)
                     continue;
 
                 if (!choice.ServerAvailable)
                 {
-                    long now = Stopwatch.GetTimestamp();
+                    now = Stopwatch.GetTimestamp();
                     if (_serverDownSinceTicks == 0)
                         _serverDownSinceTicks = now;
-                    else if ((now - _serverDownSinceTicks) >= ServerTimeoutSeconds * Stopwatch.Frequency)
+                    bool serverSilentLong = now - _serverDownSinceTicks >= ServerTimeoutSeconds * Stopwatch.Frequency;
+                    bool noAudioLong = now - Volatile.Read(ref _lastAudioTicks) >= ServerTimeoutSeconds * Stopwatch.Frequency;
+                    if (serverSilentLong && noAudioLong)
                     {
                         if (_running)
                             RaiseFault(new SourceFault(
@@ -207,28 +300,32 @@ internal sealed class ResilientParecSource : IAudioSource
 
                     if (IsProcessAlive())
                         continue;
-                }
-                else
-                {
-                    _serverDownSinceTicks = 0;
+
+                    StopProcessAndWait();
+                    ReportLost(_isMicrophone
+                        ? "Microphone capture is reconnecting. The recording continues."
+                        : "System audio capture is reconnecting. The recording continues.");
+                    continue;
                 }
 
+                _serverDownSinceTicks = 0;
+
                 string? activeDevice;
-                bool processAlive;
+                bool processRunning;
                 lock (_stateGate)
                 {
                     activeDevice = _currentDevice;
-                    processAlive = _process is { HasExited: false };
+                    processRunning = _process is { HasExited: false };
                 }
 
-                if (processAlive && activeDevice == choice.Device)
+                if (processRunning && activeDevice == choice.Device)
                 {
                     if (choice.DeviceName is not null && _isMicrophone && _currentDeviceName != choice.DeviceName)
                         Volatile.Write(ref _currentDeviceName, choice.DeviceName);
                     continue;
                 }
 
-                if (processAlive)
+                if (processRunning)
                     StopProcessAndWait();
 
                 if (choice.Device is null)
@@ -241,27 +338,40 @@ internal sealed class ResilientParecSource : IAudioSource
                     ReportLost(message);
                     WriteChunk(_silence, ChunkFrames);
                     lock (_stateGate)
+                    {
                         _currentDevice = null;
+                        _currentRun = null;
+                        _hadProcess = false;
+                        _retryAfterTicks = 0;
+                        if (_isMicrophone)
+                            Volatile.Write(ref _currentDeviceName, null);
+                    }
                     continue;
                 }
 
-                if (activeDevice is not null && activeDevice != choice.Device)
+                bool deviceChanging = activeDevice is not null && activeDevice != choice.Device;
+                if (deviceChanging)
                 {
                     ReportLost(_isMicrophone
                         ? "The microphone in use was changed or removed. Reconnecting microphone capture; the recording continues."
                         : "The output device changed or was removed. Reconnecting system audio capture; the recording continues.");
                 }
-                else if (!processAlive)
+                else if (!processRunning)
                 {
                     ReportLost(_isMicrophone
                         ? "Microphone capture is reconnecting. The recording continues."
                         : "System audio capture is reconnecting. The recording continues.");
                 }
 
-                bool hadOutage = _lostReported;
+                string name = choice.DeviceName ?? choice.Device;
+                string? recovery = Volatile.Read(ref _recoveryNeeded)
+                    ? (_isMicrophone
+                        ? $"Microphone capture resumed on \"{name}\". The recording continues."
+                        : $"System audio capture resumed on \"{name}\". The recording continues.")
+                    : null;
                 try
                 {
-                    StartProcess(choice.Device, token);
+                    StartProcess(choice.Device, token, recovery);
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
                 {
@@ -277,18 +387,7 @@ internal sealed class ResilientParecSource : IAudioSource
                 {
                     _currentDevice = choice.Device;
                     if (_isMicrophone)
-                        Volatile.Write(ref _currentDeviceName, choice.DeviceName ?? choice.Device);
-                }
-                if (hadOutage || activeDevice != choice.Device)
-                {
-                    _lostReported = false;
-                    string name = choice.DeviceName ?? choice.Device;
-                    RaiseFault(new SourceFault(
-                        FaultKind.DeviceChanged,
-                        _isMicrophone
-                            ? $"Microphone capture resumed on \"{name}\". The recording continues."
-                            : $"System audio capture resumed on \"{name}\". The recording continues.",
-                        IsTerminal: false, Exception: null, IsRecovery: true));
+                        Volatile.Write(ref _currentDeviceName, name);
                 }
             }
         }
@@ -302,15 +401,49 @@ internal sealed class ResilientParecSource : IAudioSource
         }
     }
 
+    private async Task WaitForWakeAsync(int delayMs, Process? process, CancellationToken token)
+    {
+        Task delay = Task.Delay(delayMs, token);
+        Task signal = _deviceSignal is not null ? _deviceSignal.WaitAsync() : Task.Delay(Timeout.Infinite, token);
+        Task exit = process is not null ? process.WaitForExitAsync(token) : Task.Delay(Timeout.Infinite, token);
+        await Task.WhenAny(delay, signal, exit).ConfigureAwait(false);
+    }
+
+    private Process? CurrentProcess()
+    {
+        lock (_stateGate)
+            return _process;
+    }
+
+    private static bool IsAlive(Process? process)
+    {
+        if (process is null)
+            return false;
+        try { return !process.HasExited; }
+        catch (InvalidOperationException) { return false; }
+    }
+
     private void ReportLost(string message)
     {
         if (_lostReported || !_running)
             return;
         _lostReported = true;
+        Volatile.Write(ref _recoveryNeeded, true);
         RaiseFault(new SourceFault(FaultKind.DeviceChanged, message, IsTerminal: false));
     }
 
-    private void StartProcess(string device, CancellationToken token)
+    private sealed class ProcessRun
+    {
+        public ProcessRun(string? recoveryMessage)
+        {
+            RecoveryMessage = recoveryMessage;
+        }
+
+        public string? RecoveryMessage { get; }
+        public int FirstChunk;
+    }
+
+    private void StartProcess(string device, CancellationToken token, string? recoveryMessage = null)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -329,13 +462,14 @@ internal sealed class ResilientParecSource : IAudioSource
             startInfo.ArgumentList.Add(argument);
 
         lock (_writeGate)
-            _restartGap = true;
+            _timestamps.MarkDiscontinuity();
         var process = new Process { StartInfo = startInfo };
         if (!process.Start())
             throw new InvalidOperationException("parec could not be started.");
+        var run = new ProcessRun(recoveryMessage);
         CancellationTokenSource processCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
         Task reader = Task.Factory.StartNew(
-            () => ReadLoop(process, processCancellation.Token),
+            () => ReadLoop(process, run, processCancellation.Token),
             CancellationToken.None,
             TaskCreationOptions.LongRunning,
             TaskScheduler.Default);
@@ -351,8 +485,10 @@ internal sealed class ResilientParecSource : IAudioSource
                 return;
             }
             _process = process;
+            _currentRun = run;
             _processCancellation = processCancellation;
             _reader = reader;
+            _hadProcess = true;
         }
         _ = Task.Run(async () =>
         {
@@ -361,7 +497,7 @@ internal sealed class ResilientParecSource : IAudioSource
         });
     }
 
-    private void ReadLoop(Process process, CancellationToken token)
+    private void ReadLoop(Process process, ProcessRun run, CancellationToken token)
     {
         int bytesPerChunk = ChunkFrames * Channels * 2;
         var samples = new float[ChunkFrames * Channels];
@@ -390,10 +526,33 @@ internal sealed class ResilientParecSource : IAudioSource
                     samples[i] = value / 32768f;
                 }
                 WriteChunk(samples, frames);
+                Volatile.Write(ref _lastAudioTicks, Stopwatch.GetTimestamp());
+                if (Interlocked.Exchange(ref run.FirstChunk, 1) == 0)
+                    OnFirstAudio(process, run);
             }
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
         {
+        }
+    }
+
+    private void OnFirstAudio(Process process, ProcessRun run)
+    {
+        Process? current;
+        lock (_stateGate)
+            current = _process;
+        if (!ReferenceEquals(current, process))
+            return;
+
+        Volatile.Write(ref _retryDelayMs, InitialRetryDelayMs);
+        _lostReported = false;
+        Volatile.Write(ref _recoveryNeeded, false);
+        if (run.RecoveryMessage is not null)
+        {
+            RaiseFault(new SourceFault(
+                FaultKind.DeviceChanged,
+                run.RecoveryMessage,
+                IsTerminal: false, Exception: null, IsRecovery: true));
         }
     }
 
@@ -407,59 +566,10 @@ internal sealed class ResilientParecSource : IAudioSource
 
         lock (_writeGate)
         {
-            long timestamp = NextTimestamp(frames);
+            long timestamp = _timestamps.NextTimestamp(frames, SampleRate);
             sink.Write(samples.AsSpan(0, frames * Channels), _nextFrame, timestamp, SampleRate, Channels);
             _nextFrame += frames;
         }
-    }
-
-    private long NextTimestamp(int frames)
-    {
-        long arrival = Stopwatch.GetTimestamp();
-        long nominalDelta = (long)Math.Round(frames * (double)Stopwatch.Frequency / SampleRate);
-        if (!_hasArrival)
-        {
-            _lastArrivalTicks = arrival;
-            _lastTimestampTicks = arrival;
-            _smoothedDeltaTicks = 0;
-            _hasArrival = true;
-            _restartGap = false;
-            return arrival;
-        }
-
-        long rawDelta = arrival - _lastArrivalTicks;
-        long advance;
-        long gapThreshold = Math.Max((long)(DiscontinuitySeconds * Stopwatch.Frequency), nominalDelta * 3);
-        if (_restartGap || rawDelta > gapThreshold)
-        {
-            advance = rawDelta;
-            _smoothedDeltaTicks = 0;
-            _outsideRateCount = 0;
-            _restartGap = false;
-        }
-        else
-        {
-            _smoothedDeltaTicks = _smoothedDeltaTicks <= 0
-                ? rawDelta
-                : _smoothedDeltaTicks + (long)((rawDelta - _smoothedDeltaTicks) * TimestampSmoothingAlpha);
-            long low = (long)(nominalDelta * (1.0 - RateDeadband));
-            long high = (long)(nominalDelta * (1.0 + RateDeadband));
-            if (_smoothedDeltaTicks < low || _smoothedDeltaTicks > high)
-                _outsideRateCount++;
-            else
-                _outsideRateCount = 0;
-            int sustainedChunks = Math.Max(2,
-                (int)Math.Ceiling(SustainedDeviationSeconds * Stopwatch.Frequency / Math.Max(1, nominalDelta)));
-            advance = _outsideRateCount >= sustainedChunks ? _smoothedDeltaTicks : nominalDelta;
-        }
-
-        if (advance < nominalDelta)
-            advance = nominalDelta;
-
-        long timestamp = _lastTimestampTicks + advance;
-        _lastArrivalTicks = arrival;
-        _lastTimestampTicks = timestamp;
-        return timestamp;
     }
 
     private void StopProcessAndWait()
@@ -473,6 +583,7 @@ internal sealed class ResilientParecSource : IAudioSource
             cancellation = _processCancellation;
             reader = _reader;
             _process = null;
+            _currentRun = null;
             _processCancellation = null;
             _reader = null;
         }

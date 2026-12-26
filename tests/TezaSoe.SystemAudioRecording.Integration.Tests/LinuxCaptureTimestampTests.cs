@@ -72,8 +72,18 @@ public class LinuxCaptureTimestampTests
         return path;
     }
 
-    [Fact]
-    public async Task SlowDelivery_TimestampsTrackWallClock()
+    private static IAudioSource CreateSource(string parec, bool resilient)
+    {
+        if (!resilient)
+            return new ParecAudioSource(parec, "sar_out.monitor", RecordingSourceKind.System, "system", "System");
+        var choice = new ParecDeviceChoice(true, "sar_out.monitor", "Fake output", "No audio output device is available.");
+        return new ResilientParecSource(parec, "system", "System", RecordingSourceKind.System, choice, _ => Task.FromResult(choice));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SlowDelivery_TimestampsTrackWallClock(bool resilient)
     {
         // The fake parec delivers only 80% of real time: 2 s of wall clock yields ~1.6 s of frames.
         string temp = Path.Combine(Path.GetTempPath(), "sar_ts_tests", Guid.NewGuid().ToString("N"));
@@ -82,7 +92,7 @@ public class LinuxCaptureTimestampTests
         {
             Environment.SetEnvironmentVariable("SAR_TS_SPEED", "0.8");
             string parec = WriteFakeParec(temp);
-            var source = new ParecAudioSource(parec, "sar_out.monitor", RecordingSourceKind.System, "system", "System");
+            using IAudioSource source = CreateSource(parec, resilient);
             var sink = new CollectingSink();
             source.Start(sink);
             await Task.Delay(2_000, TestContext.Current.CancellationToken);
@@ -118,8 +128,10 @@ public class LinuxCaptureTimestampTests
         }
     }
 
-    [Fact]
-    public async Task OneSecondStall_TimestampsSpanTheGap()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OneSecondStall_TimestampsSpanTheGap(bool resilient)
     {
         // 1 s of audio, a 1 s stall, then more audio: wall ~3 s, delivered ~2 s, timestamps must span ~3 s.
         string temp = Path.Combine(Path.GetTempPath(), "sar_ts_tests", Guid.NewGuid().ToString("N"));
@@ -129,7 +141,7 @@ public class LinuxCaptureTimestampTests
             Environment.SetEnvironmentVariable("SAR_TS_STALL_AT_S", "1.0");
             Environment.SetEnvironmentVariable("SAR_TS_STALL_MS", "1000");
             string parec = WriteFakeParec(temp);
-            var source = new ParecAudioSource(parec, "sar_out.monitor", RecordingSourceKind.System, "system", "System");
+            using IAudioSource source = CreateSource(parec, resilient);
             var sink = new CollectingSink();
             long wallStart = Stopwatch.GetTimestamp();
             source.Start(sink);
@@ -160,8 +172,10 @@ public class LinuxCaptureTimestampTests
         }
     }
 
-    [Fact]
-    public async Task StartupDelay_FirstTimestampAnchorsToFirstAudioArrival()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StartupDelay_FirstTimestampAnchorsToFirstAudioArrival(bool resilient)
     {
         string temp = Path.Combine(Path.GetTempPath(), "sar_ts_tests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(temp);
@@ -169,7 +183,7 @@ public class LinuxCaptureTimestampTests
         {
             Environment.SetEnvironmentVariable("SAR_TS_STARTUP_MS", "250");
             string parec = WriteFakeParec(temp);
-            var source = new ParecAudioSource(parec, "sar_out.monitor", RecordingSourceKind.System, "system", "System");
+            using IAudioSource source = CreateSource(parec, resilient);
             var sink = new CollectingSink();
             source.Start(sink);
             await Task.Delay(900, TestContext.Current.CancellationToken);
@@ -187,8 +201,10 @@ public class LinuxCaptureTimestampTests
         }
     }
 
-    [Fact]
-    public async Task SlightlyFastClock_TimestampsStillTrackWallClock()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SlightlyFastClock_TimestampsStillTrackWallClock(bool resilient)
     {
         // A clock 0.1% off must still track the wall clock within 100 ms.
         string temp = Path.Combine(Path.GetTempPath(), "sar_ts_tests", Guid.NewGuid().ToString("N"));
@@ -197,7 +213,7 @@ public class LinuxCaptureTimestampTests
         {
             Environment.SetEnvironmentVariable("SAR_TS_SPEED", "1.001");
             string parec = WriteFakeParec(temp);
-            var source = new ParecAudioSource(parec, "sar_out.monitor", RecordingSourceKind.System, "system", "System");
+            using IAudioSource source = CreateSource(parec, resilient);
             var sink = new CollectingSink();
             long wallStart = Stopwatch.GetTimestamp();
             source.Start(sink);
@@ -222,8 +238,10 @@ public class LinuxCaptureTimestampTests
         }
     }
 
-    [Fact]
-    public async Task SlightlySlowChunkLoop_KeepsCaptureClock_SoNoSilenceGapsBreakTheTone()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SlightlySlowChunkLoop_KeepsCaptureClock_SoNoSilenceGapsBreakTheTone(bool resilient)
     {
         // A chunk loop that runs ~14% slower than real time (a 20 ms sleep per 20 ms chunk plus
         // scheduling or script overhead) is still a continuous capture stream: the audio samples
@@ -237,7 +255,7 @@ public class LinuxCaptureTimestampTests
         {
             Environment.SetEnvironmentVariable("SAR_TS_SPEED", "0.88");
             string parec = WriteFakeParec(temp);
-            var source = new ParecAudioSource(parec, "sar_out.monitor", RecordingSourceKind.System, "system", "System");
+            using IAudioSource source = CreateSource(parec, resilient);
             var sink = new CollectingSink();
             source.Start(sink);
             await Task.Delay(1_500, TestContext.Current.CancellationToken);

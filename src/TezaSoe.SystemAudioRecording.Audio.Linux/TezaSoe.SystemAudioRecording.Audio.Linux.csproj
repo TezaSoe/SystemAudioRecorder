@@ -5,5 +5,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\TezaSoe.SystemAudioRecording.Core\TezaSoe.SystemAudioRecording.Core.csproj" />
+    <InternalsVisibleTo Include="TezaSoe.SystemAudioRecording.Integration.Tests" />
   </ItemGroup>
 </Project>

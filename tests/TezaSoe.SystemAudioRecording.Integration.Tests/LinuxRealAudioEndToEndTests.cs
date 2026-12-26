@@ -52,6 +52,59 @@ public class LinuxRealAudioEndToEndTests
     }
 
     [Fact]
+    public async Task RealPulse_DefaultSinkSwitch_DuringRecording_FollowsNewSinkWithoutStopping()
+    {
+        Assert.SkipUnless(Enabled, $"Set {EnableVariable}=1 with a running PulseAudio server and null sinks to run real-audio tests.");
+        await using var pulse = new RealPulse();
+        using var toneA = new TonePlayer(pulse.Pacat, pulse.SinkA, "sar_e2e_switch_a", 440);
+        TonePlayer? toneB = null;
+        await Task.Delay(400);
+
+        var backend = new LinuxAudioCaptureBackend(pulse.Pactl, pulse.Parec, pulse.StatePath);
+        Assert.True(backend.Availability.IsSupported, backend.Availability.Reason);
+        await using var engine = new RecordingEngine(backend, new AudioConversionService());
+        var messages = new List<RecordingMessage>();
+        engine.Message += message =>
+        {
+            lock (messages)
+                messages.Add(message);
+        };
+
+        var clock = Stopwatch.StartNew();
+        await engine.StartAsync(RequestFor(pulse.SaveFolder, RecordingFormat.Wav, 192, new RecordingSourceRequest(RecordingSourceKind.System)));
+        await Task.Delay(2_200);
+        pulse.SetDefaultSink(pulse.SinkB);
+        await Task.Delay(100);
+        toneB = new TonePlayer(pulse.Pacat, pulse.SinkB, "sar_e2e_switch_b", 1000);
+        try
+        {
+            await Task.Delay(2_200);
+        }
+        finally
+        {
+            toneB.Dispose();
+        }
+        double clockSeconds = clock.Elapsed.TotalSeconds;
+        RecordingResult result = await engine.StopAsync();
+
+        Assert.True(result.Succeeded, result.Message);
+        string output = Assert.Single(result.OutputPaths);
+        float[] samples = ReadDecoded(output);
+        double duration = samples.Length / 2.0 / 48_000;
+        Assert.InRange(duration, clockSeconds - 0.3, clockSeconds + 0.3);
+
+        float[] before = Segment(samples, 1.6, 2.1);
+        Assert.InRange(AmplitudeAt(before, 440), 0.15, 0.55);
+        Assert.True(AmplitudeAt(before, 1000) < 0.03, $"The other sink's 1000 Hz leaked before the switch: {AmplitudeAt(before, 1000):F4}");
+
+        float[] after = Segment(samples, duration - 1.2, duration - 0.4);
+        Assert.InRange(AmplitudeAt(after, 1000), 0.15, 0.55);
+
+        lock (messages)
+            Assert.DoesNotContain(messages, m => m.Text.Contains("changed or removed", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
     public async Task RealPulse_WholeSystemCapture_Mp3_ContainsBothTones()
     {
         Assert.SkipUnless(Enabled, $"Set {EnableVariable}=1 with a running PulseAudio server and null sinks to run real-audio tests.");
@@ -313,6 +366,12 @@ public class LinuxRealAudioEndToEndTests
             File.WriteAllText(path, "#!/bin/sh\necho \"$@\" >> '" + logPath + "'\nexec '" + realTool + "' \"$@\"\n");
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             return path;
+        }
+
+        public void SetDefaultSink(string sink)
+        {
+            var result = RunPactl("set-default-sink", sink);
+            Assert.True(result.ExitCode == 0, "pactl set-default-sink failed: " + result.StdErr);
         }
 
         public string ReadPactlLog() => File.Exists(LogPath) ? File.ReadAllText(LogPath) : "";

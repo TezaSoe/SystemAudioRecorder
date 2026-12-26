@@ -358,9 +358,13 @@ public sealed class PulseMonitorStreamSource : IAudioSource, IDroppedFrameSource
 
     private async Task<(int Matches, IReadOnlyList<PulseSinkInput> Inputs)> SyncStreamsAsync(CancellationToken token)
     {
-        IReadOnlyList<PulseSinkInput> inputs = await _pulse.ListSinkInputsAsync(token).ConfigureAwait(false);
+        IReadOnlyList<PulseSinkInput>? inputs = await _pulse.ListSinkInputsAsync(token).ConfigureAwait(false);
+        if (inputs is null)
+            throw new IOException("pactl list sink-inputs failed.");
         List<PulseSinkInput> matches = inputs.Where(i => i.AppKey == _appKey).ToList();
-        IReadOnlyList<PulseSink> sinks = await _pulse.ListSinksAsync(token).ConfigureAwait(false);
+        IReadOnlyList<PulseSink>? sinks = await _pulse.ListSinksAsync(token).ConfigureAwait(false);
+        if (sinks is null)
+            throw new IOException("pactl list sinks failed.");
 
         List<MonitoredStream> completed;
         lock (_gate)

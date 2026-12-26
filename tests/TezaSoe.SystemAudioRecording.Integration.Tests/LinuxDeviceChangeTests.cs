@@ -442,19 +442,22 @@ public class LinuxDeviceChangeTests
         FakePulseWorld world,
         RecordingSourceRequest source,
         Func<RecordingEngine, Task> duringRecording,
-        OutputMode mode = OutputMode.Mixed)
-        => await RecordAsync(world, [source], duringRecording, mode);
+        OutputMode mode = OutputMode.Mixed,
+        Action<RecordingEngine>? beforeStart = null)
+        => await RecordAsync(world, [source], duringRecording, mode, beforeStart);
 
     private static async Task<(RecordingResult Result, float[][] Tracks)> RecordAsync(
         FakePulseWorld world,
         RecordingSourceRequest[] sources,
         Func<RecordingEngine, Task> duringRecording,
-        OutputMode mode = OutputMode.Mixed)
+        OutputMode mode = OutputMode.Mixed,
+        Action<RecordingEngine>? beforeStart = null)
     {
         string saveFolder = world.SaveFolder;
         var backend = new LinuxAudioCaptureBackend(world.PactlPath, world.ParecPath, world.CaptureStatePath);
         Assert.True(backend.Availability.IsSupported, backend.Availability.Reason);
         await using var engine = new RecordingEngine(backend, new AudioConversionService());
+        beforeStart?.Invoke(engine);
         var request = new RecordingRequest(saveFolder, mode, RecordingFormat.Wav, 192, 96, sources);
         await engine.StartAsync(request);
         try
@@ -495,6 +498,506 @@ public class LinuxDeviceChangeTests
         float[] result = new float[(end - start) * 2];
         Array.Copy(stereo, start * 2, result, 0, result.Length);
         return result;
+    }
+
+    private static double UnixNow() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
+
+    [Fact]
+    public async Task FailedSinkListQuery_DoesNotStopRunningCapture_AndLengthMatchesRecordingClock()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", ActivePort = "analog-output-speaker", Freq = 440 },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", ActivePort = "analog-output-speaker", Freq = 1000 },
+            ];
+        });
+        var messages = new List<RecordingMessage>();
+        double clockSeconds = 0;
+        var sw = new Stopwatch();
+        (RecordingResult result, float[][] tracks) = await RecordAsync(world,
+            new RecordingSourceRequest(RecordingSourceKind.System),
+            async engine =>
+            {
+                engine.Message += m => messages.Add(m);
+                sw.Start();
+                await Task.Delay(900);
+                world.Update(s =>
+                {
+                    s.DefaultSink = "sink_b";
+                    s.FailUntil["list sinks"] = UnixNow() + 1.0;
+                });
+                world.AppendEvent("Event 'change' on server #0");
+                await Task.Delay(4200);
+                clockSeconds = 0.3 + sw.Elapsed.TotalSeconds;
+            });
+
+        Assert.True(result.Succeeded, result.Message);
+        float[] mono = tracks[0];
+        double duration = mono.Length / 2 / 48000.0;
+        Assert.InRange(duration, clockSeconds - 0.3, clockSeconds + 0.3);
+        Assert.DoesNotContain(messages, m => m.Text.Contains("No audio output device", StringComparison.Ordinal));
+        Assert.True(AmplitudeAt(Segment(mono, 1.7, 2.6), 440) > 0.15,
+            "Capture stopped or lost audio while pactl list sinks was failing.");
+        Assert.True(AmplitudeAt(Segment(mono, 4.3, 5.2), 1000) > 0.15,
+            "Did not switch to the new default sink once list sinks recovered.");
+    }
+
+    [Fact]
+    public async Task FailedSourceListQuery_DoesNotStopRunningMicrophoneCapture()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sources = [new FakeSource { Index = 3, Name = "mic_a", Description = "Mic A", Freq = 880 }];
+            s.DefaultSource = "mic_a";
+        });
+        var messages = new List<RecordingMessage>();
+        (RecordingResult result, float[][] tracks) = await RecordAsync(world,
+            new RecordingSourceRequest(RecordingSourceKind.Microphone),
+            async engine =>
+            {
+                engine.Message += m => messages.Add(m);
+                await Task.Delay(900);
+                world.Update(s => s.FailUntil["list sources"] = UnixNow() + 1.5);
+                world.AppendEvent("Event 'change' on server #0");
+                await Task.Delay(2100);
+            });
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.DoesNotContain(messages, m => m.Text.Contains("No microphone is available", StringComparison.Ordinal));
+        Assert.DoesNotContain(messages, m => m.IsWarning);
+        float[] mono = tracks[0];
+        Assert.True(AmplitudeAt(Segment(mono, 1.6, 2.8), 880) > 0.15,
+            "Microphone capture stopped or lost audio while pactl list sources was failing.");
+    }
+
+    [Fact]
+    public async Task ServerUnavailableWhileAudioKeepsArriving_DoesNotEndRecordingAfterTenSeconds()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks = [new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 440 }];
+        });
+        var messages = new List<RecordingMessage>();
+        double clockSeconds = 0;
+        var sw = new Stopwatch();
+        (RecordingResult result, float[][] tracks) = await RecordAsync(world,
+            new RecordingSourceRequest(RecordingSourceKind.System),
+            async engine =>
+            {
+                engine.Message += m => messages.Add(m);
+                sw.Start();
+                await Task.Delay(800);
+                world.Update(s => s.FailUntil["info"] = UnixNow() + 13.0);
+                world.AppendEvent("Event 'change' on server #0");
+                await Task.Delay(12500);
+                clockSeconds = 0.3 + sw.Elapsed.TotalSeconds;
+            });
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.DoesNotContain(messages, m => m.Text.Contains("stopped responding", StringComparison.Ordinal));
+        float[] mono = tracks[0];
+        double duration = mono.Length / 2 / 48000.0;
+        Assert.InRange(duration, clockSeconds - 0.3, clockSeconds + 0.3);
+        Assert.True(AmplitudeAt(Segment(mono, 11.0, 12.0), 440) > 0.15,
+            "Audio that kept arriving was not recorded while pactl did not answer.");
+    }
+
+    [Fact]
+    public async Task FailingParec_BacksOff_ReportsLostOnce_StaysSilent_AndNeverClaimsRecovery()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.ParecFail = true;
+            s.Sinks = [new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 440 }];
+        });
+        var messages = new List<RecordingMessage>();
+        var sw = new Stopwatch();
+        bool recoveryWhileFailing = false;
+        (RecordingResult result, float[][] tracks) = await RecordAsync(world,
+            new RecordingSourceRequest(RecordingSourceKind.System),
+            async engine =>
+            {
+                await Task.Delay(9000);
+                recoveryWhileFailing = messages.Any(m => m.IsRecovery);
+                await Task.Delay(1200);
+            },
+            beforeStart: engine =>
+            {
+                engine.Message += m => messages.Add(m);
+                sw.Start();
+            });
+        double clockSeconds = sw.Elapsed.TotalSeconds;
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.False(recoveryWhileFailing, "Recovery was reported before any audio had arrived.");
+        Assert.Equal(1, messages.Count(m => m.Kind == FaultKind.DeviceChanged && m.IsWarning && !m.IsRecovery));
+        Assert.Equal(0, messages.Count(m => m.IsRecovery));
+        float[] mono = tracks[0];
+        Assert.True(Rms(mono) < 0.01, $"Expected silence while parec keeps failing, RMS was {Rms(mono):F4}.");
+        double duration = mono.Length / 2 / 48000.0;
+        Assert.InRange(duration, clockSeconds - 0.3, clockSeconds + 0.3);
+        int starts = world.ParecLogLines().Length;
+        Assert.True(starts <= 12, $"{starts} parec starts in 10 s: restarts are not backing off.");
+    }
+
+    [Fact]
+    public async Task FailingParec_RecoveryReportedOnlyAfterAudioArrives()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.ParecFail = true;
+            s.Sinks = [new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 440 }];
+        });
+        var messages = new List<RecordingMessage>();
+        bool recovered = false;
+        (RecordingResult result, float[][] tracks) = await RecordAsync(world,
+            new RecordingSourceRequest(RecordingSourceKind.System),
+            async engine =>
+            {
+                await Task.Delay(1500);
+                Assert.DoesNotContain(messages, m => m.IsRecovery);
+                world.Update(s => s.ParecFail = false);
+                await WaitUntilAsync(() => messages.Any(m => m.IsRecovery), 8);
+                await Task.Delay(800);
+                recovered = true;
+            },
+            beforeStart: engine => engine.Message += m => messages.Add(m));
+
+        Assert.True(recovered);
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Equal(1, messages.Count(m => m.IsRecovery));
+        Assert.Equal(1, messages.Count(m => m.Kind == FaultKind.DeviceChanged && m.IsWarning && !m.IsRecovery));
+        float[] mono = tracks[0];
+        double duration = mono.Length / 2 / 48000.0;
+        Assert.True(AmplitudeAt(Segment(mono, duration - 0.7, duration - 0.1), 440) > 0.15,
+            "Audio did not arrive after parec started working again.");
+    }
+
+    [Fact]
+    public async Task UndisturbedRecordingWithBothSources_StartsAtMost25PactlProcessesInTenSeconds()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks = [new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 440 }];
+            s.Sources = [new FakeSource { Index = 3, Name = "mic_a", Description = "Mic A", Freq = 880 }];
+            s.DefaultSource = "mic_a";
+        });
+        var backend = new LinuxAudioCaptureBackend(world.PactlPath, world.ParecPath, world.CaptureStatePath);
+        Assert.True(backend.Availability.IsSupported, backend.Availability.Reason);
+        await using var engine = new RecordingEngine(backend, new AudioConversionService());
+        RecordingSourceRequest[] sources =
+        [
+            new RecordingSourceRequest(RecordingSourceKind.System),
+            new RecordingSourceRequest(RecordingSourceKind.Microphone),
+        ];
+        var request = new RecordingRequest(world.SaveFolder, OutputMode.Mixed, RecordingFormat.Wav, 192, 96, sources);
+        await engine.StartAsync(request);
+        int before = world.PactlLogLines().Length;
+        await Task.Delay(10_000);
+        int after = world.PactlLogLines().Length;
+        RecordingResult result = await engine.StopAsync();
+        Assert.True(result.Succeeded, result.Message);
+        int starts = after - before;
+        Assert.True(starts <= 25, $"{starts} pactl starts in 10 s of undisturbed recording with both sources.");
+        Assert.True(starts >= 8, $"Only {starts} pactl starts in 10 s: the sources are not checking devices.");
+    }
+
+    [Fact]
+    public async Task DevicesChanged_EventRaisedWhileHandlerRuns_HandlerIsCalledAgain()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", ActivePort = "analog-output-speaker" },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", ActivePort = "analog-output-speaker" },
+            ];
+        });
+        var backend = new LinuxAudioCaptureBackend(world.PactlPath, world.ParecPath, world.CaptureStatePath);
+        try
+        {
+            IDeviceChangeNotifier notifier = Assert.IsAssignableFrom<IDeviceChangeNotifier>(backend);
+            int count = 0;
+            Action handler = () =>
+            {
+                int n = Interlocked.Increment(ref count);
+                if (n == 1)
+                {
+                    world.Update(s => s.DefaultSink = "sink_b");
+                    world.AppendEvent("Event 'change' on server #0");
+                    // Give the subscriber time to deliver the event while the handler is still running.
+                    Thread.Sleep(300);
+                }
+            };
+            notifier.DevicesChanged += handler;
+            try
+            {
+                await Task.Delay(800);
+                world.Update(s => s.Sinks.Single(x => x.Name == "sink_a").ActivePort = "analog-output-headphones");
+                world.AppendEvent("Event 'change' on sink #0");
+                await WaitUntilAsync(() => Volatile.Read(ref count) >= 2, 6);
+            }
+            finally
+            {
+                notifier.DevicesChanged -= handler;
+            }
+        }
+        finally
+        {
+            backend.Dispose();
+            await Task.Delay(200);
+        }
+    }
+
+    [Fact]
+    public async Task DevicesChanged_ContinuousEventStream_IsStillCheckedWithinTwoSeconds()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", ActivePort = "analog-output-speaker" },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", ActivePort = "analog-output-speaker" },
+            ];
+        });
+        var backend = new LinuxAudioCaptureBackend(world.PactlPath, world.ParecPath, world.CaptureStatePath);
+        try
+        {
+            IDeviceChangeNotifier notifier = Assert.IsAssignableFrom<IDeviceChangeNotifier>(backend);
+            int count = 0;
+            Action handler = () => Interlocked.Increment(ref count);
+            notifier.DevicesChanged += handler;
+            try
+            {
+                await Task.Delay(800);
+                world.Update(s => s.Sinks.Single(x => x.Name == "sink_a").ActivePort = "analog-output-headphones");
+                using var cts = new CancellationTokenSource();
+                Task spam = Task.Run(async () =>
+                {
+                    while (!cts.IsCancellationRequested)
+                    {
+                        world.AppendEvent("Event 'change' on sink #0");
+                        try { await Task.Delay(80, cts.Token); }
+                        catch (OperationCanceledException) { break; }
+                    }
+                });
+                var sw = Stopwatch.StartNew();
+                try
+                {
+                    await WaitUntilAsync(() => Volatile.Read(ref count) >= 1, 4);
+                }
+                catch (Exception ex)
+                {
+                    throw new Xunit.Sdk.XunitException(
+                        $"{ex.Message} count={Volatile.Read(ref count)} pactl={string.Join(",", world.PactlLogLines().GroupBy(l => l).Select(g => $"{g.Key}x{g.Count()}"))} subs={world.SubscribePids().Length} subAlive={world.SubscribePids().Any(IsProcessAlive)} events={world.EventsLength()}");
+                }
+                finally
+                {
+                    cts.Cancel();
+                    await spam;
+                }
+                sw.Stop();
+                Assert.True(Volatile.Read(ref count) >= 1);
+                Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3.5),
+                    $"First device check took {sw.Elapsed.TotalSeconds:F2} s while events kept arriving.");
+            }
+            finally
+            {
+                notifier.DevicesChanged -= handler;
+            }
+        }
+        finally
+        {
+            backend.Dispose();
+            await Task.Delay(200);
+        }
+    }
+
+    [Fact]
+    public async Task SubscriberRestart_DetectsChangeMadeWhileSubscriberWasDown()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", ActivePort = "analog-output-speaker" },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", ActivePort = "analog-output-speaker" },
+            ];
+        });
+        var backend = new LinuxAudioCaptureBackend(world.PactlPath, world.ParecPath, world.CaptureStatePath);
+        try
+        {
+            IDeviceChangeNotifier notifier = Assert.IsAssignableFrom<IDeviceChangeNotifier>(backend);
+            int count = 0;
+            Action handler = () => Interlocked.Increment(ref count);
+            notifier.DevicesChanged += handler;
+            try
+            {
+                await WaitUntilAsync(() => world.SubscribePids().Length >= 1, 5);
+                await Task.Delay(800);
+                Assert.Equal(0, Volatile.Read(ref count));
+                int pid = world.SubscribePids()[^1];
+                // Change the device while the subscriber is down and send no event.
+                world.Update(s => s.Sinks.Single(x => x.Name == "sink_a").ActivePort = "analog-output-headphones");
+                Process.GetProcessById(pid).Kill(entireProcessTree: true);
+                await WaitUntilAsync(() => Volatile.Read(ref count) >= 1, 8);
+            }
+            finally
+            {
+                notifier.DevicesChanged -= handler;
+            }
+        }
+        finally
+        {
+            backend.Dispose();
+            await Task.Delay(200);
+        }
+    }
+
+    [Fact]
+    public async Task PauseAndResume_AfterDeviceChange_OpensCurrentDeviceWithoutWarning()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", ActivePort = "analog-output-speaker", Freq = 440 },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", ActivePort = "analog-output-speaker", Freq = 1000 },
+            ];
+        });
+        var messages = new List<RecordingMessage>();
+        int parecBeforeResume = 0;
+        int messagesAtResume = 0;
+        (RecordingResult result, float[][] tracks) = await RecordAsync(world,
+            new RecordingSourceRequest(RecordingSourceKind.System),
+            async engine =>
+            {
+                engine.Message += m => messages.Add(m);
+                await Task.Delay(800);
+                world.Update(s => s.DefaultSink = "sink_b");
+                world.AppendEvent("Event 'change' on server #0");
+                await WaitUntilAsync(() => world.ParecLogLines().Any(l => l.Contains("--device=sink_b.monitor", StringComparison.Ordinal)), 3);
+                await Task.Delay(800);
+                await engine.PauseAsync();
+                await Task.Delay(400);
+                parecBeforeResume = world.ParecLogLines().Length;
+                messagesAtResume = messages.Count;
+                await engine.ResumeAsync();
+                await Task.Delay(1600);
+            });
+
+        Assert.True(result.Succeeded, result.Message);
+        string[] parecAfterResume = world.ParecLogLines().Skip(parecBeforeResume).ToArray();
+        Assert.DoesNotContain(parecAfterResume, l => l.Contains("--device=sink_a.monitor", StringComparison.Ordinal));
+        Assert.Contains(parecAfterResume, l => l.Contains("--device=sink_b.monitor", StringComparison.Ordinal));
+        List<RecordingMessage> messagesAfterResume = messages.Skip(messagesAtResume).ToList();
+        Assert.DoesNotContain(messagesAfterResume, m => m.IsWarning);
+        float[] mono = tracks[0];
+        double duration = mono.Length / 2 / 48000.0;
+        Assert.True(AmplitudeAt(Segment(mono, duration - 1.0, duration - 0.1), 1000) > 0.15,
+            "Current device tone missing after resume.");
+        Assert.True(AmplitudeAt(Segment(mono, duration - 1.0, duration - 0.1), 440) < 0.05,
+            "Old device tone after resume.");
+    }
+
+    [Fact]
+    public async Task OneApp_FallbackPath_LoopbackFollowsDefaultSink_AndRestoresToCurrentDefault()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.ProbeSupport = false;
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 0 },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", Freq = 0 },
+            ];
+            s.Inputs =
+            [
+                new FakeInput { Index = 20, Sink = 0, App = "AppA", Pid = Environment.ProcessId, Freq = 440 },
+            ];
+        });
+        int loopbackSinkDuringRecording = -1;
+        (RecordingResult result, float[][] tracks) = await RecordAsync(world,
+            new RecordingSourceRequest(RecordingSourceKind.Application, "pulse:AppA", "AppA"),
+            async engine =>
+            {
+                await Task.Delay(900);
+                world.Update(s => s.DefaultSink = "sink_b");
+                world.AppendEvent("Event 'change' on server #0");
+                await WaitUntilAsync(() => world.ReadState().Inputs.Any(i => i.OwnerModule >= 0 && i.Sink == 1), 4);
+                loopbackSinkDuringRecording = world.ReadState().Inputs.Single(i => i.OwnerModule >= 0).Sink;
+                world.Update(s => s.Sinks.RemoveAll(x => x.Name == "sink_a"));
+                world.AppendEvent("Event 'remove' on sink #0");
+                await Task.Delay(1200);
+            });
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Equal(1, loopbackSinkDuringRecording);
+        float[] mono = tracks[0];
+        Assert.True(AmplitudeAt(Segment(mono, 0.4, 1.0), 440) > 0.15, "Missing app tone before the default sink changed.");
+        FakeInput appAfterStop = world.ReadState().Inputs.Single(i => i.App == "AppA");
+        Assert.Equal(1, appAfterStop.Sink);
+    }
+
+    [Fact]
+    public async Task DevicesChanged_AddHandlerReturnsFast_AndChangeDuringSnapshotIsReported()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", ActivePort = "analog-output-speaker" },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", ActivePort = "analog-output-speaker" },
+            ];
+        });
+        var backend = new LinuxAudioCaptureBackend(world.PactlPath, world.ParecPath, world.CaptureStatePath);
+        // Only the snapshot taken while subscribing hangs; the constructor's availability probe has finished.
+        world.Update(s => s.HangUntil["info"] = UnixNow() + 1.5);
+        try
+        {
+            IDeviceChangeNotifier notifier = Assert.IsAssignableFrom<IDeviceChangeNotifier>(backend);
+            int count = 0;
+            Action handler = () => Interlocked.Increment(ref count);
+            var addWatch = Stopwatch.StartNew();
+            notifier.DevicesChanged += handler;
+            addWatch.Stop();
+            try
+            {
+                Assert.True(addWatch.Elapsed < TimeSpan.FromMilliseconds(300),
+                    $"Adding DevicesChanged took {addWatch.Elapsed.TotalMilliseconds:F0} ms: it waited for pactl.");
+                // Change the device while the first snapshot is still hanging in pactl info.
+                await Task.Delay(150);
+                world.Update(s => s.Sinks.Single(x => x.Name == "sink_a").ActivePort = "analog-output-headphones");
+                world.AppendEvent("Event 'change' on sink #0");
+                await WaitUntilAsync(() => Volatile.Read(ref count) >= 1, 6);
+                world.Update(s => s.DefaultSink = "sink_b");
+                world.AppendEvent("Event 'change' on server #0");
+                await WaitUntilAsync(() => Volatile.Read(ref count) >= 2, 6);
+            }
+            finally
+            {
+                notifier.DevicesChanged -= handler;
+            }
+        }
+        finally
+        {
+            backend.Dispose();
+            await Task.Delay(200);
+        }
     }
 
     private static double AmplitudeAt(float[] stereo, double frequency)
@@ -603,6 +1106,7 @@ internal sealed class FakeInput
     [JsonPropertyName("app")] public string App { get; set; } = "";
     [JsonPropertyName("pid")] public int Pid { get; set; }
     [JsonPropertyName("freq")] public double Freq { get; set; }
+    [JsonPropertyName("owner_module")] public int OwnerModule { get; set; } = -1;
 }
 
 internal sealed class FakeModule
@@ -626,6 +1130,9 @@ internal sealed class FakeState
     [JsonPropertyName("pulse_start")] public double? PulseStart { get; set; }
     [JsonPropertyName("pulse_end")] public double? PulseEnd { get; set; }
     [JsonPropertyName("pulse_freq")] public double PulseFreq { get; set; } = 1000;
+    [JsonPropertyName("fail_until")] public Dictionary<string, double> FailUntil { get; set; } = [];
+    [JsonPropertyName("hang_until")] public Dictionary<string, double> HangUntil { get; set; } = [];
+    [JsonPropertyName("parec_fail")] public bool ParecFail { get; set; }
 }
 
 internal sealed class FakePulseWorld : IDisposable
@@ -706,6 +1213,8 @@ internal sealed class FakePulseWorld : IDisposable
         lock (_stateLock)
             File.AppendAllText(EventsPath, line + "\n");
     }
+
+    public int EventsLength() => ReadLinesShared(EventsPath).Length;
 
     public string[] PactlLogLines() => ReadLinesShared(PactlLogPath);
     public string[] ParecLogLines() => ReadLinesShared(ParecLogPath);
@@ -790,6 +1299,20 @@ def fail(msg):
     sys.stderr.write(msg + "\n")
     sys.exit(1)
 
+key = " ".join(args[2:]) if args[:2] == ["-f", "json"] else " ".join(args)
+if key == "list sinks" or key == "list short sinks":
+    key = "list sinks"
+elif key == "list sources" or key == "list short sources":
+    key = "list sources"
+hangs = state.get("hang_until", {})
+if key in hangs:
+    remaining = hangs[key] - time.time()
+    if remaining > 0:
+        time.sleep(remaining)
+failures = state.get("fail_until", {})
+if key in failures and time.time() < failures[key]:
+    fail("Injected failure: " + key)
+
 if not state.get("server", True):
     fail("Connection failure: Connection refused")
 
@@ -837,6 +1360,21 @@ if args[:1] == ["load-module"]:
             "volume": 0,
             "capture_sink": True,
         })
+    if module == "module-loopback":
+        sink_name = ""
+        for part in " ".join(rest).split():
+            if part.startswith("sink="):
+                sink_name = part.split("=", 1)[1]
+        sink = next((s for s in state["sinks"] if s["name"] == sink_name), None)
+        max_input = max([i["index"] for i in state["sink_inputs"]], default=-1)
+        state["sink_inputs"].append({
+            "index": max_input + 1,
+            "sink": sink["index"] if sink is not None else 0,
+            "app": "Loopback",
+            "pid": 1,
+            "freq": 0,
+            "owner_module": module_id,
+        })
     state["modules"].append({"index": module_id, "module": module, "args": " ".join(rest)})
     save(state)
     print(module_id)
@@ -845,6 +1383,7 @@ if args[:1] == ["load-module"]:
 if args[:1] == ["unload-module"]:
     module_id = int(args[1])
     state["modules"] = [m for m in state["modules"] if m["index"] != module_id]
+    state["sink_inputs"] = [i for i in state["sink_inputs"] if i.get("owner_module", -1) != module_id]
     save(state)
     sys.exit(0)
 
@@ -890,6 +1429,7 @@ if args[:2] == ["-f", "json"] and args[2:4] == ["list", "sink-inputs"]:
         out.append({
             "index": inp["index"],
             "sink": inp["sink"],
+            "owner_module": inp.get("owner_module", -1),
             "properties": {
                 "application.name": inp["app"],
                 "application.process.id": str(inp["pid"]),
@@ -925,6 +1465,7 @@ if args[:2] == ["list", "sink-inputs"]:
     for inp in state["sink_inputs"]:
         print(f"Sink Input #{inp['index']}")
         print(f"\tSink: {inp['sink']}")
+        print(f"\tOwner Module: {inp.get('owner_module', -1)}")
         print(f"\tapplication.name = \"{inp['app']}\"")
         print(f"\tapplication.process.id = \"{inp['pid']}\"")
     sys.exit(0)
@@ -960,6 +1501,12 @@ with open(log_path, "a") as f:
 def load():
     with open(state_path) as f:
         return json.load(f)
+
+try:
+    if load().get("parec_fail", False):
+        sys.exit(1)
+except (ValueError, OSError):
+    pass
 
 def frequency(state):
     now = time.time()
