@@ -327,6 +327,7 @@ public class LinuxRealAudioEndToEndTests
     private sealed class RealPulse : IAsyncDisposable
     {
         private readonly List<int> _modules = [];
+        private readonly List<TonePlayer> _priming = [];
         private string? _originalDefaultSink;
 
         public RealPulse()
@@ -347,6 +348,57 @@ public class LinuxRealAudioEndToEndTests
             _modules.Add(LoadNullSink(SinkA));
             _modules.Add(LoadNullSink(SinkB));
             RunPactl("set-default-sink", SinkA);
+            // An idle null sink keeps its default high latency, and the first monitor data can be
+            // delayed by 1-2 s. Keep both sinks running at low latency before each test.
+            _priming.Add(new TonePlayer(PacatPath, SinkA, "sar_e2e_prime_" + token + "_a", 440, amplitude: 0));
+            _priming.Add(new TonePlayer(PacatPath, SinkB, "sar_e2e_prime_" + token + "_b", 440, amplitude: 0));
+            // A fresh null sink serves its first monitor chunk after ~1.5 s; once one monitor stream
+            // has connected, the sink runs at low latency and later probes return data immediately.
+            WarmMonitor(SinkA).GetAwaiter().GetResult();
+            WarmMonitor(SinkB).GetAwaiter().GetResult();
+        }
+
+        private static async Task WarmMonitor(string sink)
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = ParecPath,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            };
+            foreach (string argument in new[]
+                     {
+                         $"--device={sink}.monitor", "--format=s16le", "--rate=48000", "--channels=2", "--raw",
+                         "--latency-msec=20", "--client-name=sar_e2e_warmup",
+                     })
+                startInfo.ArgumentList.Add(argument);
+            using var process = new Process { StartInfo = startInfo };
+            if (!process.Start())
+                return;
+            _ = process.StandardError.ReadToEndAsync(CancellationToken.None);
+            var buffer = new byte[960 * 2 * 2];
+            int total = 0;
+            using var timeout = new CancellationTokenSource(2_500);
+            try
+            {
+                while (total < buffer.Length)
+                {
+                    int read = await process.StandardOutput.BaseStream
+                        .ReadAsync(buffer.AsMemory(total, buffer.Length - total), timeout.Token).ConfigureAwait(false);
+                    if (read <= 0)
+                        break;
+                    total += read;
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException)
+            {
+            }
+            finally
+            {
+                try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            }
         }
 
         public string SinkA { get; }
@@ -406,6 +458,11 @@ public class LinuxRealAudioEndToEndTests
 
         public ValueTask DisposeAsync()
         {
+            foreach (TonePlayer player in _priming)
+            {
+                try { player.Dispose(); }
+                catch (Exception ex) when (ex is InvalidOperationException or IOException) { }
+            }
             try
             {
                 foreach (int module in _modules)

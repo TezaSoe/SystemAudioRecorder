@@ -711,6 +711,202 @@ public class LinuxDeviceChangeTests
     }
 
     [Fact]
+    public async Task VolumeChangesWithBothSources_KeepPactlStartsLow_AndFollowSinkSwitchWithinOneSecond()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 440 },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", Freq = 1000 },
+            ];
+            s.Sources = [new FakeSource { Index = 3, Name = "mic_a", Description = "Mic A", Freq = 880 }];
+            s.DefaultSource = "mic_a";
+        });
+        var backend = new LinuxAudioCaptureBackend(world.PactlPath, world.ParecPath, world.CaptureStatePath);
+        Assert.True(backend.Availability.IsSupported, backend.Availability.Reason);
+        await using var engine = new RecordingEngine(backend, new AudioConversionService());
+        RecordingSourceRequest[] sources =
+        [
+            new RecordingSourceRequest(RecordingSourceKind.System),
+            new RecordingSourceRequest(RecordingSourceKind.Microphone),
+        ];
+        var request = new RecordingRequest(world.SaveFolder, OutputMode.Mixed, RecordingFormat.Wav, 192, 96, sources);
+        await engine.StartAsync(request);
+        {
+            int before = world.PactlLogLines().Length;
+            long startedTicks = Stopwatch.GetTimestamp();
+            int sinkBStarts = world.ParecLogLines().Count(l => l.Contains("sink_b.monitor", StringComparison.Ordinal));
+            long switchTicks = 0;
+            long followedTicks = 0;
+            for (int i = 0; i < 120; i++)
+            {
+                int volume = i;
+                world.Update(s => s.Sinks.Single(x => x.Name == "sink_a").Volume = volume);
+                world.AppendEvent("Event 'change' on sink #0");
+                if (i == 60)
+                {
+                    switchTicks = Stopwatch.GetTimestamp();
+                    world.Update(s => s.DefaultSink = "sink_b");
+                    world.AppendEvent("Event 'change' on server #0");
+                }
+                if (switchTicks != 0 && followedTicks == 0
+                    && world.ParecLogLines().Count(l => l.Contains("sink_b.monitor", StringComparison.Ordinal)) > sinkBStarts)
+                    followedTicks = Stopwatch.GetTimestamp();
+                await Task.Delay(40);
+            }
+            double remaining = 10.0 - Stopwatch.GetElapsedTime(startedTicks).TotalSeconds;
+            if (remaining > 0)
+                await Task.Delay(TimeSpan.FromSeconds(remaining));
+            int after = world.PactlLogLines().Length;
+            if (followedTicks == 0)
+                throw new Xunit.Sdk.XunitException("Default sink change during volume changes was not followed within the recording.");
+            double switchSeconds = (followedTicks - switchTicks) / (double)Stopwatch.Frequency;
+            Assert.True(switchSeconds < 1.0, $"Default sink change during volume changes was followed after {switchSeconds:F2} s.");
+            RecordingResult result = await engine.StopAsync();
+            Assert.True(result.Succeeded, result.Message);
+            int starts = after - before;
+            Assert.True(starts <= 25, $"{starts} pactl starts in 10 s with both sources and 120 volume changes.");
+        }
+    }
+
+    [Fact]
+    public async Task DeviceChangeSignalledWhileOneSourceIsBusy_ReachesBoth()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks = [new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 440 }];
+            s.Sources = [new FakeSource { Index = 3, Name = "mic_a", Description = "Mic A", Freq = 880 }];
+        });
+        var signal = new DeviceChangeSignal();
+        var choice = new ParecDeviceChoice(true, "sink_a.monitor", "Assert A", "No audio output device is available.");
+        int callsA = 0;
+        int callsB = 0;
+        using var gate = new ManualResetEventSlim(false);
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Func<CancellationToken, Task<ParecDeviceChoice>> resolverA = async ct =>
+        {
+            int call = Interlocked.Increment(ref callsA);
+            if (call == 2)
+            {
+                blocked.TrySetResult();
+                await Task.Run(() => gate.Wait(TimeSpan.FromSeconds(5)), ct).ConfigureAwait(false);
+            }
+            return choice;
+        };
+        Func<CancellationToken, Task<ParecDeviceChoice>> resolverB = _ =>
+        {
+            Interlocked.Increment(ref callsB);
+            return Task.FromResult(choice);
+        };
+        var sinkA = new TestAudioSink();
+        var sinkB = new TestAudioSink();
+        var sourceA = new ResilientParecSource(world.ParecPath, "a", "System A", RecordingSourceKind.System, choice, resolverA, signal);
+        var sourceB = new ResilientParecSource(world.ParecPath, "b", "System B", RecordingSourceKind.System, choice, resolverB, signal);
+        sourceA.Start(sinkA);
+        sourceB.Start(sinkB);
+        try
+        {
+            await WaitUntilAsync(() => Volatile.Read(ref callsA) >= 1 && Volatile.Read(ref callsB) >= 1, 3);
+            signal.Pulse();
+            await blocked.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await WaitUntilAsync(() => Volatile.Read(ref callsB) >= 2, 2);
+            signal.Pulse();
+            await Task.Delay(100);
+            gate.Set();
+            await WaitForAsync(
+                () => Volatile.Read(ref callsA) >= 3 && Volatile.Read(ref callsB) >= 3,
+                TimeSpan.FromSeconds(1.5),
+                "A change signalled while one source was busy did not reach both sources.");
+        }
+        finally
+        {
+            sourceA.Dispose();
+            sourceB.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task FailingParecExitingImmediately_UsesLittleCpuInFifteenSeconds()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks = [new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 440 }];
+            s.Sources = [new FakeSource { Index = 3, Name = "mic_a", Description = "Mic A", Freq = 880 }];
+            s.ParecFail = true;
+        });
+        var choice = new ParecDeviceChoice(true, "sink_a.monitor", "Assert A", "No audio output device is available.");
+        using var source = new ResilientParecSource(
+            world.ParecPath,
+            "system",
+            "System audio",
+            RecordingSourceKind.System,
+            choice,
+            _ => Task.FromResult(choice));
+        var process = Process.GetCurrentProcess();
+        TimeSpan cpuBefore = process.TotalProcessorTime;
+        var sw = Stopwatch.StartNew();
+        source.Start(new TestAudioSink());
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(15));
+        }
+        finally
+        {
+            source.Stop();
+        }
+        TimeSpan cpuUsed = process.TotalProcessorTime - cpuBefore;
+        Assert.True(cpuUsed.TotalSeconds < 1.0, $"Supervisor used {cpuUsed.TotalSeconds:F2} s CPU in {sw.Elapsed.TotalSeconds:F1} s with a parec that exits at once.");
+    }
+
+    [Fact]
+    public async Task DuringFiveSecondRetryWait_NewDefaultSinkIsUsedAtOnce()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 440 },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", Freq = 1000 },
+            ];
+            s.Sources = [new FakeSource { Index = 3, Name = "mic_a", Description = "Mic A", Freq = 880 }];
+            s.ParecFail = true;
+        });
+        var backend = new LinuxAudioCaptureBackend(world.PactlPath, world.ParecPath, world.CaptureStatePath);
+        Assert.True(backend.Availability.IsSupported, backend.Availability.Reason);
+        IAudioSource source = await backend.CreateSystemSourceAsync(new AudioCaptureRequest("test", "test"));
+        source.Start(new TestAudioSink());
+        try
+        {
+            await WaitUntilAsync(() => world.ParecLogLines().Length >= 6, 12);
+            await Task.Delay(200);
+            int startsBeforeSwitch = world.ParecLogLines().Length;
+            var sw = Stopwatch.StartNew();
+            world.Update(s =>
+            {
+                s.ParecFail = false;
+                s.DefaultSink = "sink_b";
+            });
+            world.AppendEvent("Event 'change' on server #0");
+            await WaitForAsync(
+                () => world.ParecLogLines().Length > startsBeforeSwitch
+                    && world.ParecLogLines().Any(l => l.Contains("sink_b.monitor", StringComparison.Ordinal)),
+                TimeSpan.FromSeconds(1),
+                "A new default sink during a 5 s retry wait was not used within 1 s.");
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(1), $"New default sink used after {sw.Elapsed.TotalSeconds:F2} s.");
+        }
+        finally
+        {
+            source.Dispose();
+            backend.Dispose();
+        }
+    }
+
+    [Fact]
     public async Task DevicesChanged_EventRaisedWhileHandlerRuns_HandlerIsCalledAgain()
     {
         using var world = new FakePulseWorld();
@@ -1044,6 +1240,17 @@ public class LinuxDeviceChangeTests
             if (sw.Elapsed.TotalSeconds > timeoutSeconds)
                 throw new Xunit.Sdk.XunitException($"Condition not met within {timeoutSeconds}s.");
             await Task.Delay(50);
+        }
+    }
+
+    private static async Task WaitForAsync(Func<bool> condition, TimeSpan timeout, string message)
+    {
+        var sw = Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (sw.Elapsed >= timeout)
+                throw new Xunit.Sdk.XunitException(message);
+            await Task.Delay(10);
         }
     }
 

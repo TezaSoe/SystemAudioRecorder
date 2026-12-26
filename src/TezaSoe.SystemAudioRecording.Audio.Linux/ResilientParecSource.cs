@@ -25,6 +25,7 @@ internal sealed class ResilientParecSource : IAudioSource
     private const int ServerTimeoutSeconds = 10;
     private const int InitialRetryDelayMs = 250;
     private const int MaxRetryDelayMs = 5_000;
+    private const int EventCheckIntervalMs = 1_000;
 
     private readonly string _parecPath;
     private readonly string _id;
@@ -57,6 +58,8 @@ internal sealed class ResilientParecSource : IAudioSource
     private long _serverDownSinceTicks;
     private long _nextPollTicks;
     private long _retryAfterTicks;
+    private long _lastEventCheckTicks;
+    private long _signalSeenVersion;
     private int _retryDelayMs = InitialRetryDelayMs;
     private bool _hadProcess;
     private long _lastAudioTicks;
@@ -118,6 +121,8 @@ internal sealed class ResilientParecSource : IAudioSource
             _nextFrame = 0;
             _serverDownSinceTicks = 0;
             _retryAfterTicks = 0;
+            _lastEventCheckTicks = 0;
+            _signalSeenVersion = _deviceSignal?.Version ?? 0;
             _retryDelayMs = InitialRetryDelayMs;
             _hadProcess = false;
             _lastAudioTicks = Stopwatch.GetTimestamp();
@@ -235,12 +240,23 @@ internal sealed class ResilientParecSource : IAudioSource
                 }
 
                 long wakeAt = _nextPollTicks;
-                if (!alive && _retryAfterTicks > 0 && _retryAfterTicks < wakeAt)
+                if (!alive && _retryAfterTicks > 0)
                     wakeAt = _retryAfterTicks;
+
+                long signalVersion = _deviceSignal?.Version ?? _signalSeenVersion;
+                bool signalPending = _deviceSignal is not null && signalVersion != _signalSeenVersion;
+                long cooldownEnd = _lastEventCheckTicks + EventCheckIntervalMs * Stopwatch.Frequency / 1000;
+                bool eventCheckDueNow = signalPending && now >= cooldownEnd;
+                if (eventCheckDueNow)
+                    wakeAt = now;
+                else if (signalPending && cooldownEnd < wakeAt)
+                    wakeAt = cooldownEnd;
+
                 long waitTicks = wakeAt - now;
                 int waitMs = waitTicks <= 0 ? 0 : (int)Math.Min(int.MaxValue, (waitTicks * 1000 + Stopwatch.Frequency - 1) / Stopwatch.Frequency);
+                bool waitForSignal = _deviceSignal is not null && (!signalPending || eventCheckDueNow);
 
-                await WaitForWakeAsync(waitMs, alive ? process : null, token).ConfigureAwait(false);
+                await WaitForWakeAsync(waitMs, alive ? process : null, waitForSignal, token).ConfigureAwait(false);
                 if (token.IsCancellationRequested)
                     return;
 
@@ -254,11 +270,23 @@ internal sealed class ResilientParecSource : IAudioSource
                     Volatile.Write(ref _retryDelayMs, Math.Min(delayMs * 2, MaxRetryDelayMs));
                     continue;
                 }
+
+                signalVersion = _deviceSignal?.Version ?? _signalSeenVersion;
+                signalPending = _deviceSignal is not null && signalVersion != _signalSeenVersion;
+                cooldownEnd = _lastEventCheckTicks + EventCheckIntervalMs * Stopwatch.Frequency / 1000;
+                bool eventCheckDue = signalPending && now >= cooldownEnd;
+
                 if (_retryAfterTicks > 0)
                 {
-                    if (now < _retryAfterTicks)
+                    if (now < _retryAfterTicks && !eventCheckDue)
                         continue;
                     _retryAfterTicks = 0;
+                }
+
+                if (eventCheckDue)
+                {
+                    _signalSeenVersion = signalVersion;
+                    _lastEventCheckTicks = now;
                 }
 
                 _nextPollTicks = now + PollIntervalMs * Stopwatch.Frequency / 1000;
@@ -401,10 +429,12 @@ internal sealed class ResilientParecSource : IAudioSource
         }
     }
 
-    private async Task WaitForWakeAsync(int delayMs, Process? process, CancellationToken token)
+    private async Task WaitForWakeAsync(int delayMs, Process? process, bool waitForSignal, CancellationToken token)
     {
         Task delay = Task.Delay(delayMs, token);
-        Task signal = _deviceSignal is not null ? _deviceSignal.WaitAsync() : Task.Delay(Timeout.Infinite, token);
+        Task signal = waitForSignal && _deviceSignal is not null
+            ? _deviceSignal.WaitAsync(_signalSeenVersion)
+            : Task.Delay(Timeout.Infinite, token);
         Task exit = process is not null ? process.WaitForExitAsync(token) : Task.Delay(Timeout.Infinite, token);
         await Task.WhenAny(delay, signal, exit).ConfigureAwait(false);
     }
