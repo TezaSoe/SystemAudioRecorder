@@ -4,12 +4,60 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  version:
+    name: Version and release notes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read version and check release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(bash build/read-version.sh)"
+          echo "Version: $version"
+          notes="docs/release-notes/$version.md"
+          if [ ! -s "$notes" ]; then
+            echo "::error::Missing or empty release notes: $notes"
+            exit 1
+          fi
+
+      - name: Run script tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash build/test-read-version.sh
+          bash build/release/test-draft-release.sh
+
+      - name: Check tag matches version and is on main
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          version="$(bash build/read-version.sh)"
+          expected="v$version"
+          if [ "$TAG_NAME" != "$expected" ]; then
+            echo "::error::Tag $TAG_NAME does not match version $version (expected $expected)"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$COMMIT_SHA" origin/main; then
+            echo "::error::Tagged commit $COMMIT_SHA is not contained in origin/main"
+            exit 1
+          fi
+
   libmp3lame:
     uses: ./.github/workflows/build-lame.yml
 
@@ -55,7 +103,7 @@ jobs:
 
   build-and-test:
     name: ${{ matrix.name }}
-    needs: [libmp3lame, macos-helper]
+    needs: [version, libmp3lame, macos-helper]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -221,7 +269,7 @@ jobs:
 
       - name: Package desktop .app bundle (ad-hoc signed)
         shell: bash
-        run: bash build/macos/package-macos-app.sh "publish/app-${{ matrix.rid }}" "${{ matrix.rid }}" "dist" "1.0.0"
+        run: bash build/macos/package-macos-app.sh "publish/app-${{ matrix.rid }}" "${{ matrix.rid }}" "dist"
 
       - name: Verify desktop bundle
         shell: bash
@@ -234,6 +282,9 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$app/Contents/Info.plist")" = "System Audio Recorder"
           test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$app/Contents/Info.plist")" = "SystemAudioRecorder"
           test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Contents/Info.plist")" = "com.tezasoe.systemaudiorecording"
+          version="$(bash build/read-version.sh)"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist")" = "$version"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$app/Contents/Info.plist")" = "$version"
           /usr/libexec/PlistBuddy -c "Print :NSAudioCaptureUsageDescription" "$app/Contents/Info.plist" | grep -q "^System Audio Recorder "
           /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$app/Contents/Info.plist" | grep -q "^System Audio Recorder "
           lipo -archs "$app/Contents/MacOS/SystemAudioRecorder"
@@ -260,7 +311,7 @@ jobs:
 
       - name: Package diagnostic .app bundle (ad-hoc signed)
         shell: bash
-        run: bash build/macos/package-macos-diagnostic.sh "publish/diagnostic-${{ matrix.rid }}" "${{ matrix.rid }}" "dist" "1.0.0"
+        run: bash build/macos/package-macos-diagnostic.sh "publish/diagnostic-${{ matrix.rid }}" "${{ matrix.rid }}" "dist"
 
       - name: Launch diagnostic bundle on ${{ matrix.arch }} runner and list devices and audio processes
         shell: bash
@@ -306,3 +357,148 @@ jobs:
           path: diagnostic-list.txt
           if-no-files-found: error
           retention-days: 7
+
+  release-files:
+    # To add a platform later: add its file to build/release/release-files.txt, add its packaging
+    # job to needs below, and add its download step here. draft-release and the scripts do not change.
+    name: Collect release files
+    if: github.event_name != 'pull_request'
+    needs: [version, build-and-test, package-macos-app]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download SystemAudioRecorder-macos-app-osx-arm64.zip
+        uses: actions/download-artifact@v4
+        with:
+          name: SystemAudioRecorder-macos-app-osx-arm64
+          path: release-files
+
+      - name: Download SystemAudioRecorder-macos-app-osx-x64.zip
+        uses: actions/download-artifact@v4
+        with:
+          name: SystemAudioRecorder-macos-app-osx-x64
+          path: release-files
+
+      - name: Check collected files and write summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t expected < <(grep -v '^[[:space:]]*#' build/release/release-files.txt | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$')
+          if [ "${#expected[@]}" -eq 0 ]; then
+            echo "::error::release-files.txt lists no files"
+            exit 1
+          fi
+          actual=()
+          while IFS= read -r -d '' path; do
+            actual+=("${path#release-files/}")
+          done < <(find release-files -type f -print0)
+          for file in "${expected[@]}"; do
+            if [ ! -f "release-files/$file" ]; then
+              echo "::error::Missing release file: $file"
+              exit 1
+            fi
+            if [ ! -s "release-files/$file" ]; then
+              echo "::error::Empty release file: $file"
+              exit 1
+            fi
+          done
+          for file in "${actual[@]}"; do
+            found=0
+            for item in "${expected[@]}"; do
+              if [ "$file" = "$item" ]; then
+                found=1
+                break
+              fi
+            done
+            if [ "$found" -ne 1 ]; then
+              echo "::error::Unexpected release file: $file"
+              exit 1
+            fi
+          done
+          version="$(bash build/read-version.sh)"
+          {
+            echo "## Release files for $version"
+            echo
+            echo "- Version: \`$version\`"
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo
+            echo "| File | Size (bytes) | SHA-256 |"
+            echo "| --- | ---: | --- |"
+            for file in "${expected[@]}"; do
+              size="$(wc -c < "release-files/$file" | tr -d ' ')"
+              sha="$(sha256sum "release-files/$file" | awk '{print $1}')"
+              echo "| \`$file\` | $size | \`$sha\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: release-files/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft-release:
+    name: Draft GitHub release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, release-files]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: draft-release-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release files artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: release-files
+
+      - name: Check files and create or update draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="$(bash build/read-version.sh)"
+          mapfile -t expected < <(grep -v '^[[:space:]]*#' build/release/release-files.txt | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$')
+          if [ "${#expected[@]}" -eq 0 ]; then
+            echo "::error::release-files.txt lists no files"
+            exit 1
+          fi
+          actual=()
+          while IFS= read -r -d '' path; do
+            actual+=("${path#release-files/}")
+          done < <(find release-files -type f -print0)
+          for file in "${expected[@]}"; do
+            if [ ! -s "release-files/$file" ]; then
+              echo "::error::Missing or empty release file: $file"
+              exit 1
+            fi
+          done
+          for file in "${actual[@]}"; do
+            found=0
+            for item in "${expected[@]}"; do
+              if [ "$file" = "$item" ]; then
+                found=1
+                break
+              fi
+            done
+            if [ "$found" -ne 1 ]; then
+              echo "::error::Unexpected release file: $file"
+              exit 1
+            fi
+          done
+          files=()
+          for file in "${expected[@]}"; do
+            files+=("release-files/$file")
+          done
+          bash build/release/draft-release.sh "$TAG_NAME" "docs/release-notes/$version.md" "${files[@]}"

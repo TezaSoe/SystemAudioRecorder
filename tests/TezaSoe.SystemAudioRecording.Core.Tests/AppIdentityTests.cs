@@ -42,6 +42,13 @@ public class AppIdentityTests
     }
 
     [Fact]
+    public void AppVersion_MatchesDirectoryBuildProps()
+    {
+        XDocument props = XDocument.Load(Path.Combine(FindRepoRoot(), "Directory.Build.props"));
+        Assert.Equal(props.Descendants("Version").Single().Value, AppConstants.Version);
+    }
+
+    [Fact]
     public void BundleIdentifiers_AreUnchanged()
     {
         Dictionary<string, string> app = ReadPlist("build/macos/Info.plist");

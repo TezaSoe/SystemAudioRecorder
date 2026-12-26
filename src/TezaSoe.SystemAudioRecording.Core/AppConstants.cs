@@ -3,7 +3,16 @@ namespace TezaSoe.SystemAudioRecording.Core;
 public static class AppConstants
 {
     public const string Name = "System Audio Recorder";
-    public const string Version = "1.0.0";
+    public static string Version
+    {
+        get
+        {
+            System.Version? version = typeof(AppConstants).Assembly.GetName().Version;
+            if (version is null || version.Build < 0)
+                throw new InvalidOperationException("Core assembly version is not set.");
+            return $"{version.Major}.{version.Minor}.{version.Build}";
+        }
+    }
     public const string License = "MIT";
     public const string RepositoryUrl = "https://github.com/TezaSoe/SystemAudioRecorder";
     public const string LatestReleaseApiUrl = "https://api.github.com/repos/TezaSoe/SystemAudioRecorder/releases/latest";
