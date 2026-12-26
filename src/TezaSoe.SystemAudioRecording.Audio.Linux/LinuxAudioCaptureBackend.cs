@@ -208,7 +208,18 @@ public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend, IAppChangeN
                     || line.Contains(" on server ", StringComparison.Ordinal)
                     || line.Contains(" on card ", StringComparison.Ordinal))
                 {
-                    _deviceSignal.Pulse();
+                    // A 'change' on an existing sink or source is a volume, mute, state or port change.
+                    // It cannot change which device has to be captured, so only a server event, a
+                    // sink/source appearing or disappearing, or a card event wakes the capture
+                    // supervisors. ScheduleDeviceCheck still sees every event because a port change is
+                    // reported as a sink 'change' and DevicesChanged reports the active port.
+                    if (line.Contains(" on server ", StringComparison.Ordinal)
+                        || line.Contains(" on card ", StringComparison.Ordinal)
+                        || ((line.Contains("'new'", StringComparison.Ordinal) || line.Contains("'remove'", StringComparison.Ordinal))
+                            && (line.Contains(" on sink #", StringComparison.Ordinal) || line.Contains(" on source #", StringComparison.Ordinal))))
+                    {
+                        _deviceSignal.Pulse();
+                    }
                     ScheduleDeviceCheck();
                 }
             }

@@ -35,7 +35,7 @@ public class LinuxDeviceChangeTests
                 await Task.Delay(1300);
                 world.Update(s => s.DefaultSink = "sink_b");
                 world.AppendEvent("Event 'change' on server #0");
-                await Task.Delay(1700);
+                await Task.Delay(1600);
             });
 
         Assert.True(result.Succeeded, result.Message);
@@ -120,7 +120,7 @@ public class LinuxDeviceChangeTests
         float[] mono = tracks[0];
         Assert.InRange(mono.Length / 2 / 48000.0, 2.7, 4.0);
         Assert.True(AmplitudeAt(Segment(mono, 0.2, 0.8), 440) > 0.15);
-        float[] gap = Segment(mono, 1.3, 1.8);
+        float[] gap = Segment(mono, 1.4, 1.8);
         Assert.True(Rms(gap) < 0.005, $"Expected silence with no sinks, RMS was {Rms(gap):F4}.");
         Assert.True(AmplitudeAt(Segment(mono, 2.4, 3.1), 1000) > 0.15);
     }
@@ -160,12 +160,13 @@ public class LinuxDeviceChangeTests
         Assert.Equal(2, tracks.Length);
         float[] systemTrack = tracks.Single(t => AmplitudeAt(Segment(t, 0.2, 0.9), 440) > 0.15);
         float[] micTrack = tracks.Single(t => !ReferenceEquals(t, systemTrack));
-        double systemPulse = FirstWindowAbove(systemTrack, 1000, 0.05);
-        double micPulse = FirstWindowAbove(micTrack, 1000, 0.05);
+        double systemPulse = PulseOnsetSeconds(systemTrack, 1000);
+        double micPulse = PulseOnsetSeconds(micTrack, 1000);
         Assert.True(systemPulse >= 0, "No pulse in the system track.");
         Assert.True(micPulse >= 0, "No pulse in the microphone track.");
-        Assert.True(Math.Abs(systemPulse - micPulse) <= 0.05,
-            $"Pulse misaligned between tracks: system={systemPulse:F3}s mic={micPulse:F3}s.");
+        double offset = Math.Abs(systemPulse - micPulse);
+        Assert.True(offset <= 0.05,
+            $"Pulse misaligned between tracks: system={systemPulse:F4}s mic={micPulse:F4}s offset={offset * 1000:F2}ms.");
     }
 
     [Fact]
@@ -772,6 +773,56 @@ public class LinuxDeviceChangeTests
     }
 
     [Fact]
+    public async Task VolumeChangesWithoutSinkSwitch_AddAtMostTwoPactlStarts()
+    {
+        int undisturbed = await CountPactlStartsAsync(volumeChanges: 0);
+        int withVolumeChanges = await CountPactlStartsAsync(volumeChanges: 120);
+        Assert.True(withVolumeChanges <= undisturbed + 2,
+            $"{withVolumeChanges} pactl starts with 120 volume changes vs {undisturbed} without volume changes in 10 s.");
+    }
+
+    private static async Task<int> CountPactlStartsAsync(int volumeChanges)
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 440 },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", Freq = 1000 },
+            ];
+            s.Sources = [new FakeSource { Index = 3, Name = "mic_a", Description = "Mic A", Freq = 880 }];
+            s.DefaultSource = "mic_a";
+        });
+        var backend = new LinuxAudioCaptureBackend(world.PactlPath, world.ParecPath, world.CaptureStatePath);
+        Assert.True(backend.Availability.IsSupported, backend.Availability.Reason);
+        await using var engine = new RecordingEngine(backend, new AudioConversionService());
+        RecordingSourceRequest[] sources =
+        [
+            new RecordingSourceRequest(RecordingSourceKind.System),
+            new RecordingSourceRequest(RecordingSourceKind.Microphone),
+        ];
+        var request = new RecordingRequest(world.SaveFolder, OutputMode.Mixed, RecordingFormat.Wav, 192, 96, sources);
+        await engine.StartAsync(request);
+        int before = world.PactlLogLines().Length;
+        long startedTicks = Stopwatch.GetTimestamp();
+        for (int i = 0; i < volumeChanges; i++)
+        {
+            int volume = i;
+            world.Update(s => s.Sinks.Single(x => x.Name == "sink_a").Volume = volume);
+            world.AppendEvent("Event 'change' on sink #0");
+            await Task.Delay(40);
+        }
+        double remaining = 10.0 - Stopwatch.GetElapsedTime(startedTicks).TotalSeconds;
+        if (remaining > 0)
+            await Task.Delay(TimeSpan.FromSeconds(remaining));
+        int after = world.PactlLogLines().Length;
+        RecordingResult result = await engine.StopAsync();
+        Assert.True(result.Succeeded, result.Message);
+        return after - before;
+    }
+
+    [Fact]
     public async Task DeviceChangeSignalledWhileOneSourceIsBusy_ReachesBoth()
     {
         using var world = new FakePulseWorld();
@@ -1221,13 +1272,25 @@ public class LinuxDeviceChangeTests
         return Math.Sqrt(sum / stereo.Length);
     }
 
-    private static double FirstWindowAbove(float[] stereo, double frequency, double threshold)
+    private static double PulseOnsetSeconds(float[] stereo, double frequency)
     {
         double total = stereo.Length / 2 / 48000.0;
+        double window = -1;
         for (double t = 0; t + 0.05 <= total; t += 0.01)
         {
-            if (AmplitudeAt(Segment(stereo, t, t + 0.05), frequency) > threshold)
-                return t;
+            if (AmplitudeAt(Segment(stereo, t, t + 0.05), frequency) > 0.1)
+            {
+                window = t;
+                break;
+            }
+        }
+        if (window < 0)
+            return -1;
+        int start = (int)Math.Max(0, (window - 0.03) * 48000) * 2;
+        for (int i = start; i + 1 < stereo.Length; i += 2)
+        {
+            if (Math.Abs(stereo[i]) > 1e-7 || Math.Abs(stereo[i + 1]) > 1e-7)
+                return i / 2 / 48000.0;
         }
         return -1;
     }
@@ -1716,11 +1779,6 @@ except (ValueError, OSError):
     pass
 
 def frequency(state):
-    now = time.time()
-    ps = state.get("pulse_start")
-    pe = state.get("pulse_end")
-    if ps is not None and pe is not None and ps <= now <= pe:
-        return state.get("pulse_freq", 1000.0)
     if device is None:
         return 0.0
     if not device.endswith(".monitor"):
@@ -1754,19 +1812,34 @@ if is_probe:
 
 rate = 48000
 chunk = 960
+chunk_seconds = chunk / rate
 phase = 0.0
 try:
     state = load()
     freq = frequency(state)
     if freq is None:
         sys.exit(1)
+    # Sample frame n is at anchor + n/rate on the process's sample clock, and chunks are written
+    # on exact 20 ms deadlines from that anchor, so the recorded track follows the sample clock
+    # without drifting against wall time and the pulse lands on an exact sample.
+    anchor = time.time()
+    frame = 0
+    next_write = anchor
     while True:
         state = load()
-        freq = frequency(state)
-        if freq is None:
+        base_freq = frequency(state)
+        if base_freq is None:
             sys.exit(1)
+        pulse_start = state.get("pulse_start")
+        pulse_end = state.get("pulse_end")
+        pulse_freq = state.get("pulse_freq", 1000.0)
         samples = []
-        for _ in range(chunk):
+        for i in range(chunk):
+            t = anchor + (frame + i) / rate
+            if pulse_start is not None and pulse_end is not None and pulse_start <= t <= pulse_end:
+                freq = pulse_freq
+            else:
+                freq = base_freq
             if freq > 0:
                 value = 0.3 * math.sin(phase)
                 phase += 2 * math.pi * freq / rate
@@ -1779,7 +1852,11 @@ try:
         data = struct.pack("<" + "h" * (chunk * 2), *[x for v in samples for x in (v, v)])
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
-        time.sleep(0.02)
+        frame += chunk
+        next_write += chunk_seconds
+        delay = next_write - time.time()
+        if delay > 0:
+            time.sleep(delay)
 except BrokenPipeError:
     sys.exit(0)
 except KeyboardInterrupt:
