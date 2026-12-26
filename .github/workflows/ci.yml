@@ -12,6 +12,47 @@ permissions:
   contents: read
 
 jobs:
+  scope:
+    name: Changed-path scope
+    runs-on: ubuntu-latest
+    outputs:
+      scope: ${{ steps.determine.outputs.scope }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Run scope script tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash build/ci/test-scope.sh
+
+      - name: Determine scope
+        id: determine
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            scope="all"
+            echo "Event $EVENT_NAME is not a pull request: scope all"
+          else
+            changed="$(mktemp)"
+            if git -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD > "$changed" \
+              && scope="$(bash build/ci/scope.sh < "$changed")"; then
+              echo "Changed files:"
+              sed 's/^/  /' "$changed"
+            else
+              echo "::warning::Could not determine changed files; using scope all"
+              scope="all"
+            fi
+            rm -f "$changed"
+          fi
+          echo "Scope: $scope"
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+
   version:
     name: Version and release notes
     runs-on: ubuntu-latest
@@ -59,10 +100,16 @@ jobs:
           fi
 
   libmp3lame:
+    if: needs.scope.outputs.scope != 'docs'
+    needs: scope
     uses: ./.github/workflows/build-lame.yml
+    with:
+      scope: ${{ needs.scope.outputs.scope }}
 
   macos-helper:
     name: macOS audio helper ${{ matrix.rid }}
+    if: needs.scope.outputs.scope == 'all'
+    needs: scope
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -103,12 +150,19 @@ jobs:
 
   build-and-test:
     name: ${{ matrix.name }}
-    needs: [version, libmp3lame, macos-helper]
+    needs: [version, scope, libmp3lame, macos-helper]
+    if: >-
+      !cancelled() &&
+      needs.version.result == 'success' &&
+      needs.scope.result == 'success' &&
+      needs.libmp3lame.result == 'success' &&
+      (needs.macos-helper.result == 'success' ||
+        (needs.macos-helper.result == 'skipped' && needs.scope.outputs.scope == 'no-macos'))
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ github.event_name == 'pull_request' && fromJSON('[{"name":"Linux x64","os":"ubuntu-latest","rid":"linux-x64","library":"libmp3lame.so.0"},{"name":"Linux arm64","os":"ubuntu-24.04-arm","rid":"linux-arm64","library":"libmp3lame.so.0"},{"name":"Windows x64","os":"windows-latest","rid":"win-x64","library":"libmp3lame.dll"},{"name":"Windows arm64","os":"windows-11-arm","rid":"win-arm64","library":"libmp3lame.dll"},{"name":"macOS Intel","os":"macos-15-intel","rid":"osx-x64","library":"libmp3lame.dylib"}]') || fromJSON('[{"name":"Linux x64","os":"ubuntu-latest","rid":"linux-x64","library":"libmp3lame.so.0"},{"name":"Linux arm64","os":"ubuntu-24.04-arm","rid":"linux-arm64","library":"libmp3lame.so.0"},{"name":"Windows x64","os":"windows-latest","rid":"win-x64","library":"libmp3lame.dll"},{"name":"Windows arm64","os":"windows-11-arm","rid":"win-arm64","library":"libmp3lame.dll"},{"name":"macOS Apple Silicon","os":"macos-latest","rid":"osx-arm64","library":"libmp3lame.dylib"},{"name":"macOS Intel","os":"macos-15-intel","rid":"osx-x64","library":"libmp3lame.dylib"}]') }}
+        include: ${{ needs.scope.outputs.scope == 'no-macos' && fromJSON('[{"name":"Linux x64","os":"ubuntu-latest","rid":"linux-x64","library":"libmp3lame.so.0"},{"name":"Linux arm64","os":"ubuntu-24.04-arm","rid":"linux-arm64","library":"libmp3lame.so.0"},{"name":"Windows x64","os":"windows-latest","rid":"win-x64","library":"libmp3lame.dll"},{"name":"Windows arm64","os":"windows-11-arm","rid":"win-arm64","library":"libmp3lame.dll"}]') || (github.event_name == 'pull_request' && fromJSON('[{"name":"Linux x64","os":"ubuntu-latest","rid":"linux-x64","library":"libmp3lame.so.0"},{"name":"Linux arm64","os":"ubuntu-24.04-arm","rid":"linux-arm64","library":"libmp3lame.so.0"},{"name":"Windows x64","os":"windows-latest","rid":"win-x64","library":"libmp3lame.dll"},{"name":"Windows arm64","os":"windows-11-arm","rid":"win-arm64","library":"libmp3lame.dll"},{"name":"macOS Intel","os":"macos-15-intel","rid":"osx-x64","library":"libmp3lame.dylib"}]') || fromJSON('[{"name":"Linux x64","os":"ubuntu-latest","rid":"linux-x64","library":"libmp3lame.so.0"},{"name":"Linux arm64","os":"ubuntu-24.04-arm","rid":"linux-arm64","library":"libmp3lame.so.0"},{"name":"Windows x64","os":"windows-latest","rid":"win-x64","library":"libmp3lame.dll"},{"name":"Windows arm64","os":"windows-11-arm","rid":"win-arm64","library":"libmp3lame.dll"},{"name":"macOS Apple Silicon","os":"macos-latest","rid":"osx-arm64","library":"libmp3lame.dylib"},{"name":"macOS Intel","os":"macos-15-intel","rid":"osx-x64","library":"libmp3lame.dylib"}]')) }}
     env:
       LAME_LIBRARY_PATH: ${{ github.workspace }}/build/native/${{ matrix.rid }}/${{ matrix.library }}
     steps:
