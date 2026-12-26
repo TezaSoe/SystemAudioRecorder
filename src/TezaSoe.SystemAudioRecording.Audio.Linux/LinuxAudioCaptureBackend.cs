@@ -13,16 +13,25 @@ namespace TezaSoe.SystemAudioRecording.Audio.Linux;
 /// null sink with a loopback to the original output and recording that sink's monitor; those modules are
 /// recorded in a state file and cleaned up at the next launch if the app crashed before removing them.
 /// </summary>
-public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend, IAppChangeNotifier
+public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend, IAppChangeNotifier, IDeviceChangeNotifier
 {
     private readonly PulseClient _pulse;
     private readonly string _parecPath;
     private readonly CaptureModuleState _moduleState;
     private readonly object _subscribeGate = new();
+    private readonly SemaphoreSlim _deviceCheckGate = new(1, 1);
     private readonly string _pactlPath;
     private System.Diagnostics.Process? _subscriber;
     private Action? _appsChanged;
+    private Action? _devicesChanged;
     private int _pending;
+    private string? _deviceSignature;
+    private int _deviceEventVersion;
+    private long _lastDeviceEventTicks;
+    private bool _deviceWorkerRunning;
+    private int _subscriberGeneration;
+    private int _restartAttempts;
+    private readonly CancellationTokenSource _disposeCts = new();
 
     public event Action? AppsChanged
     {
@@ -31,8 +40,7 @@ public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend, IAppChangeN
             lock (_subscribeGate)
             {
                 _appsChanged += value;
-                if (_subscriber is null && IsSupported)
-                    StartPactlSubscriber();
+                EnsureSubscriberLocked();
             }
         }
         remove
@@ -40,17 +48,68 @@ public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend, IAppChangeN
             lock (_subscribeGate)
             {
                 _appsChanged -= value;
-                if (_appsChanged is null)
-                {
-                    _subscriber?.Kill();
-                    _subscriber?.Dispose();
-                    _subscriber = null;
-                }
+                StopSubscriberIfIdleLocked();
             }
         }
     }
 
-    private void StartPactlSubscriber()
+    public event Action? DevicesChanged
+    {
+        add
+        {
+            bool needsBaseline;
+            lock (_subscribeGate)
+            {
+                _devicesChanged += value;
+                needsBaseline = _deviceSignature is null;
+            }
+            string? signature = needsBaseline ? CaptureDeviceSignatureAsync().GetAwaiter().GetResult() : null;
+            lock (_subscribeGate)
+            {
+                if (signature is not null && _deviceSignature is null)
+                    _deviceSignature = signature;
+                EnsureSubscriberLocked();
+            }
+        }
+        remove
+        {
+            lock (_subscribeGate)
+            {
+                _devicesChanged -= value;
+                if (_devicesChanged is null)
+                    _deviceSignature = null;
+                StopSubscriberIfIdleLocked();
+            }
+        }
+    }
+
+    private void EnsureSubscriberLocked()
+    {
+        if (_subscriber is not null || !IsSupported || (_appsChanged is null && _devicesChanged is null))
+            return;
+        StartPactlSubscriberLocked();
+    }
+
+    private void StopSubscriberIfIdleLocked()
+    {
+        if (_appsChanged is not null || _devicesChanged is not null)
+            return;
+        StopSubscriberLocked();
+    }
+
+    private void StopSubscriberLocked()
+    {
+        System.Diagnostics.Process? process = _subscriber;
+        _subscriber = null;
+        _subscriberGeneration++;
+        if (process is null)
+            return;
+        try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+        try { process.WaitForExit(500); } catch (InvalidOperationException) { }
+        process.Dispose();
+    }
+
+    private void StartPactlSubscriberLocked()
     {
         try
         {
@@ -63,31 +122,229 @@ public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend, IAppChangeN
             };
             var process = System.Diagnostics.Process.Start(info);
             if (process is null)
+            {
+                ScheduleSubscriberRestartLocked();
                 return;
+            }
             _subscriber = process;
+            int generation = ++_subscriberGeneration;
             process.ErrorDataReceived += (_, _) => { };
             process.BeginErrorReadLine();
-            process.OutputDataReceived += (_, e) =>
-            {
-                string? line = e.Data;
-                if (line is null || !(line.Contains("sink-input", StringComparison.Ordinal) || line.Contains("'change' on client", StringComparison.Ordinal)))
-                    return;
-                if (Interlocked.Exchange(ref _pending, 1) == 1)
-                    return;
-                _ = Task.Run(async () =>
-                {
-                    await Task.Delay(250).ConfigureAwait(false);
-                    Interlocked.Exchange(ref _pending, 0);
-                    Action? handlers;
-                    lock (_subscribeGate)
-                        handlers = _appsChanged;
-                    handlers?.Invoke();
-                });
-            };
-            process.BeginOutputReadLine();
+            _ = Task.Run(() => ReadSubscriberAsync(process, generation));
+            _ = Task.Run(() => MonitorSubscriberExitAsync(process, generation));
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
         {
+            ScheduleSubscriberRestartLocked();
+        }
+    }
+
+    private async Task ReadSubscriberAsync(System.Diagnostics.Process process, int generation)
+    {
+        try
+        {
+            while (true)
+            {
+                string? line = await process.StandardOutput.ReadLineAsync().ConfigureAwait(false);
+                if (line is null)
+                    return;
+                lock (_subscribeGate)
+                {
+                    if (generation != _subscriberGeneration)
+                        return;
+                    _restartAttempts = 0;
+                }
+                if (line.Contains("sink-input", StringComparison.Ordinal) || line.Contains("'change' on client", StringComparison.Ordinal))
+                    ScheduleAppsChanged();
+                if (line.Contains(" on sink #", StringComparison.Ordinal)
+                    || line.Contains(" on source #", StringComparison.Ordinal)
+                    || line.Contains(" on server ", StringComparison.Ordinal)
+                    || line.Contains(" on card ", StringComparison.Ordinal))
+                    ScheduleDeviceCheck();
+            }
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+        }
+    }
+
+    private async Task MonitorSubscriberExitAsync(System.Diagnostics.Process process, int generation)
+    {
+        try
+        {
+            await process.WaitForExitAsync(_disposeCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+        {
+            return;
+        }
+        lock (_subscribeGate)
+        {
+            if (generation != _subscriberGeneration || !ReferenceEquals(_subscriber, process))
+                return;
+            _subscriber = null;
+            try { process.Dispose(); } catch (InvalidOperationException) { }
+            ScheduleSubscriberRestartLocked();
+        }
+    }
+
+    private void ScheduleSubscriberRestartLocked()
+    {
+        if (_appsChanged is null && _devicesChanged is null)
+            return;
+        if (!IsSupported)
+            return;
+        int attempt = _restartAttempts++;
+        int delayMs = (int)Math.Min(250 * Math.Pow(2, Math.Min(attempt, 4)), 5_000);
+        CancellationToken token = _disposeCts.Token;
+        _ = Task.Run(async () =>
+        {
+            try { await Task.Delay(delayMs, token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+            lock (_subscribeGate)
+            {
+                if (token.IsCancellationRequested)
+                    return;
+                if (_subscriber is null && (_appsChanged is not null || _devicesChanged is not null))
+                    StartPactlSubscriberLocked();
+            }
+        });
+    }
+
+    private void ScheduleAppsChanged()
+    {
+        if (Interlocked.Exchange(ref _pending, 1) == 1)
+            return;
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(250).ConfigureAwait(false);
+            Interlocked.Exchange(ref _pending, 0);
+            Action? handlers;
+            lock (_subscribeGate)
+                handlers = _appsChanged;
+            handlers?.Invoke();
+        });
+    }
+
+    private void ScheduleDeviceCheck()
+    {
+        lock (_subscribeGate)
+        {
+            _deviceEventVersion++;
+            _lastDeviceEventTicks = Stopwatch.GetTimestamp();
+            if (_deviceWorkerRunning)
+                return;
+            _deviceWorkerRunning = true;
+        }
+        _ = Task.Run(DeviceCheckLoopAsync);
+    }
+
+    private async Task DeviceCheckLoopAsync()
+    {
+        try
+        {
+            while (!_disposeCts.IsCancellationRequested)
+            {
+                int version;
+                while (true)
+                {
+                    await Task.Delay(100, _disposeCts.Token).ConfigureAwait(false);
+                    bool quiet;
+                    lock (_subscribeGate)
+                    {
+                        version = _deviceEventVersion;
+                        long elapsed = Stopwatch.GetTimestamp() - _lastDeviceEventTicks;
+                        quiet = elapsed * 1000 >= 300L * Stopwatch.Frequency;
+                    }
+                    if (quiet)
+                        break;
+                }
+
+                bool devicesHandlerExists;
+                lock (_subscribeGate)
+                    devicesHandlerExists = _devicesChanged is not null;
+                if (!devicesHandlerExists)
+                {
+                    lock (_subscribeGate)
+                        _deviceWorkerRunning = false;
+                    return;
+                }
+
+                string? signature = null;
+                await _deviceCheckGate.WaitAsync(_disposeCts.Token).ConfigureAwait(false);
+                try
+                {
+                    signature = await CaptureDeviceSignatureAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    _deviceCheckGate.Release();
+                }
+
+                Action? handler = null;
+                bool repeat = false;
+                lock (_subscribeGate)
+                {
+                    if (!_disposeCts.IsCancellationRequested && signature is not null && _deviceSignature is not null && signature != _deviceSignature)
+                    {
+                        _deviceSignature = signature;
+                        handler = _devicesChanged;
+                    }
+                    else if (signature is not null && _deviceSignature is null)
+                    {
+                        _deviceSignature = signature;
+                    }
+                    repeat = _deviceEventVersion != version;
+                    if (handler is null && !repeat)
+                        _deviceWorkerRunning = false;
+                }
+                if (handler is not null)
+                {
+                    try { handler(); } catch { }
+                }
+                if (!repeat)
+                {
+                    lock (_subscribeGate)
+                    {
+                        if (_deviceEventVersion == version)
+                            _deviceWorkerRunning = false;
+                    }
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            lock (_subscribeGate)
+                _deviceWorkerRunning = false;
+        }
+    }
+
+    private async Task<string?> CaptureDeviceSignatureAsync()
+    {
+        try
+        {
+            var info = await _pulse.GetInfoAsync(_disposeCts.Token).ConfigureAwait(false);
+            if (!info.Available)
+                return null;
+            IReadOnlyList<PulseSink> sinks = await _pulse.ListSinksAsync(_disposeCts.Token).ConfigureAwait(false);
+            IReadOnlyList<PulseSink> microphones = await _pulse.ListMicrophoneSourcesAsync(_disposeCts.Token).ConfigureAwait(false);
+            string sinkList = string.Join(",", sinks.OrderBy(s => s.Index).Select(s => $"{s.Index}:{s.Name}"));
+            string micList = string.Join(",", microphones.OrderBy(s => s.Index).Select(s => $"{s.Index}:{s.Name}"));
+            string defaultPort = sinks.FirstOrDefault(s => s.Name == info.DefaultSink)?.ActivePort ?? "";
+            return $"sink={info.DefaultSink}|source={info.DefaultSource}|sinks={sinkList}|mics={micList}|port={defaultPort}";
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException)
+        {
+            return null;
         }
     }
 
@@ -159,17 +416,19 @@ public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend, IAppChangeN
         (string sinkName, string description) = await ResolveDefaultSinkAsync(cancellationToken).ConfigureAwait(false);
         string monitor = sinkName + ".monitor";
         string displayName = $"System audio ({description})";
-        var source = new ParecAudioSource(_parecPath, monitor, RecordingSourceKind.System, "system", displayName, async ct =>
+        var initial = new ParecDeviceChoice(true, monitor, description, "No audio output device is available.");
+        return new ResilientParecSource(_parecPath, "system", displayName, RecordingSourceKind.System, initial, async ct =>
         {
-            string? current = await _pulse.GetDefaultSinkAsync(ct).ConfigureAwait(false);
-            if (current != sinkName)
-                return "The default output device changed or was removed. Recording stopped cleanly and the file was kept.";
+            var info = await _pulse.GetInfoAsync(ct).ConfigureAwait(false);
+            if (!info.Available)
+                return new ParecDeviceChoice(false, null, null, string.Empty);
             IReadOnlyList<PulseSink> sinks = await _pulse.ListSinksAsync(ct).ConfigureAwait(false);
-            if (!sinks.Any(s => s.Name == sinkName))
-                return "The output device being recorded was removed. Recording stopped cleanly and the file was kept.";
-            return null;
+            if (sinks.Count == 0)
+                return new ParecDeviceChoice(true, null, null, "No audio output device is available. Recording continues with silence until one is connected.");
+            PulseSink sink = sinks.FirstOrDefault(s => s.Name == info.DefaultSink) ?? sinks[0];
+            string sinkDescription = string.IsNullOrWhiteSpace(sink.Description) ? sink.Name : sink.Description;
+            return new ParecDeviceChoice(true, sink.Name + ".monitor", sinkDescription, "No audio output device is available.");
         });
-        return source;
     }
 
     public async Task<IAudioSource> CreateApplicationSourceAsync(string appId, AudioCaptureRequest request, CancellationToken cancellationToken = default)
@@ -271,19 +530,26 @@ public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend, IAppChangeN
         if (wasDefault && info is null)
             throw new CaptureUnavailableException("The default microphone is not available.");
         string displayName = info?.Description ?? device;
-        return new ParecAudioSource(_parecPath, device, RecordingSourceKind.Microphone, device, $"Microphone ({displayName})", async ct =>
+        string originalDevice = device;
+        var initial = new ParecDeviceChoice(true, originalDevice, displayName, "No microphone is available.");
+        return new ResilientParecSource(_parecPath, device, $"Microphone ({displayName})", RecordingSourceKind.Microphone, initial, async ct =>
         {
+            var serverInfo = await _pulse.GetInfoAsync(ct).ConfigureAwait(false);
+            if (!serverInfo.Available)
+                return new ParecDeviceChoice(false, null, null, string.Empty);
             IReadOnlyList<PulseSink> current = await _pulse.ListMicrophoneSourcesAsync(ct).ConfigureAwait(false);
-            if (!current.Any(s => s.Name == device))
-                return "The microphone was disconnected. Recording stopped cleanly and the file was kept.";
-            if (wasDefault)
+            if (current.Count == 0)
+                return new ParecDeviceChoice(true, null, null, "No microphone is available. Recording continues with silence until one is connected.");
+            PulseSink? chosen = current.FirstOrDefault(s => s.Name == originalDevice);
+            if (chosen is null)
             {
-                string? currentDefault = await _pulse.GetDefaultSourceAsync(ct).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(currentDefault) && currentDefault != device)
-                    return "The default microphone changed. Recording stopped cleanly and the file was kept.";
+                string? defaultSource = serverInfo.DefaultSource;
+                if (!string.IsNullOrWhiteSpace(defaultSource) && !defaultSource.EndsWith(".monitor", StringComparison.Ordinal))
+                    chosen = current.FirstOrDefault(s => s.Name == defaultSource);
+                chosen ??= current[0];
             }
-
-            return null;
+            string chosenName = string.IsNullOrWhiteSpace(chosen.Description) ? chosen.Name : chosen.Description;
+            return new ParecDeviceChoice(true, chosen.Name, chosenName, "No microphone is available. Recording continues with silence until one is connected.");
         });
     }
 
@@ -311,12 +577,14 @@ public sealed class LinuxAudioCaptureBackend : IAudioCaptureBackend, IAppChangeN
 
     public void Dispose()
     {
+        try { _disposeCts.Cancel(); } catch (ObjectDisposedException) { }
         lock (_subscribeGate)
         {
             _appsChanged = null;
-            _subscriber?.Kill();
-            _subscriber?.Dispose();
-            _subscriber = null;
+            _devicesChanged = null;
+            _deviceSignature = null;
+            _deviceWorkerRunning = false;
+            StopSubscriberLocked();
         }
     }
 }
@@ -436,6 +704,7 @@ public sealed class LinuxApplicationSource : IAudioSource
                 IReadOnlyList<PulseSinkInput> current = await _pulse.ListSinkInputsAsync(ct).ConfigureAwait(false);
                 List<PulseSinkInput> matches = current.Where(i => i.AppKey == _appKey).ToList();
                 bool pidAlive;
+                string? nullSink;
                 lock (_gate)
                 {
                     foreach (PulseSinkInput match in matches)
@@ -445,10 +714,26 @@ public sealed class LinuxApplicationSource : IAudioSource
                     }
 
                     pidAlive = ProcessLiveness.AnyAlive(_knownPids);
+                    nullSink = _nullSinkName;
                 }
 
                 if (matches.Count > 0 || pidAlive)
+                {
+                    if (matches.Count > 0 && nullSink is not null)
+                    {
+                        IReadOnlyList<PulseSink> sinks = await _pulse.ListSinksAsync(ct).ConfigureAwait(false);
+                        PulseSink? privateSink = sinks.FirstOrDefault(s => s.Name == nullSink);
+                        if (privateSink is not null)
+                        {
+                            foreach (PulseSinkInput match in matches)
+                            {
+                                if (match.Sink != privateSink.Index)
+                                    await _pulse.MoveSinkInputAsync(match.Index, nullSink, ct).ConfigureAwait(false);
+                            }
+                        }
+                    }
                     return null;
+                }
                 return $"'{_appKey}' exited. The recording was stopped cleanly and the file was kept.";
             });
             parec.Faulted += fault => Faulted?.Invoke(fault);

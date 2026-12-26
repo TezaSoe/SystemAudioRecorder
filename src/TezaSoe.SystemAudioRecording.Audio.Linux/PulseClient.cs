@@ -7,7 +7,7 @@ using System.Text.RegularExpressions;
 namespace TezaSoe.SystemAudioRecording.Audio.Linux;
 
 public sealed record PulseSinkInput(int Index, int Sink, string AppKey, string Name, string? ProcessName, int? ProcessId, bool Corked);
-public sealed record PulseSink(int Index, string Name, string Description, bool IsMonitor = false);
+public sealed record PulseSink(int Index, string Name, string Description, bool IsMonitor = false, string? ActivePort = null);
 
 /// <summary>Thin wrapper over pactl. PulseAudio and PipeWire's pipewire-pulse both provide it.</summary>
 public sealed class PulseClient
@@ -69,6 +69,14 @@ public sealed class PulseClient
     {
         try { return await task.ConfigureAwait(false); }
         catch { return ""; }
+    }
+
+    public async Task<(bool Available, string? DefaultSink, string? DefaultSource)> GetInfoAsync(CancellationToken cancellationToken = default)
+    {
+        var result = await RunPactlAsync(["info"], cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (result.ExitCode != 0)
+            return (false, null, null);
+        return (true, ParseInfoValue(result.StdOut, "Default Sink"), ParseInfoValue(result.StdOut, "Default Source"));
     }
 
     public async Task<string?> GetDefaultSinkAsync(CancellationToken cancellationToken = default)
@@ -316,8 +324,9 @@ public sealed class PulseClient
                         int index = GetInt(item, "index");
                         string name = GetString(item, "name") ?? "";
                         string description = GetString(item, "description") ?? name;
+                        string? activePort = GetString(item, "active_port");
                         if (name.Length > 0)
-                            sinks.Add(new PulseSink(index, name, description));
+                            sinks.Add(new PulseSink(index, name, description, false, activePort));
                     }
 
                     return sinks;

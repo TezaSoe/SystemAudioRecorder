@@ -1,0 +1,1034 @@
+using System.Diagnostics;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using TezaSoe.SystemAudioRecording.Audio.Linux;
+using TezaSoe.SystemAudioRecording.Core;
+using TezaSoe.SystemAudioRecording.Core.Audio;
+using TezaSoe.SystemAudioRecording.Core.Conversion;
+using TezaSoe.SystemAudioRecording.Core.Models;
+using TezaSoe.SystemAudioRecording.Core.Recording;
+using Xunit;
+using RecordingSourceKind = TezaSoe.SystemAudioRecording.Core.Models.RecordingSourceKind;
+
+namespace TezaSoe.SystemAudioRecording.Integration.Tests;
+
+public class LinuxDeviceChangeTests
+{
+    [Fact]
+    public async Task DefaultSinkSwitch_DuringWholeSystemRecording_ContinuesInOneFile()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", ActivePort = "analog-output-speaker", Freq = 440 },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", ActivePort = "analog-output-headphones", Freq = 1000 },
+            ];
+        });
+        var messages = new List<RecordingMessage>();
+        (RecordingResult result, float[][] tracks) = await RecordAsync(world,
+            new RecordingSourceRequest(RecordingSourceKind.System),
+            async engine =>
+            {
+                engine.Message += m => messages.Add(m);
+                await Task.Delay(1300);
+                world.Update(s => s.DefaultSink = "sink_b");
+                world.AppendEvent("Event 'change' on server #0");
+                await Task.Delay(1700);
+            });
+
+        Assert.True(result.Succeeded, result.Message);
+        float[] mono = tracks[0];
+        double duration = mono.Length / 2 / 48000.0;
+        Assert.InRange(duration, 2.7, 3.6);
+        Assert.True(AmplitudeAt(Segment(mono, 0.3, 1.1), 440) > 0.15,
+            $"Missing 440 Hz before the switch: len={mono.Length} amp440={AmplitudeAt(Segment(mono, 0.3, 1.1), 440):F4} amp220={AmplitudeAt(Segment(mono, 0.3, 1.1), 220):F4} amp880={AmplitudeAt(Segment(mono, 0.3, 1.1), 880):F4} amp1000={AmplitudeAt(Segment(mono, 0.3, 1.1), 1000):F4} rms={Rms(Segment(mono, 0.3, 1.1)):F4} files={tracks.Length} parec={string.Join(";", world.ParecLogLines())}");
+        Assert.True(AmplitudeAt(Segment(mono, 1.3, 1.9), 440) > 0.05, "440 Hz should still be present until the switch completes.");
+        Assert.True(AmplitudeAt(Segment(mono, 2.1, 2.9), 1000) > 0.15, "Missing 1000 Hz after the switch.");
+        Assert.True(AmplitudeAt(Segment(mono, 2.1, 2.9), 440) < 0.05, "Old sink tone continued after the switch.");
+        Assert.Contains(messages, m => m.Kind == FaultKind.DeviceChanged && m.IsWarning && !m.IsRecovery);
+        Assert.Contains(messages, m => m.Kind == FaultKind.DeviceChanged && m.IsRecovery);
+    }
+
+    [Fact]
+    public async Task RecordedSinkRemoved_AnotherBecomesDefault_RecordingContinues()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 440 },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", Freq = 1000 },
+            ];
+        });
+        var messages = new List<RecordingMessage>();
+        (RecordingResult result, float[][] tracks) = await RecordAsync(world,
+            new RecordingSourceRequest(RecordingSourceKind.System),
+            async engine =>
+            {
+                engine.Message += m => messages.Add(m);
+                await Task.Delay(1200);
+                world.Update(s =>
+                {
+                    s.Sinks.RemoveAll(x => x.Name == "sink_a");
+                    s.DefaultSink = "sink_b";
+                });
+                world.AppendEvent("Event 'remove' on sink #0");
+                await Task.Delay(1600);
+            });
+
+        Assert.True(result.Succeeded, result.Message);
+        float[] mono = tracks[0];
+        Assert.InRange(mono.Length / 2 / 48000.0, 2.5, 3.5);
+        Assert.True(AmplitudeAt(Segment(mono, 0.3, 1.0), 440) > 0.15);
+        Assert.True(AmplitudeAt(Segment(mono, 2.0, 2.6), 1000) > 0.15);
+        Assert.Contains(messages, m => m.Kind == FaultKind.DeviceChanged && m.IsRecovery);
+    }
+
+    [Fact]
+    public async Task AllSinksRemovedThenBack_SilenceInBetweenAndRightLength()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks = [new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 440 }];
+        });
+        (RecordingResult result, float[][] tracks) = await RecordAsync(world,
+            new RecordingSourceRequest(RecordingSourceKind.System),
+            async engine =>
+            {
+                await Task.Delay(1000);
+                world.Update(s =>
+                {
+                    s.Sinks.Clear();
+                    s.DefaultSink = null;
+                });
+                world.AppendEvent("Event 'remove' on sink #0");
+                await Task.Delay(1100);
+                world.Update(s =>
+                {
+                    s.Sinks = [new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", Freq = 1000 }];
+                    s.DefaultSink = "sink_b";
+                });
+                world.AppendEvent("Event 'new' on sink #1");
+                await Task.Delay(1300);
+            });
+
+        Assert.True(result.Succeeded, result.Message);
+        float[] mono = tracks[0];
+        Assert.InRange(mono.Length / 2 / 48000.0, 2.7, 4.0);
+        Assert.True(AmplitudeAt(Segment(mono, 0.2, 0.8), 440) > 0.15);
+        float[] gap = Segment(mono, 1.3, 1.8);
+        Assert.True(Rms(gap) < 0.005, $"Expected silence with no sinks, RMS was {Rms(gap):F4}.");
+        Assert.True(AmplitudeAt(Segment(mono, 2.4, 3.1), 1000) > 0.15);
+    }
+
+    [Fact]
+    public async Task SystemAndMicrophone_SinkSwitch_PulseAfterSwitchAlignedWithin50ms()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 440 },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", Freq = 0 },
+            ];
+            s.Sources = [new FakeSource { Index = 3, Name = "mic_a", Description = "Mic A", Freq = 0 }];
+        });
+        double pulseStart = 0;
+        (RecordingResult result, float[][] tracks) = await RecordAsync(world,
+            [new RecordingSourceRequest(RecordingSourceKind.System), new RecordingSourceRequest(RecordingSourceKind.Microphone)],
+            async engine =>
+            {
+                await Task.Delay(1200);
+                world.Update(s =>
+                {
+                    s.DefaultSink = "sink_b";
+                    s.PulseStart = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0 + 0.5;
+                    s.PulseEnd = s.PulseStart + 0.25;
+                    pulseStart = s.PulseStart.Value;
+                });
+                world.AppendEvent("Event 'change' on server #0");
+                await Task.Delay(1500);
+                _ = pulseStart;
+            }, OutputMode.Separate);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Equal(2, tracks.Length);
+        float[] systemTrack = tracks.Single(t => AmplitudeAt(Segment(t, 0.2, 0.9), 440) > 0.15);
+        float[] micTrack = tracks.Single(t => !ReferenceEquals(t, systemTrack));
+        double systemPulse = FirstWindowAbove(systemTrack, 1000, 0.05);
+        double micPulse = FirstWindowAbove(micTrack, 1000, 0.05);
+        Assert.True(systemPulse >= 0, "No pulse in the system track.");
+        Assert.True(micPulse >= 0, "No pulse in the microphone track.");
+        Assert.True(Math.Abs(systemPulse - micPulse) <= 0.05,
+            $"Pulse misaligned between tracks: system={systemPulse:F3}s mic={micPulse:F3}s.");
+    }
+
+    [Fact]
+    public async Task Microphone_DefaultSourceChanges_RunningMicrophoneStaysInUse()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sources =
+            [
+                new FakeSource { Index = 3, Name = "mic_a", Description = "Mic A", Freq = 880 },
+                new FakeSource { Index = 4, Name = "mic_b", Description = "Mic B", Freq = 440 },
+            ];
+            s.DefaultSource = "mic_a";
+        });
+        (RecordingResult result, float[][] tracks) = await RecordAsync(world,
+            new RecordingSourceRequest(RecordingSourceKind.Microphone),
+            async engine =>
+            {
+                await Task.Delay(1000);
+                world.Update(s => s.DefaultSource = "mic_b");
+                world.AppendEvent("Event 'change' on server #0");
+                await Task.Delay(1200);
+            });
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.Contains(world.ParecLogLines(), l => l.Contains("--device=mic_a", StringComparison.Ordinal));
+        Assert.DoesNotContain(world.ParecLogLines(), l => l.Contains("--device=mic_b", StringComparison.Ordinal));
+        float[] mono = tracks[0];
+        Assert.True(AmplitudeAt(Segment(mono, 1.5, 2.1), 880) > 0.15);
+        Assert.True(AmplitudeAt(Segment(mono, 1.5, 2.1), 440) < 0.05);
+    }
+
+    [Fact]
+    public async Task Microphone_Removed_FallsBackToDefault_AndReturnsToOriginal()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sources =
+            [
+                new FakeSource { Index = 3, Name = "mic_a", Description = "Mic A", Freq = 880 },
+                new FakeSource { Index = 4, Name = "mic_b", Description = "Mic B", Freq = 440 },
+            ];
+            s.DefaultSource = "mic_a";
+        });
+        var backend = new LinuxAudioCaptureBackend(world.PactlPath, world.ParecPath, world.CaptureStatePath);
+        var sink = new TestAudioSink();
+        IAudioSource source = await backend.CreateMicrophoneSourceAsync(null, new AudioCaptureRequest("test", "test"));
+        var faults = new List<SourceFault>();
+        source.Faulted += f => faults.Add(f);
+        source.Start(sink);
+        try
+        {
+            Assert.Equal("Mic A", source.CurrentDeviceName);
+            world.Update(s =>
+            {
+                s.Sources.RemoveAll(x => x.Name == "mic_a");
+                s.DefaultSource = "mic_b";
+            });
+            world.AppendEvent("Event 'remove' on source #3");
+            await WaitUntilAsync(() => source.CurrentDeviceName == "Mic B", 5);
+            world.Update(s =>
+            {
+                s.Sources.Insert(0, new FakeSource { Index = 3, Name = "mic_a", Description = "Mic A", Freq = 880 });
+                s.DefaultSource = "mic_a";
+            });
+            world.AppendEvent("Event 'new' on source #3");
+            await WaitUntilAsync(() => source.CurrentDeviceName == "Mic A", 5);
+
+            Assert.Contains(world.ParecLogLines(), l => l.Contains("--device=mic_b", StringComparison.Ordinal));
+            Assert.DoesNotContain(world.ParecLogLines(), l => l.Contains(".monitor", StringComparison.Ordinal));
+            Assert.Contains(faults, f => f.Kind == FaultKind.DeviceChanged && !f.IsTerminal && !f.IsRecovery);
+            Assert.Contains(faults, f => f.Kind == FaultKind.DeviceChanged && !f.IsTerminal && f.IsRecovery);
+        }
+        finally
+        {
+            source.Stop();
+            source.Dispose();
+            await Task.Delay(200);
+        }
+    }
+
+    [Fact]
+    public async Task OneApp_MonitorStreamPath_StreamMovesToAnotherSink_ToneContinuesWithoutOtherApp()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 0 },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", Freq = 0 },
+            ];
+            s.Inputs =
+            [
+                new FakeInput { Index = 20, Sink = 0, App = "AppA", Pid = Environment.ProcessId, Freq = 440 },
+                new FakeInput { Index = 21, Sink = 1, App = "AppB", Pid = Environment.ProcessId + 1, Freq = 300 },
+            ];
+        });
+        (RecordingResult result, float[][] tracks) = await RecordAsync(world,
+            new RecordingSourceRequest(RecordingSourceKind.Application, "pulse:AppA", "AppA"),
+            async engine =>
+            {
+                await Task.Delay(1200);
+                world.Update(s => s.Inputs.Single(i => i.App == "AppA").Sink = 1);
+                world.AppendEvent("Event 'change' on sink-input #20");
+                await Task.Delay(1600);
+            });
+
+        Assert.True(result.Succeeded, result.Message);
+        float[] mono = tracks[0];
+        Assert.True(AmplitudeAt(Segment(mono, 0.3, 1.0), 440) > 0.15, "Missing app tone before move.");
+        Assert.True(AmplitudeAt(Segment(mono, 2.0, 2.7), 440) > 0.15, "App tone stopped after its stream moved.");
+        Assert.True(AmplitudeAt(mono, 300) < 0.03, "Another app's tone leaked into monitor-stream capture.");
+        Assert.DoesNotContain(world.PactlLogLines(), l => l.Contains("move-sink-input", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task OneApp_FallbackPath_StreamMovesToAnotherSink_ToneContinuesAndLoopbackKept()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.ProbeSupport = false;
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 0 },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", Freq = 0 },
+            ];
+            s.Inputs =
+            [
+                new FakeInput { Index = 20, Sink = 0, App = "AppA", Pid = Environment.ProcessId, Freq = 440 },
+                new FakeInput { Index = 21, Sink = 1, App = "AppB", Pid = Environment.ProcessId + 1, Freq = 300 },
+            ];
+        });
+        (RecordingResult result, float[][] tracks) = await RecordAsync(world,
+            new RecordingSourceRequest(RecordingSourceKind.Application, "pulse:AppA", "AppA"),
+            async engine =>
+            {
+                await Task.Delay(1400);
+                world.Update(s => s.Inputs.Single(i => i.App == "AppA").Sink = 1);
+                world.AppendEvent("Event 'change' on sink-input #20");
+                await Task.Delay(1700);
+            });
+
+        Assert.True(result.Succeeded, result.Message);
+        float[] mono = tracks[0];
+        Assert.True(AmplitudeAt(Segment(mono, 0.5, 1.2), 440) > 0.15, "Missing app tone before move.");
+        Assert.True(AmplitudeAt(Segment(mono, 2.2, 2.9), 440) > 0.15, "App tone stopped after its stream moved.");
+        Assert.True(AmplitudeAt(mono, 300) < 0.03, "Another app's tone leaked into single-app capture.");
+        string[] log = world.PactlLogLines();
+        string? nullSink = world.ReadState().Sinks.FirstOrDefault(x => x.Name.StartsWith("sar_capture_", StringComparison.Ordinal))?.Name;
+        Assert.NotNull(nullSink);
+        Assert.True(log.Count(l => l.Contains($"move-sink-input 20 {nullSink}", StringComparison.Ordinal)) >= 2);
+        Assert.Contains(log, l => l.Contains("module-loopback", StringComparison.Ordinal) && l.Contains("sink=sink_a", StringComparison.Ordinal));
+        Assert.Equal("sink_a", world.ReadState().Sinks.Single(x => x.Index == world.ReadState().Inputs.Single(i => i.App == "AppA").Sink).Name);
+    }
+
+    [Fact]
+    public async Task DevicesChanged_RaisedForRelevantChanges_DebouncedForVolume_AndRestartsSubscriber()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks =
+            [
+                new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", ActivePort = "analog-output-speaker" },
+                new FakeSink { Index = 1, Name = "sink_b", Description = "Assert B", ActivePort = "analog-output-speaker" },
+            ];
+            s.Sources = [new FakeSource { Index = 3, Name = "mic_a", Description = "Mic A" }];
+        });
+        var backend = new LinuxAudioCaptureBackend(world.PactlPath, world.ParecPath, world.CaptureStatePath);
+        int count = 0;
+        Action handler = () => Interlocked.Increment(ref count);
+        IDeviceChangeNotifier notifier = Assert.IsAssignableFrom<IDeviceChangeNotifier>(backend);
+        notifier.DevicesChanged += handler;
+        try
+        {
+            await WaitUntilAsync(() => world.SubscribePids().Length >= 1, 5);
+
+            // Active port changes on the same default sink.
+            world.Update(s => s.Sinks.Single(x => x.Name == "sink_a").ActivePort = "analog-output-headphones");
+            world.AppendEvent("Event 'change' on sink #0");
+            await WaitUntilAsync(() => Volatile.Read(ref count) >= 1, 5);
+
+            // New default sink.
+            world.Update(s => s.DefaultSink = "sink_b");
+            world.AppendEvent("Event 'change' on server #0");
+            await WaitUntilAsync(() => Volatile.Read(ref count) >= 2, 5);
+
+            // Added device.
+            world.Update(s => s.Sinks.Add(new FakeSink { Index = 2, Name = "sink_c", Description = "Assert C" }));
+            world.AppendEvent("Event 'new' on sink #2");
+            await WaitUntilAsync(() => Volatile.Read(ref count) >= 3, 5);
+
+            // Removed device.
+            world.Update(s => s.Sinks.RemoveAll(x => x.Name == "sink_c"));
+            world.AppendEvent("Event 'remove' on sink #2");
+            await WaitUntilAsync(() => Volatile.Read(ref count) >= 4, 5);
+
+            // Volume changes must not raise and must not cause a flood of pactl calls.
+            int countAfterDevices = Volatile.Read(ref count);
+            int logBefore = world.PactlLogLines().Length;
+            for (int i = 0; i < 30; i++)
+            {
+                int v = i;
+                world.Update(s => s.Sinks.Single(x => x.Name == "sink_a").Volume = v);
+                world.AppendEvent("Event 'change' on sink #0");
+                await Task.Delay(15);
+            }
+            await Task.Delay(800);
+            Assert.Equal(countAfterDevices, Volatile.Read(ref count));
+            int calls = world.PactlLogLines().Length - logBefore;
+            Assert.True(calls <= 15, $"Many volume changes caused {calls} pactl calls.");
+
+            // Killed subscriber is restarted and reports again.
+            int pid = world.SubscribePids()[^1];
+            Process.GetProcessById(pid).Kill(entireProcessTree: true);
+            await WaitUntilAsync(() => world.SubscribePids().Length > 1 && world.SubscribePids()[^1] != pid, 7);
+            world.Update(s => s.Sinks.Single(x => x.Name == "sink_b").ActivePort = "analog-output-hdmi");
+            world.AppendEvent("Event 'change' on sink #1");
+            await WaitUntilAsync(() => Volatile.Read(ref count) >= countAfterDevices + 1, 7);
+        }
+        finally
+        {
+            notifier.DevicesChanged -= handler;
+            backend.Dispose();
+            await Task.Delay(200);
+        }
+        foreach (int pid in world.SubscribePids())
+            Assert.False(IsProcessAlive(pid), $"Subscribe process {pid} survived Dispose.");
+    }
+
+    [Fact]
+    public async Task StopDuringReopening_ReturnsWithinTwoSeconds_AndLeavesNoChildProcess()
+    {
+        using var world = new FakePulseWorld();
+        world.Update(s =>
+        {
+            s.Sinks = [new FakeSink { Index = 0, Name = "sink_a", Description = "Assert A", Freq = 440 }];
+        });
+        var backend = new LinuxAudioCaptureBackend(world.PactlPath, world.ParecPath, world.CaptureStatePath);
+        Assert.True(backend.Availability.IsSupported, backend.Availability.Reason);
+        var sink = new TestAudioSink();
+        IAudioSource source = await backend.CreateSystemSourceAsync(new AudioCaptureRequest("test", "test"));
+        source.Start(sink);
+        try
+        {
+            await Task.Delay(500);
+            world.Update(s =>
+            {
+                s.Sinks.Clear();
+                s.DefaultSink = null;
+            });
+            world.AppendEvent("Event 'remove' on sink #0");
+            await Task.Delay(400);
+            var sw = Stopwatch.StartNew();
+            source.Stop();
+            sw.Stop();
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Stop took {sw.Elapsed.TotalSeconds:F2}s during reopening.");
+        }
+        finally
+        {
+            source.Dispose();
+            backend.Dispose();
+        }
+        await Task.Delay(250);
+        foreach (int pid in world.AllParecPids().Concat(world.SubscribePids()))
+            Assert.False(IsProcessAlive(pid), $"Child process {pid} survived Stop/Dispose.");
+    }
+
+    private static async Task<(RecordingResult Result, float[][] Tracks)> RecordAsync(
+        FakePulseWorld world,
+        RecordingSourceRequest source,
+        Func<RecordingEngine, Task> duringRecording,
+        OutputMode mode = OutputMode.Mixed)
+        => await RecordAsync(world, [source], duringRecording, mode);
+
+    private static async Task<(RecordingResult Result, float[][] Tracks)> RecordAsync(
+        FakePulseWorld world,
+        RecordingSourceRequest[] sources,
+        Func<RecordingEngine, Task> duringRecording,
+        OutputMode mode = OutputMode.Mixed)
+    {
+        string saveFolder = world.SaveFolder;
+        var backend = new LinuxAudioCaptureBackend(world.PactlPath, world.ParecPath, world.CaptureStatePath);
+        Assert.True(backend.Availability.IsSupported, backend.Availability.Reason);
+        await using var engine = new RecordingEngine(backend, new AudioConversionService());
+        var request = new RecordingRequest(saveFolder, mode, RecordingFormat.Wav, 192, 96, sources);
+        await engine.StartAsync(request);
+        try
+        {
+            await Task.Delay(300);
+            await duringRecording(engine);
+            RecordingResult result = await engine.StopAsync();
+            string[] files = result.OutputPaths.Where(p => p.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)).ToArray();
+            float[][] tracks = files.Select(ReadWav).ToArray();
+            return (result, tracks);
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+    }
+
+    private static float[] ReadWav(string path)
+    {
+        using IAudioDecoder decoder = AudioCodecFactory.OpenDecoder(path);
+        var list = new List<float>();
+        var buffer = new float[48_000 * 2];
+        while (true)
+        {
+            int frames = decoder.Read(buffer, buffer.Length / 2);
+            if (frames <= 0)
+                break;
+            list.AddRange(buffer.AsSpan(0, frames * 2).ToArray());
+        }
+        return [.. list];
+    }
+
+    private static float[] Segment(float[] stereo, double startSeconds, double endSeconds)
+    {
+        int totalFrames = stereo.Length / 2;
+        int start = Math.Clamp((int)(startSeconds * 48_000), 0, totalFrames);
+        int end = Math.Clamp((int)(endSeconds * 48_000), start, totalFrames);
+        float[] result = new float[(end - start) * 2];
+        Array.Copy(stereo, start * 2, result, 0, result.Length);
+        return result;
+    }
+
+    private static double AmplitudeAt(float[] stereo, double frequency)
+    {
+        int frames = stereo.Length / 2;
+        double real = 0, imaginary = 0, weightSum = 0;
+        for (int i = 0; i < frames; i++)
+        {
+            double window = 0.5 - 0.5 * Math.Cos(2 * Math.PI * i / Math.Max(1, frames - 1));
+            double sample = (stereo[i * 2] + stereo[i * 2 + 1]) * 0.5;
+            real += sample * window * Math.Cos(2 * Math.PI * frequency * i / 48_000);
+            imaginary += sample * window * Math.Sin(2 * Math.PI * frequency * i / 48_000);
+            weightSum += window;
+        }
+        return weightSum > 0 ? 2 * Math.Sqrt(real * real + imaginary * imaginary) / weightSum : 0;
+    }
+
+    private static double Rms(float[] stereo)
+    {
+        if (stereo.Length == 0)
+            return 0;
+        double sum = 0;
+        for (int i = 0; i < stereo.Length; i++)
+            sum += stereo[i] * stereo[i];
+        return Math.Sqrt(sum / stereo.Length);
+    }
+
+    private static double FirstWindowAbove(float[] stereo, double frequency, double threshold)
+    {
+        double total = stereo.Length / 2 / 48000.0;
+        for (double t = 0; t + 0.05 <= total; t += 0.01)
+        {
+            if (AmplitudeAt(Segment(stereo, t, t + 0.05), frequency) > threshold)
+                return t;
+        }
+        return -1;
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, double timeoutSeconds)
+    {
+        var sw = Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (sw.Elapsed.TotalSeconds > timeoutSeconds)
+                throw new Xunit.Sdk.XunitException($"Condition not met within {timeoutSeconds}s.");
+            await Task.Delay(50);
+        }
+    }
+
+    private static bool IsProcessAlive(int pid)
+    {
+        if (Directory.Exists($"/proc/{pid}"))
+        {
+            try
+            {
+                string stat = File.ReadAllText($"/proc/{pid}/stat");
+                int close = stat.LastIndexOf(')');
+                if (close >= 0 && close + 2 < stat.Length && stat[close + 2] != 'Z')
+                    return true;
+            }
+            catch (IOException)
+            {
+            }
+        }
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            return !p.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    private sealed class TestAudioSink : IAudioSink
+    {
+        public long DroppedFrames => 0;
+        public bool Write(ReadOnlySpan<float> samples, long firstFrame, long timestampTicks, int sampleRate, int channels) => true;
+    }
+}
+
+internal sealed class FakeSink
+{
+    [JsonPropertyName("index")] public int Index { get; set; }
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("description")] public string Description { get; set; } = "";
+    [JsonPropertyName("active_port")] public string ActivePort { get; set; } = "";
+    [JsonPropertyName("freq")] public double Freq { get; set; }
+    [JsonPropertyName("volume")] public int Volume { get; set; }
+    [JsonPropertyName("capture_sink")] public bool CaptureSink { get; set; }
+}
+
+internal sealed class FakeSource
+{
+    [JsonPropertyName("index")] public int Index { get; set; }
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("description")] public string Description { get; set; } = "";
+    [JsonPropertyName("freq")] public double Freq { get; set; }
+}
+
+internal sealed class FakeInput
+{
+    [JsonPropertyName("index")] public int Index { get; set; }
+    [JsonPropertyName("sink")] public int Sink { get; set; }
+    [JsonPropertyName("app")] public string App { get; set; } = "";
+    [JsonPropertyName("pid")] public int Pid { get; set; }
+    [JsonPropertyName("freq")] public double Freq { get; set; }
+}
+
+internal sealed class FakeModule
+{
+    [JsonPropertyName("index")] public int Index { get; set; }
+    [JsonPropertyName("module")] public string Module { get; set; } = "";
+    [JsonPropertyName("args")] public string Args { get; set; } = "";
+}
+
+internal sealed class FakeState
+{
+    [JsonPropertyName("server")] public bool Server { get; set; } = true;
+    [JsonPropertyName("default_sink")] public string? DefaultSink { get; set; } = "sink_a";
+    [JsonPropertyName("default_source")] public string? DefaultSource { get; set; } = "mic_a";
+    [JsonPropertyName("sinks")] public List<FakeSink> Sinks { get; set; } = [];
+    [JsonPropertyName("sources")] public List<FakeSource> Sources { get; set; } = [];
+    [JsonPropertyName("sink_inputs")] public List<FakeInput> Inputs { get; set; } = [];
+    [JsonPropertyName("modules")] public List<FakeModule> Modules { get; set; } = [];
+    [JsonPropertyName("next_module_id")] public int NextModuleId { get; set; } = 70;
+    [JsonPropertyName("probe_support")] public bool ProbeSupport { get; set; } = true;
+    [JsonPropertyName("pulse_start")] public double? PulseStart { get; set; }
+    [JsonPropertyName("pulse_end")] public double? PulseEnd { get; set; }
+    [JsonPropertyName("pulse_freq")] public double PulseFreq { get; set; } = 1000;
+}
+
+internal sealed class FakePulseWorld : IDisposable
+{
+    private readonly object _stateLock = new();
+    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+
+    public string Root { get; }
+    public string StatePath { get; }
+    public string CaptureStatePath { get; }
+    public string EventsPath { get; }
+    public string PactlLogPath { get; }
+    public string ParecLogPath { get; }
+    public string SubscribePidsPath { get; }
+    public string SaveFolder { get; }
+    public string PactlPath { get; }
+    public string ParecPath { get; }
+
+    public FakePulseWorld()
+    {
+        Root = Path.Combine(Path.GetTempPath(), "sar_device_tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Root);
+        SaveFolder = Path.Combine(Root, "recordings");
+        Directory.CreateDirectory(SaveFolder);
+        StatePath = Path.Combine(Root, "state.json");
+        CaptureStatePath = Path.Combine(Root, "capture-modules.txt");
+        EventsPath = Path.Combine(Root, "events.log");
+        PactlLogPath = Path.Combine(Root, "pactl.log");
+        ParecLogPath = Path.Combine(Root, "parec.log");
+        SubscribePidsPath = Path.Combine(Root, "subscribe.pids");
+        PactlPath = Path.Combine(Root, "fake_pactl.py");
+        ParecPath = Path.Combine(Root, "fake_parec.py");
+        File.WriteAllText(EventsPath, "");
+        File.WriteAllText(PactlLogPath, "");
+        File.WriteAllText(ParecLogPath, "");
+        File.WriteAllText(SubscribePidsPath, "");
+        Update(_ => { });
+        File.WriteAllText(PactlPath, PactlScript.TrimStart('\n'));
+        File.WriteAllText(ParecPath, ParecScript.TrimStart('\n'));
+        Environment.SetEnvironmentVariable("SAR_FAKE_ROOT", Root);
+        Environment.SetEnvironmentVariable("SAR_FAKE_STATE", StatePath);
+        Environment.SetEnvironmentVariable("SAR_FAKE_EVENTS", EventsPath);
+        Environment.SetEnvironmentVariable("SAR_FAKE_PACTL_LOG", PactlLogPath);
+        Environment.SetEnvironmentVariable("SAR_FAKE_PAREC_LOG", ParecLogPath);
+        Environment.SetEnvironmentVariable("SAR_FAKE_SUB_PIDS", SubscribePidsPath);
+        MakeExecutable(PactlPath);
+        MakeExecutable(ParecPath);
+    }
+
+    private static void MakeExecutable(string path)
+    {
+        using var chmod = Process.Start(new ProcessStartInfo("chmod", $"+x {path}") { UseShellExecute = false });
+        chmod?.WaitForExit();
+    }
+
+    public FakeState ReadState()
+    {
+        lock (_stateLock)
+            return JsonSerializer.Deserialize<FakeState>(File.ReadAllText(StatePath), JsonOptions)!;
+    }
+
+    public void Update(Action<FakeState> mutate)
+    {
+        lock (_stateLock)
+        {
+            FakeState state = File.Exists(StatePath)
+                ? JsonSerializer.Deserialize<FakeState>(File.ReadAllText(StatePath), JsonOptions)!
+                : new FakeState();
+            mutate(state);
+            string tmp = StatePath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(state, JsonOptions));
+            File.Move(tmp, StatePath, overwrite: true);
+        }
+    }
+
+    public void AppendEvent(string line)
+    {
+        lock (_stateLock)
+            File.AppendAllText(EventsPath, line + "\n");
+    }
+
+    public string[] PactlLogLines() => ReadLinesShared(PactlLogPath);
+    public string[] ParecLogLines() => ReadLinesShared(ParecLogPath);
+
+    public int[] AllParecPids() => ParecLogLines()
+        .Select(l => l.Split('|'))
+        .Where(p => p.Length >= 2 && int.TryParse(p[1], out _))
+        .Select(p => int.Parse(p[1]))
+        .Distinct()
+        .ToArray();
+
+    public int[] SubscribePids() => ReadLinesShared(SubscribePidsPath)
+        .Where(l => int.TryParse(l, out _))
+        .Select(int.Parse)
+        .ToArray();
+
+    private static string[] ReadLinesShared(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new StreamReader(stream);
+            return reader.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        }
+        catch (IOException)
+        {
+            return [];
+        }
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(Root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    private const string PactlScript = """
+#!/usr/bin/env python3
+import json, os, sys, time
+
+root = os.environ["SAR_FAKE_ROOT"]
+state_path = os.environ["SAR_FAKE_STATE"]
+log_path = os.environ["SAR_FAKE_PACTL_LOG"]
+args = sys.argv[1:]
+
+def log(line):
+    with open(log_path, "a") as f:
+        f.write(line + "\n")
+
+def load():
+    with open(state_path) as f:
+        return json.load(f)
+
+def save(state):
+    tmp = state_path + ".py.tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=2)
+    os.replace(tmp, state_path)
+
+if args == ["subscribe"]:
+    log("subscribe")
+    with open(os.environ["SAR_FAKE_SUB_PIDS"], "a") as f:
+        f.write(str(os.getpid()) + "\n")
+    events = os.environ["SAR_FAKE_EVENTS"]
+    pos = 0
+    while True:
+        try:
+            with open(events) as f:
+                f.seek(pos)
+                data = f.read()
+                pos = f.tell()
+            if data:
+                sys.stdout.write(data)
+                sys.stdout.flush()
+        except FileNotFoundError:
+            pass
+        time.sleep(0.03)
+
+log(" ".join(args))
+state = load()
+
+def fail(msg):
+    sys.stderr.write(msg + "\n")
+    sys.exit(1)
+
+if not state.get("server", True):
+    fail("Connection failure: Connection refused")
+
+if args == ["info"]:
+    print("Server Name: fake-pulse")
+    print("Default Sink: " + (state.get("default_sink") or ""))
+    print("Default Source: " + (state.get("default_source") or ""))
+    sys.exit(0)
+
+if args[:1] == ["get-default-sink"]:
+    print(state.get("default_sink") or "")
+    sys.exit(0)
+if args[:1] == ["get-default-source"]:
+    print(state.get("default_source") or "")
+    sys.exit(0)
+
+if args == ["move-sink-input"] or args[:1] == ["move-sink-input"]:
+    idx = int(args[1]); target = args[2]
+    for s in state["sinks"]:
+        if s["name"] == target:
+            for inp in state["sink_inputs"]:
+                if inp["index"] == idx:
+                    inp["sink"] = s["index"]
+            save(state)
+            sys.exit(0)
+    fail("No such sink " + target)
+
+if args[:1] == ["load-module"]:
+    module = args[1]
+    rest = args[2:]
+    module_id = state.get("next_module_id", 70)
+    state["next_module_id"] = module_id + 1
+    if module == "module-null-sink":
+        sink_name = ""
+        for part in " ".join(rest).split():
+            if part.startswith("sink_name="):
+                sink_name = part.split("=", 1)[1]
+        max_index = max([s["index"] for s in state["sinks"]], default=-1)
+        state["sinks"].append({
+            "index": max_index + 1,
+            "name": sink_name,
+            "description": "Null Output",
+            "active_port": "",
+            "freq": 0,
+            "volume": 0,
+            "capture_sink": True,
+        })
+    state["modules"].append({"index": module_id, "module": module, "args": " ".join(rest)})
+    save(state)
+    print(module_id)
+    sys.exit(0)
+
+if args[:1] == ["unload-module"]:
+    module_id = int(args[1])
+    state["modules"] = [m for m in state["modules"] if m["index"] != module_id]
+    save(state)
+    sys.exit(0)
+
+if args[:1] == ["list"] and len(args) >= 2 and args[1] == "modules":
+    for m in state.get("modules", []):
+        print(f'{m["index"]}\t{m["module"]} {" ".join(m["args"].split())}'.strip())
+    sys.exit(0)
+
+if args[:2] == ["-f", "json"] and args[2:4] == ["list", "sinks"]:
+    out = []
+    for s in state["sinks"]:
+        out.append({
+            "index": s["index"],
+            "name": s["name"],
+            "description": s["description"],
+            "active_port": s.get("active_port", ""),
+            "volume": s.get("volume", 0),
+        })
+    print(json.dumps(out))
+    sys.exit(0)
+
+if args[:2] == ["-f", "json"] and args[2:4] == ["list", "sources"]:
+    out = []
+    for s in state["sinks"]:
+        out.append({
+            "index": 1000 + s["index"],
+            "name": s["name"] + ".monitor",
+            "description": "Monitor of " + s["description"],
+            "monitor_of_sink": s["index"],
+        })
+    for src in state["sources"]:
+        out.append({
+            "index": src["index"],
+            "name": src["name"],
+            "description": src["description"],
+        })
+    print(json.dumps(out))
+    sys.exit(0)
+
+if args[:2] == ["-f", "json"] and args[2:4] == ["list", "sink-inputs"]:
+    out = []
+    for inp in state["sink_inputs"]:
+        out.append({
+            "index": inp["index"],
+            "sink": inp["sink"],
+            "properties": {
+                "application.name": inp["app"],
+                "application.process.id": str(inp["pid"]),
+            },
+            "corked": False,
+        })
+    print(json.dumps(out))
+    sys.exit(0)
+
+# Text fallbacks used by older parsing paths.
+if args[:2] == ["list", "sinks"]:
+    for s in state["sinks"]:
+        print(f"Sink #{s['index']}")
+        print(f"\tName: {s['name']}")
+        print(f"\tDescription: {s['description']}")
+        print(f"\tActive Port: {s.get('active_port', '')}")
+        print(f"\tMonitor Source: {s['name']}.monitor")
+    sys.exit(0)
+
+if args[:2] == ["list", "sources"]:
+    for src in state["sources"]:
+        print(f"Source #{src['index']}")
+        print(f"\tName: {src['name']}")
+        print(f"\tDescription: {src['description']}")
+    for s in state["sinks"]:
+        print(f"Source #{1000 + s['index']}")
+        print(f"\tName: {s['name']}.monitor")
+        print(f"\tDescription: Monitor of {s['description']}")
+        print(f"\tMonitor of Sink: {s['index']}")
+    sys.exit(0)
+
+if args[:2] == ["list", "sink-inputs"]:
+    for inp in state["sink_inputs"]:
+        print(f"Sink Input #{inp['index']}")
+        print(f"\tSink: {inp['sink']}")
+        print(f"\tapplication.name = \"{inp['app']}\"")
+        print(f"\tapplication.process.id = \"{inp['pid']}\"")
+    sys.exit(0)
+
+if args[:1] == ["--help"]:
+    print("pactl")
+    sys.exit(0)
+fail("unsupported pactl arguments: " + " ".join(args))
+""";
+
+    private const string ParecScript = """
+#!/usr/bin/env python3
+import json, math, os, struct, sys, time
+
+root = os.environ["SAR_FAKE_ROOT"]
+state_path = os.environ["SAR_FAKE_STATE"]
+log_path = os.environ["SAR_FAKE_PAREC_LOG"]
+args = sys.argv[1:]
+device = None
+monitor_stream = None
+is_probe = False
+for a in args:
+    if a.startswith("--device="):
+        device = a.split("=", 1)[1]
+    elif a.startswith("--monitor-stream="):
+        monitor_stream = int(a.split("=", 1)[1])
+    elif a.startswith("--client-name=") and "Probe" in a:
+        is_probe = True
+
+with open(log_path, "a") as f:
+    f.write(f'{device}|{os.getpid()}|{" ".join(args)}\n')
+
+def load():
+    with open(state_path) as f:
+        return json.load(f)
+
+def frequency(state):
+    now = time.time()
+    ps = state.get("pulse_start")
+    pe = state.get("pulse_end")
+    if ps is not None and pe is not None and ps <= now <= pe:
+        return state.get("pulse_freq", 1000.0)
+    if device is None:
+        return 0.0
+    if not device.endswith(".monitor"):
+        for src in state.get("sources", []):
+            if src["name"] == device:
+                return src.get("freq", 0.0)
+        return None
+    sink_name = device[:-8]
+    sink = next((s for s in state.get("sinks", []) if s["name"] == sink_name), None)
+    if sink is None:
+        return None
+    if monitor_stream is not None:
+        inp = next((i for i in state.get("sink_inputs", []) if i["index"] == monitor_stream), None)
+        if inp is None:
+            return None
+        if inp["sink"] != sink["index"]:
+            return 0.0
+        return inp.get("freq", 0.0)
+    if sink.get("capture_sink"):
+        for inp in state.get("sink_inputs", []):
+            if inp["sink"] == sink["index"]:
+                return inp.get("freq", 0.0)
+        return 0.0
+    return sink.get("freq", 0.0)
+
+if is_probe:
+    state = load()
+    if not state.get("probe_support", True):
+        sys.stderr.write("Failure: Not supported\n")
+        sys.exit(1)
+
+rate = 48000
+chunk = 960
+phase = 0.0
+try:
+    state = load()
+    freq = frequency(state)
+    if freq is None:
+        sys.exit(1)
+    while True:
+        state = load()
+        freq = frequency(state)
+        if freq is None:
+            sys.exit(1)
+        samples = []
+        for _ in range(chunk):
+            if freq > 0:
+                value = 0.3 * math.sin(phase)
+                phase += 2 * math.pi * freq / rate
+                if phase > 2 * math.pi * 1000:
+                    phase -= 2 * math.pi * 1000
+            else:
+                value = 0.0
+            v = int(max(-1.0, min(1.0, value)) * 32767)
+            samples.append(v)
+        data = struct.pack("<" + "h" * (chunk * 2), *[x for v in samples for x in (v, v)])
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+        time.sleep(0.02)
+except BrokenPipeError:
+    sys.exit(0)
+except KeyboardInterrupt:
+    sys.exit(0)
+""";
+}
