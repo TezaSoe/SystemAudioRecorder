@@ -33,7 +33,8 @@ public sealed record FakeBackendOptions(
     bool? MicrophoneSilent = null,
     bool? MicrophoneIsBuiltIn = null,
     Action<RecordingSourceKind>? OnStartEntered = null,
-    System.Collections.Concurrent.ConcurrentQueue<RecordingSourceKind>? StartOrder = null);
+    System.Collections.Concurrent.ConcurrentQueue<RecordingSourceKind>? StartOrder = null,
+    bool RetryRefusedWrites = false);
 
 /// <summary>Deterministic tone generator used by automated tests; it is never selected by the desktop app.</summary>
 public sealed class FakeAudioCaptureBackend : IAudioCaptureBackend, IAppChangeNotifier, IDeviceChangeNotifier
@@ -363,7 +364,13 @@ public sealed class FakeAudioSource : IAudioSource
                 }
 
                 long timestamp = captureStartTicks + (long)(captureSeconds * Stopwatch.Frequency);
-                sink.Write(buffer.AsSpan(0, rateFrames * channels), firstFrame, timestamp, sampleRate, channels);
+                bool accepted = sink.Write(buffer.AsSpan(0, rateFrames * channels), firstFrame, timestamp, sampleRate, channels);
+                while (!accepted && _options.RetryRefusedWrites)
+                {
+                    if (cancellationToken.WaitHandle.WaitOne(1))
+                        return;
+                    accepted = sink.Write(buffer.AsSpan(0, rateFrames * channels), firstFrame, timestamp, sampleRate, channels);
+                }
                 firstFrame += rateFrames;
                 GeneratedFrames = firstFrame;
                 TotalGeneratedFrames += rateFrames;

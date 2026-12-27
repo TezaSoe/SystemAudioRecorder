@@ -16,6 +16,7 @@ public sealed class AppSettings
     public bool DefaultScopeNone { get; set; }
     public SpeakerCaptureMode SpeakerCaptureMode { get; set; } = SpeakerCaptureMode.SystemAudio;
     public string? DefaultApplicationId { get; set; }
+    public string? DefaultApplicationName { get; set; }
     public bool MicrophoneEnabled { get; set; } = true;
     public string? DefaultMicrophoneId { get; set; }
     public bool ConsentAcknowledged { get; set; }

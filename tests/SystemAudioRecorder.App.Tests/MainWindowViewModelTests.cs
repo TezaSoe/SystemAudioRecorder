@@ -313,7 +313,8 @@ public class MainWindowViewModelTests
             AmplitudeAtFrame: (kind, frame) => kind == RecordingSourceKind.Microphone ? micAmplitudeAtFrame(frame) : 0.2,
             BlockFrames: 4800,
             IntervalMilliseconds: 10,
-            MicrophoneIsBuiltIn: true));
+            MicrophoneIsBuiltIn: true,
+            RetryRefusedWrites: true));
 
     [Fact]
     public async Task LoudMicrophoneWarning_StaysAcrossPause_DoesNotOfferSwitch_AndAddsStopLine()

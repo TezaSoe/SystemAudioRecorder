@@ -78,6 +78,7 @@ public class SettingsPersistenceTests
             AppSettings stored = service.Load();
             Assert.Equal(CaptureScope.Application, stored.DefaultScope);
             Assert.Equal("fake-b", stored.DefaultApplicationId);
+            Assert.Equal("Fake Player B", stored.DefaultApplicationName);
             Assert.True(stored.MicrophoneEnabled);
             Assert.Equal("fake-mic-2", stored.DefaultMicrophoneId);
             Assert.Equal(RecordingFormat.Mp3, stored.Format);
@@ -95,6 +96,7 @@ public class SettingsPersistenceTests
             Assert.True(second.IsSystemAudioMode);
             Assert.True(second.IsScopeApplicationSelected);
             Assert.Equal("fake-b", second.SelectedApp?.Id);
+            Assert.Equal("Fake Player B", second.SelectedApp?.Name);
             Assert.True(second.MicrophoneEnabled);
             Assert.Equal("fake-mic-2", second.SelectedMicrophone?.Id);
             Assert.Equal(RecordingFormat.Mp3, second.SelectedFormatChoice?.Value);
@@ -206,6 +208,7 @@ public class SettingsPersistenceTests
               "SaveFolder": "{{folder.Path.Replace("\\", "\\\\")}}",
               "DefaultScope": "Application",
               "DefaultApplicationId": "fake-b",
+              "DefaultApplicationName": "Saved Player",
               "ConsentAcknowledged": true
             }
             """;
@@ -222,6 +225,47 @@ public class SettingsPersistenceTests
         {
             Assert.True(vm.IsScopeApplicationSelected);
             Assert.Equal("fake-b", vm.SelectedApp?.Id);
+            Assert.Equal("Saved Player", vm.SelectedApp?.Name);
+            Assert.Equal("Not playing audio right now", vm.SelectedApp?.Detail);
+            Assert.False(vm.SelectedApp?.IsPlaying ?? true);
+            Assert.Equal(before, File.ReadAllText(path));
+        }
+        finally
+        {
+            await vm.DisposeAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData("pulse:VLC%20media%20player", "VLC media player")]
+    [InlineData("com.example.player", "com.example.player")]
+    public async Task SavedApplication_WithoutSavedName_ShowsReadableNameAtStartup(string id, string expectedName)
+    {
+        string path = TempSettingsPath();
+        using var folder = new TestFolder();
+        using var cleanup = new DirectoryCleanup(Path.GetDirectoryName(path)!);
+        string json = $$"""
+            {
+              "SaveFolder": "{{folder.Path.Replace("\\", "\\\\")}}",
+              "DefaultScope": "Application",
+              "DefaultApplicationId": "{{id}}",
+              "ConsentAcknowledged": true
+            }
+            """;
+        File.WriteAllText(path, json);
+        string before = File.ReadAllText(path);
+        JsonSettingsService service = ServiceAt(path);
+        var backend = new FakeAudioCaptureBackend
+        {
+            AppsOverride = [new AudioAppInfo("fake-a", "Fake Player A", "fake-player-a", 101, true)],
+            MicrophonesOverride = [new AudioDeviceInfo("fake-mic", "Fake Microphone", true, null)],
+        };
+        MainWindowViewModel vm = await CreateVmAsync(service, folder, backend);
+        try
+        {
+            Assert.True(vm.IsScopeApplicationSelected);
+            Assert.Equal(id, vm.SelectedApp?.Id);
+            Assert.Equal(expectedName, vm.SelectedApp?.Name);
             Assert.Equal("Not playing audio right now", vm.SelectedApp?.Detail);
             Assert.False(vm.SelectedApp?.IsPlaying ?? true);
             Assert.Equal(before, File.ReadAllText(path));

@@ -450,6 +450,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             if (!SetProperty(ref _selectedApp, value))
                 return;
             _settings.DefaultApplicationId = value?.Id;
+            _settings.DefaultApplicationName = value?.Name;
             SaveSettings();
             NoticeMessage = null;
             OnPropertyChanged(nameof(HasSelectedApp));
@@ -2023,6 +2024,11 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     private bool IsAppsRefreshRelevant => IsBackendSupported && IsSystemAudioMode
         && (CanEditSettings || _systemSourceChoice == SourceChoice.Application);
 
+    private static string SavedApplicationFallbackName(string id) =>
+        id.StartsWith("pulse:", StringComparison.Ordinal)
+            ? Uri.UnescapeDataString(id["pulse:".Length..])
+            : id;
+
     public async Task RefreshAppsAsync()
     {
         if (!IsAppsRefreshRelevant || IsLoadingApps)
@@ -2047,9 +2053,14 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
                 }
                 if (!string.IsNullOrWhiteSpace(keepId) && !desired.Any(a => a.Id == keepId))
                 {
+                    string? keepName = previous is not null && previous.Id == keepId
+                        ? previous.Name
+                        : _settings.DefaultApplicationName;
+                    if (string.IsNullOrWhiteSpace(keepName))
+                        keepName = SavedApplicationFallbackName(keepId);
                     AppChoice kept = previous is not null && previous.Id == keepId
                         ? previous
-                        : new AppChoice(new AudioAppInfo(keepId, keepId, "Not playing audio right now", 0, false));
+                        : new AppChoice(new AudioAppInfo(keepId, keepName, "Not playing audio right now", 0, false));
                     if (CanEditSettings)
                         kept.MarkNotPlaying();
                     desired.Insert(0, kept);
