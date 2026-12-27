@@ -28,7 +28,8 @@ public sealed record TrackStatus(
     string? Fault = null,
     bool ZeroSignal = false,
     bool? IsBuiltInMicrophone = null,
-    string? CurrentDeviceName = null);
+    string? CurrentDeviceName = null,
+    bool IsMicrophoneTooLoud = false);
 
 public sealed record RecordingStatus(
     TimeSpan Elapsed,

@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using TezaSoe.SystemAudioRecording.Audio.Linux;
@@ -631,7 +631,13 @@ public class LinuxDeviceChangeTests
             beforeStart: engine =>
             {
                 engine.Message += m => messages.Add(m);
-                sw.Start();
+                engine.StateChanged += state =>
+                {
+                    if (state == RecordingState.Recording)
+                        sw.Restart();
+                    else if (state == RecordingState.Stopping)
+                        sw.Stop();
+                };
             });
         double clockSeconds = sw.Elapsed.TotalSeconds;
 

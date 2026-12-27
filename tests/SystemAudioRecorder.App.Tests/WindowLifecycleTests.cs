@@ -302,6 +302,66 @@ public class WindowLifecycleTests
     }
 
     [AvaloniaFact]
+    public async Task ShowMainWindow_OnLinux_RaisesWithTopmostThenRestores()
+    {
+        var tray = new FakeTrayIndicator();
+        await using var harness = new VmHarness(settings: new InMemorySettingsService(Settings()));
+        (MainWindow window, MainWindowViewModel vm, AppWindowController controller) = Open(harness, tray);
+        try
+        {
+            Assert.False(window.Topmost);
+            controller.ShowMainWindow();
+            Dispatcher.UIThread.RunJobs();
+            if (OperatingSystem.IsLinux())
+            {
+                Assert.True(window.Topmost);
+                await Wait.UntilAsync(() => !window.Topmost, what: "topmost reset after raising");
+            }
+            Assert.False(window.Topmost);
+
+            controller.ShowMainWindow();
+            controller.ShowMainWindow();
+            Dispatcher.UIThread.RunJobs();
+            if (OperatingSystem.IsLinux())
+                Assert.True(window.Topmost);
+            await Wait.UntilAsync(() => !window.Topmost, what: "topmost reset after repeated raise");
+            controller.Dispose();
+        }
+        finally
+        {
+            if (window.IsVisible)
+                window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task ShowMainWindow_OnLinux_HiddenWindowDoesNotStayTopmost()
+    {
+        var tray = new FakeTrayIndicator();
+        await using var harness = new VmHarness(settings: new InMemorySettingsService(Settings()));
+        (MainWindow window, MainWindowViewModel vm, AppWindowController controller) = Open(harness, tray);
+        try
+        {
+            controller.ShowMainWindow();
+            Dispatcher.UIThread.RunJobs();
+            if (!OperatingSystem.IsLinux())
+                return;
+            Assert.True(window.Topmost);
+            window.Hide();
+            Dispatcher.UIThread.RunJobs();
+            Assert.False(window.Topmost);
+            await Task.Delay(250);
+            Assert.False(window.Topmost);
+        }
+        finally
+        {
+            controller.Dispose();
+            if (window.IsVisible)
+                window.Close();
+        }
+    }
+
+    [AvaloniaFact]
     public async Task Reopen_RestoresMinimizedWindow()
     {
         var tray = new FakeTrayIndicator();

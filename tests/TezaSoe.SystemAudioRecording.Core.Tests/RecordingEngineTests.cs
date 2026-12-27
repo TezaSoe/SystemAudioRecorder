@@ -143,61 +143,106 @@ public class RecordingEngineTests
             Assert.Equal(RecordingState.Paused, engine.State);
 
             int statusCountAtPause;
-            double pauseSeconds;
             lock (statuses)
-            {
                 statusCountAtPause = statuses.Count;
-                pauseSeconds = statuses[^1].Elapsed.TotalSeconds;
-            }
             // The clock is stopped while paused; the next status reports the pause seam.
             await WaitUntilAsync(() =>
             {
                 lock (statuses)
                     return statuses.Count > statusCountAtPause;
             }, 2_000);
-            lock (statuses)
-                pauseSeconds = statuses[^1].Elapsed.TotalSeconds;
 
             await engine.ResumeAsync();
             Assert.Equal(RecordingState.Recording, engine.State);
+            double resumeElapsed;
+            lock (statuses)
+                resumeElapsed = statuses[^1].Elapsed.TotalSeconds;
             await WaitUntilAsync(() =>
             {
                 lock (statuses)
-                    return statuses[^1].Elapsed.TotalSeconds >= pauseSeconds + 0.5;
+                    return statuses[^1].Elapsed.TotalSeconds >= resumeElapsed + 0.5;
             }, 5_000);
             RecordingResult result = await engine.StopAsync();
 
             Assert.True(result.Succeeded, result.Message);
-            RecordingStatus finalStatus;
-            lock (statuses)
-                finalStatus = statuses[^1];
-            double engineSeconds = finalStatus.Elapsed.TotalSeconds;
-            Assert.True(engineSeconds >= pauseSeconds + 0.5,
-                $"Engine clock {engineSeconds:0.00} s did not include 0.5 s after the {pauseSeconds:0.00} s pause seam.");
 
             string systemPath = Assert.Single(result.OutputPaths, p => p.Contains("_system"));
             string micPath = Assert.Single(result.OutputPaths, p => p.Contains("_microphone"));
             using var systemReader = new WavReader(systemPath);
             using var micReader = new WavReader(micPath);
-            Assert.InRange(systemReader.Duration.TotalSeconds, engineSeconds - 0.1, engineSeconds + 0.1);
-            Assert.InRange(micReader.Duration.TotalSeconds, engineSeconds - 0.1, engineSeconds + 0.1);
-
-            int seamFrame = (int)Math.Round(pauseSeconds * systemReader.SampleRate);
-            int windowFrames = (int)Math.Round(0.3 * systemReader.SampleRate);
-            int windowStart = Math.Max(0, seamFrame - windowFrames);
-            int windowLength = (seamFrame - windowStart) * systemReader.Channels;
+            FakeAudioSource systemSource = Assert.Single(backend.CreatedSources, s => s.Kind == RecordingSourceKind.System);
+            FakeAudioSource micSource = Assert.Single(backend.CreatedSources, s => s.Kind == RecordingSourceKind.Microphone);
             float[] system = systemReader.ReadAllForTests();
             float[] mic = micReader.ReadAllForTests();
-            ReadOnlySpan<float> systemBeforePause = system.AsSpan(windowStart * systemReader.Channels, windowLength);
-            ReadOnlySpan<float> micBeforePause = mic.AsSpan(windowStart * micReader.Channels, windowLength);
-            Assert.InRange(TestAudio.AmplitudeAt(systemBeforePause, 440), 0.35, 0.45);
-            Assert.InRange(TestAudio.AmplitudeAt(micBeforePause, 220), 0.35, 0.45);
+            AssertTrackMatchesDelivered(system, systemReader.SampleRate, systemReader.Channels, systemSource.TotalGeneratedFrames, "System");
+            AssertTrackMatchesDelivered(mic, micReader.SampleRate, micReader.Channels, micSource.TotalGeneratedFrames, "Microphone");
+            AssertToneAfterFirstAudibleFrame(system, systemReader.SampleRate, systemReader.Channels, 440, "System");
+            AssertToneAfterFirstAudibleFrame(mic, micReader.SampleRate, micReader.Channels, 220, "Microphone");
         }
         finally
         {
             release.Set();
             await engine.DisposeAsync();
         }
+    }
+
+    private const float SilenceThreshold = 1f / 32768f;
+    private const int LongSilenceFrames = 48;
+
+    private static bool IsSilentFrame(ReadOnlySpan<float> samples, int frame, int channels)
+    {
+        for (int channel = 0; channel < channels; channel++)
+        {
+            if (Math.Abs(samples[frame * channels + channel]) > SilenceThreshold)
+                return false;
+        }
+
+        return true;
+    }
+
+    private static long CountAudibleFrames(ReadOnlySpan<float> samples, int channels)
+    {
+        long audible = 0;
+        int silentRun = 0;
+        int frameCount = samples.Length / channels;
+        for (int frame = 0; frame < frameCount; frame++)
+        {
+            if (IsSilentFrame(samples, frame, channels))
+            {
+                silentRun++;
+                continue;
+            }
+
+            if (silentRun < LongSilenceFrames)
+                audible += silentRun;
+            silentRun = 0;
+            audible++;
+        }
+
+        if (silentRun < LongSilenceFrames)
+            audible += silentRun;
+        return audible;
+    }
+
+    private static void AssertTrackMatchesDelivered(ReadOnlySpan<float> samples, int sampleRate, int channels, long generatedFrames, string track)
+    {
+        long audibleFrames = CountAudibleFrames(samples, channels);
+        long toleranceFrames = sampleRate / 100;
+        Assert.True(Math.Abs(audibleFrames - generatedFrames) <= toleranceFrames,
+            $"{track} file holds {audibleFrames} audible frames but the source generated {generatedFrames} frames (difference {audibleFrames - generatedFrames} frames, allowed {toleranceFrames}).");
+    }
+
+    private static void AssertToneAfterFirstAudibleFrame(ReadOnlySpan<float> samples, int sampleRate, int channels, double frequencyHz, string track)
+    {
+        int frameCount = samples.Length / channels;
+        int firstAudible = 0;
+        while (firstAudible < frameCount && IsSilentFrame(samples, firstAudible, channels))
+            firstAudible++;
+        int windowFrames = (int)Math.Round(0.2 * sampleRate);
+        Assert.True(firstAudible + windowFrames <= frameCount,
+            $"{track} track has only {frameCount - firstAudible} frames from the first audible frame; need {windowFrames} for the tone window.");
+        ReadOnlySpan<float> window = samples.Slice(firstAudible * channels, windowFrames * channels);
+        Assert.InRange(TestAudio.AmplitudeAt(window, frequencyHz), 0.35, 0.45);
     }
 
     [Fact]

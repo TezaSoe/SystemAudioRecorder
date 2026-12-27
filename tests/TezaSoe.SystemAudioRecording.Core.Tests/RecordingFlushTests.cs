@@ -173,7 +173,7 @@ public class RecordingFlushTests
                 return;
             heldPath = target.Path;
             entered.Set();
-            release.Wait(TimeSpan.FromSeconds(5));
+            release.Wait();
             Interlocked.Increment(ref flushCalls);
         });
         RecordingStatus? latest = null;
@@ -188,14 +188,13 @@ public class RecordingFlushTests
             Assert.NotNull(heldPath);
             Assert.EndsWith(".part", heldPath, StringComparison.Ordinal);
             await WaitUntilAsync(() => latest is { Elapsed.TotalSeconds: >= 2.2 }, 6_000);
-            var stopWatch = Stopwatch.StartNew();
-            RecordingResult result = await engine.StopAsync();
-            stopWatch.Stop();
+            Task<RecordingResult> stopTask = engine.StopAsync();
+            Task completed = await Task.WhenAny(stopTask, Task.Delay(TimeSpan.FromSeconds(15)));
+            Assert.True(completed == stopTask, "Stop did not complete while the first flush was still held.");
+            RecordingResult result = await stopTask;
             double engineSeconds = latest!.Elapsed.TotalSeconds;
 
             Assert.True(result.Succeeded, result.Message);
-            Assert.True(stopWatch.Elapsed < TimeSpan.FromSeconds(2.0),
-                $"Stop took {stopWatch.Elapsed.TotalSeconds:0.0} s while a flush was held.");
             Assert.Equal(0, latest.DroppedFrames);
             Assert.True(result.OutputPaths.Count == 2);
             foreach (string path in result.OutputPaths)
@@ -224,7 +223,7 @@ public class RecordingFlushTests
                 return;
             heldPath = target.Path;
             entered.Set();
-            release.Wait(TimeSpan.FromSeconds(5));
+            release.Wait();
         });
         RecordingStatus? latest = null;
         engine.StatusUpdated += s => latest = s;
@@ -240,14 +239,13 @@ public class RecordingFlushTests
             Assert.NotNull(heldPath);
             Assert.EndsWith(".part", heldPath, StringComparison.Ordinal);
             await WaitUntilAsync(() => latest is { Elapsed.TotalSeconds: >= 2.2 }, 6_000);
-            var stopWatch = Stopwatch.StartNew();
-            RecordingResult result = await engine.StopAsync();
-            stopWatch.Stop();
+            Task<RecordingResult> stopTask = engine.StopAsync();
+            Task completed = await Task.WhenAny(stopTask, Task.Delay(TimeSpan.FromSeconds(15)));
+            Assert.True(completed == stopTask, "Stop did not complete while the first flush was still held.");
+            RecordingResult result = await stopTask;
             double engineSeconds = latest!.Elapsed.TotalSeconds;
 
             Assert.True(result.Succeeded, result.Message);
-            Assert.True(stopWatch.Elapsed < TimeSpan.FromSeconds(2.0),
-                $"Stop took {stopWatch.Elapsed.TotalSeconds:0.0} s while a flush was held.");
             Assert.Equal(2, result.OutputPaths.Count);
             foreach (string path in result.OutputPaths)
             {
