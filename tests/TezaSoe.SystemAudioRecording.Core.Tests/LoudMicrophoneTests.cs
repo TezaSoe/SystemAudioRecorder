@@ -169,8 +169,18 @@ public class LoudMicrophoneTests
     [Fact]
     public async Task PopAfterMicrophoneNameChange_IgnoresFirstTwoSecondsAfterChange_DoesNotWarn()
     {
-        var backend = Backend((kind, frame) =>
-            kind == RecordingSourceKind.Microphone && frame >= 5 * Rate && frame < 8 * Rate ? 1.5 : 0.2);
+        FakeAudioCaptureBackend? backend = null;
+        int nameChangeRequested = 0;
+        backend = Backend((kind, frame) =>
+        {
+            if (kind == RecordingSourceKind.Microphone && frame == 4 * Rate
+                && Interlocked.Exchange(ref nameChangeRequested, 1) == 0)
+            {
+                backend!.CreatedSources.Single(s => s.Kind == RecordingSourceKind.Microphone)
+                    .SimulateMicrophoneFallback("Replacement microphone (fake)");
+            }
+            return kind == RecordingSourceKind.Microphone && frame >= 3 * Rate && frame < 6 * Rate ? 1.5 : 0.2;
+        });
         using var folder = new TempFolder();
         var engine = new RecordingEngine(backend, new AudioConversionService(), silenceSeconds: 30, zeroSignalSeconds: 30);
         var messages = new List<RecordingMessage>();
@@ -182,11 +192,11 @@ public class LoudMicrophoneTests
         try
         {
             await engine.StartAsync(Request(folder.Path));
-            await WaitUntilAsync(() => MaxGeneratedFrames(backend) >= 4 * Rate, 4_000, "four seconds before microphone change");
-            FakeAudioSource microphone = backend.CreatedSources.Single(s => s.Kind == RecordingSourceKind.Microphone);
-            microphone.SimulateMicrophoneFallback("Replacement microphone (fake)");
             await WaitUntilAsync(() => MaxGeneratedFrames(backend) >= 8 * Rate, 4_000, "eight seconds after microphone change");
             await engine.StopAsync();
+            Assert.Contains(messages, message =>
+                message.Kind == FaultKind.DeviceChanged
+                && message.Text.Contains("Replacement microphone (fake)", StringComparison.Ordinal));
             Assert.DoesNotContain(messages, message => message.Kind == FaultKind.MicrophoneTooLoud);
         }
         finally
